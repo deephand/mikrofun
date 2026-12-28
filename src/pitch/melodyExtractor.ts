@@ -60,6 +60,15 @@ const MIN_RAP_DURATION_SEC = 0.14;
 /** Default visual pitch (C4 = MIDI 60) used for rap bars if a track has no melodic bars. */
 const DEFAULT_RAP_MIDI = 60;
 
+/** Padding (seconds) added around each `activeIntervals` lyric window to retain phrase attacks/tails. */
+const ACTIVE_INTERVAL_PAD_SEC = 0.35;
+
+/** Time interval (seconds) where singing is active (structurally compatible with `LyricLine`). */
+export interface ActiveTimeInterval {
+  readonly start: number;
+  readonly end: number;
+}
+
 /** Optional plug-in interface for a neural pitch tracker such as SwiftF0 ONNX. */
 export interface NeuralPitchBackend {
   readonly name: string;
@@ -78,12 +87,41 @@ export interface MelodyExtractionOptions {
    * drums/instruments remain in the vocal channel.
    */
   readonly includeRapBars?: boolean;
+  /**
+   * Minimum MPM clarity threshold in `[0, 1]` required for a frame to be treated as voiced.
+   * Defaults to `0.72`; Fast Mode (`dsp-midside`) can pass `0.50` so sung melody survives
+   * centered backing instruments.
+   */
+  readonly clarityMin?: number;
+  /**
+   * Optional active vocal/lyric time intervals (`[start, end]` in seconds).
+   * When provided, only frames and bars falling within `[interval.start - 0.35, interval.end + 0.35]`
+   * are kept, cleanly suppressing instrumental intro/interlude bleed.
+   */
+  readonly activeIntervals?: readonly ActiveTimeInterval[];
 }
 
 /** Combined offline melody analysis output. */
 export interface MelodyExtractionResult {
   readonly frames: PitchFrame[];
   readonly bars: NoteBar[];
+}
+
+/** Return `true` when no intervals are specified or `timeSec` lies within any padded interval. */
+function isWithinActiveIntervals(
+  timeSec: number,
+  intervals?: readonly ActiveTimeInterval[],
+): boolean {
+  if (intervals === undefined) {
+    return true;
+  }
+  for (let i = 0; i < intervals.length; i++) {
+    const iv = intervals[i];
+    if (iv && timeSec >= iv.start - ACTIVE_INTERVAL_PAD_SEC && timeSec <= iv.end + ACTIVE_INTERVAL_PAD_SEC) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Convert linear RMS amplitude `[0, 1]` to dBFS (clamped at `-100 dBFS`). */
@@ -207,6 +245,7 @@ export function quantizeFramesToBars(
   if (frames.length === 0) return [];
 
   const includeRapBars = options?.includeRapBars ?? true;
+  const activeIntervals = options?.activeIntervals;
   const frameStepSec =
     frames.length >= 2
       ? Math.max(0.005, (frames[1]?.timeSec ?? HOP_SEC) - (frames[0]?.timeSec ?? 0))
@@ -254,7 +293,7 @@ export function quantizeFramesToBars(
     const f = frames[i];
     if (!f) continue;
 
-    if (!f.voiced || f.midi <= 0) {
+    if (!f.voiced || f.midi <= 0 || !isWithinActiveIntervals(f.timeSec, activeIntervals)) {
       unvoicedGapCount++;
       if (spanIndices.length > 0 && unvoicedGapCount >= maxGapFrames) {
         flushMelodicSpan();
@@ -344,6 +383,7 @@ export function quantizeFramesToBars(
     for (let i = 0; i < frames.length; i++) {
       const f = frames[i];
       if (!f) continue;
+      const inActive = isWithinActiveIntervals(f.timeSec, activeIntervals);
       const db = rmsDb[i] ?? -100;
       const prevDb = i >= 2 ? (rmsDb[i - 2] ?? -100) : -100;
       const peakDb = localPeakDb[i] ?? -100;
@@ -355,6 +395,7 @@ export function quantizeFramesToBars(
       // Unvoiced high-energy speech/rap criterion: loud enough (> -28 dBFS), low pitch periodicity,
       // not already claimed by a melodic note, and speech-like upper-band articulation.
       const isRapFrame =
+        inActive &&
         !f.voiced &&
         !isInsideMelodic(f.timeSec) &&
         f.confidence < 0.65 &&
@@ -370,7 +411,7 @@ export function quantizeFramesToBars(
         const onsetDb = db - prevDb;
         if (onsetDb > rapMaxOnsetDb) rapMaxOnsetDb = onsetDb;
       } else if (rapStartIdx >= 0) {
-        if (f.voiced || isInsideMelodic(f.timeSec)) {
+        if (!inActive || f.voiced || isInsideMelodic(f.timeSec)) {
           flushRapSpan();
         } else {
           rapGapCount++;
@@ -436,6 +477,8 @@ export function extractMelodyFromVocalStem(
     return { frames: [], bars: [] };
   }
 
+  const clarityMin = options?.clarityMin ?? OFFLINE_CLARITY_MIN;
+  const activeIntervals = options?.activeIntervals;
   const windowSamples = Math.max(256, Math.round(WINDOW_SEC * sampleRate));
   const hopSamples = Math.max(64, Math.round(HOP_SEC * sampleRate));
   const numFrames =
@@ -461,12 +504,14 @@ export function extractMelodyFromVocalStem(
       sampleRate,
       DEFAULT_MIN_SINGING_HZ,
       DEFAULT_MAX_SINGING_HZ,
+      clarityMin,
     );
     const db = rmsToDbfs(mpm.rms);
     rawRmsDb.push(db);
     zcrPerFrame.push(computeZeroCrossingRate(sliceBuf));
     highBandRatioPerFrame.push(computeHighBandEnergyRatio(sliceBuf));
 
+    const inActiveInterval = isWithinActiveIntervals(timeSec, activeIntervals);
     const midi = mpm.f0Hz > 0 ? hzToMidi(mpm.f0Hz) : 0;
     rawFrames.push({
       timeSec,
@@ -474,7 +519,11 @@ export function extractMelodyFromVocalStem(
       midi,
       confidence: mpm.clarity,
       rms: mpm.rms,
-      voiced: mpm.f0Hz > 0 && mpm.clarity >= OFFLINE_CLARITY_MIN && db > SILENCE_FLOOR_DBFS,
+      voiced:
+        inActiveInterval &&
+        mpm.f0Hz > 0 &&
+        mpm.clarity >= clarityMin &&
+        db > SILENCE_FLOOR_DBFS,
     });
   }
 
@@ -485,9 +534,10 @@ export function extractMelodyFromVocalStem(
     const peak = localPeaks[i] ?? -100;
     const voiced =
       f.voiced &&
-      f.confidence >= OFFLINE_CLARITY_MIN &&
+      f.confidence >= clarityMin &&
       db > SILENCE_FLOOR_DBFS &&
-      db > peak - LOCAL_PEAK_DROP_DB;
+      db > peak - LOCAL_PEAK_DROP_DB &&
+      isWithinActiveIntervals(f.timeSec, activeIntervals);
 
     return voiced
       ? f
@@ -512,7 +562,19 @@ export async function extractMelodyWithBackend(
   options?: MelodyExtractionOptions,
 ): Promise<MelodyExtractionResult> {
   const rawFrames = await backend.extractFrames(mono16k, sampleRate, startTimeSec);
-  const frames = smoothOctaveContinuity(rawFrames);
+  const clarityMin = options?.clarityMin;
+  const activeIntervals = options?.activeIntervals;
+  const filteredFrames =
+    clarityMin !== undefined || activeIntervals !== undefined
+      ? rawFrames.map((f) => {
+          const keep =
+            f.voiced &&
+            (clarityMin === undefined || f.confidence >= clarityMin) &&
+            isWithinActiveIntervals(f.timeSec, activeIntervals);
+          return keep ? f : { ...f, voiced: false, frequencyHz: 0, midi: 0 };
+        })
+      : rawFrames;
+  const frames = smoothOctaveContinuity(filteredFrames);
   const bars = quantizeFramesToBars(frames, undefined, options);
   return { frames, bars };
 }

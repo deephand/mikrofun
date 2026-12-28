@@ -35,6 +35,45 @@ export { ChunkSeparator, isWebGpuAvailable, separateMidSideChunk } from './separ
 export type { SeparatorInitOptions, SeparatorStatus } from './separator';
 export type { SeparationWorkerRequest, SeparationWorkerResponse } from './separation.worker';
 
+export {
+  DEFAULT_MDX_VOC_FT_URL,
+  DEFAULT_MDX_VOC_FT_URLS,
+  MDX_CHUNK_SIZE,
+  MDX_COMPENSATE,
+  MDX_DEFAULT_OVERLAP,
+  MDX_DIM_F,
+  MDX_DIM_T,
+  MDX_HOP_LENGTH,
+  MDX_N_FFT,
+  MDX_SAMPLE_RATE,
+  MDX_TRIM,
+  fft7680,
+  ifft7680,
+  mdxStftForward,
+  mdxStftInverse,
+  resampleChannelCubic,
+  resampleStereo,
+  runMdxSegmented,
+} from './mdxStft';
+
+export {
+  DEFAULT_ROFORMER_URL,
+  ROFORMER_CHUNK_SIZE,
+  ROFORMER_DEFAULT_OVERLAP,
+  ROFORMER_DIM_F,
+  ROFORMER_DIM_T,
+  ROFORMER_FEATURES,
+  ROFORMER_HOP_LENGTH,
+  ROFORMER_MASK_ELEMENTS,
+  ROFORMER_MASK_FREQ_STEREO,
+  ROFORMER_N_FFT,
+  ROFORMER_SAMPLE_RATE,
+  ROFORMER_TRIM,
+  roformerApplyComplexMaskAndIstft,
+  roformerStftForward,
+  runRoformerSegmented,
+} from './roformerStft';
+
 export { SongOpfsCache, buildCacheKey } from './opfsCache';
 export type { CachedSongData, CachedSongSaveInput } from './opfsCache';
 

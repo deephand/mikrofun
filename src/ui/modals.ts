@@ -93,8 +93,16 @@ export class StageModalsController {
                 <span class="px-2 py-0.5 rounded-full text-xs font-semibold ${
                   entry.modelId === 'dsp-midside'
                     ? 'bg-amber-500/20 text-amber-300 border border-amber-400/30'
-                    : 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
-                }">${entry.modelId === 'dsp-midside' ? 'Fast Mode' : 'Advanced AI'}</span>
+                    : entry.modelId === 'roformer-webgpu'
+                      ? 'bg-violet-500/20 text-violet-200 border border-violet-400/35'
+                      : 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                }">${
+                  entry.modelId === 'dsp-midside'
+                    ? 'Fast Mode'
+                    : entry.modelId === 'roformer-webgpu'
+                      ? 'RoFormer AI'
+                      : 'MDX AI'
+                }</span>
                 ${entry.hasPitchBars ? '<span class="text-xs text-sky-300">Melody</span>' : ''}
                 ${entry.hasLyrics ? '<span class="text-xs text-violet-300">Lyrics</span>' : ''}
               </div>

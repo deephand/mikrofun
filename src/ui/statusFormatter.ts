@@ -89,6 +89,7 @@ export interface BackgroundModelStatus {
   readonly ready: boolean;
   readonly provider: 'webgpu' | 'wasm' | 'dsp';
   readonly isPreviewDsp: boolean;
+  readonly modelId?: SeparationModelId;
 }
 
 /** Inputs required to derive the always-visible `[data-testid="live-status-pill"]`. */
@@ -443,19 +444,21 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
   }
 
   const provider = snap.modelProgress?.executionProvider;
+  const isRoformer = snap.modelId === 'roformer-webgpu' || Boolean(snap.advancedSeparation);
+  const aiName = isRoformer ? 'RoFormer AI' : 'MDX AI';
   let modelBadgeText: string;
   let modelBadgeTone: 'amber' | 'emerald' | 'sky';
   if (snap.isPreviewDsp || provider === 'dsp') {
     modelBadgeText = 'Fast Mode';
     modelBadgeTone = 'amber';
-  } else if (provider === 'wasm') {
-    modelBadgeText = 'Advanced AI';
-    modelBadgeTone = 'sky';
   } else if (snap.status === 'loading-model') {
-    modelBadgeText = 'Advanced AI · Loading';
+    modelBadgeText = `${aiName} · Loading`;
     modelBadgeTone = 'amber';
+  } else if (provider === 'wasm') {
+    modelBadgeText = aiName;
+    modelBadgeTone = 'sky';
   } else {
-    modelBadgeText = 'Advanced AI';
+    modelBadgeText = aiName;
     modelBadgeTone = 'emerald';
   }
 
@@ -627,20 +630,25 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
 
   if (backgroundModel) {
     const mp = backgroundModel.progress;
+    const isRoformer = backgroundModel.modelId === 'roformer-webgpu';
+    const labelNoun = isRoformer ? 'RoFormer' : 'AI Model';
     if (!backgroundModel.ready && mp) {
       if (mp.phase === 'compiling') {
-        const compileLabel =
-          mp.executionProvider === 'webgpu'
-            ? 'Preloading WebGPU…'
-            : mp.executionProvider === 'wasm'
-              ? 'Preloading WASM…'
-              : 'Preloading AI Model…';
-        return { label: compileLabel, tone: 'amber', pulse: true, spinning: true };
+        return { label: `Compiling ${labelNoun}…`, tone: 'amber', pulse: true, spinning: true };
       }
       if (mp.phase === 'downloading') {
+        if (mp.totalBytes !== undefined && mp.totalBytes > 0 && mp.percent !== undefined) {
+          const pct = Math.max(0, Math.min(100, Math.round(mp.percent)));
+          return {
+            label: `Downloading ${labelNoun} · ${formatMegabytes(mp.loadedBytes)} / ${formatMegabytes(mp.totalBytes)} MB (${pct}%)`,
+            tone: 'amber',
+            pulse: true,
+            spinning: true,
+          };
+        }
         if (mp.percent !== undefined) {
           return {
-            label: `Preloading AI Model · ${Math.max(0, Math.min(100, Math.round(mp.percent)))}%`,
+            label: `Downloading ${labelNoun} · ${Math.max(0, Math.min(100, Math.round(mp.percent)))}%`,
             tone: 'amber',
             pulse: true,
             spinning: true,
@@ -648,20 +656,25 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
         }
         if (mp.loadedBytes > 0) {
           return {
-            label: `Preloading AI Model · ${formatMegabytes(mp.loadedBytes)} MB`,
+            label: `Downloading ${labelNoun} · ${formatMegabytes(mp.loadedBytes)} MB`,
             tone: 'amber',
             pulse: true,
             spinning: true,
           };
         }
-        return { label: 'Preloading AI Model…', tone: 'amber', pulse: true, spinning: true };
+        return { label: `Downloading ${labelNoun}…`, tone: 'amber', pulse: true, spinning: true };
       }
     }
     if (backgroundModel.ready) {
       if (backgroundModel.isPreviewDsp || backgroundModel.provider === 'dsp') {
-        return { label: 'Ready', tone: 'emerald', pulse: false, spinning: false };
+        return { label: 'Fast Mode', tone: 'emerald', pulse: false, spinning: false };
       }
-      return { label: 'Advanced AI Ready', tone: 'emerald', pulse: false, spinning: false };
+      return {
+        label: isRoformer ? 'RoFormer Ready' : 'AI Ready',
+        tone: 'emerald',
+        pulse: false,
+        spinning: false,
+      };
     }
   }
 

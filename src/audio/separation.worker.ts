@@ -15,9 +15,31 @@ import type {
   SeparatedChunk,
   SeparationModelId,
 } from '../types/karaoke';
+import {
+  DEFAULT_MDX_VOC_FT_URLS,
+  MDX_COMPENSATE,
+  MDX_DEFAULT_OVERLAP,
+  MDX_DIM_F,
+  MDX_DIM_T,
+  MDX_SAMPLE_RATE,
+  mdxStftForward,
+  mdxStftInverse,
+  resampleStereo,
+  runMdxSegmented,
+} from './mdxStft';
 import { downsampleStereoTo16kMono } from './overlapAdd';
+import {
+  ROFORMER_DEFAULT_OVERLAP,
+  ROFORMER_DIM_T,
+  ROFORMER_FEATURES,
+  ROFORMER_SAMPLE_RATE,
+  roformerApplyComplexMaskAndIstft,
+  roformerStftForward,
+  runRoformerSegmented,
+} from './roformerStft';
 
 const DOWNLOAD_PROGRESS_THROTTLE_MS = 100;
+const MODEL_CACHE_NAME = 'mikrofun-models-v1';
 
 /** Requests posted from `ChunkSeparator` to this worker. */
 export type SeparationWorkerRequest =
@@ -76,18 +98,29 @@ interface MinimalWorkerScope {
 interface OrtTensorLike {
   readonly data: Float32Array | ArrayLike<number>;
   readonly dims: readonly number[];
+  dispose?(): void;
+}
+
+interface OrtValueMetadataLike {
+  readonly name?: string;
+  readonly isTensor?: boolean;
+  readonly shape?: readonly (number | string)[];
 }
 
 interface OrtSessionLike {
   readonly inputNames: readonly string[];
   readonly outputNames: readonly string[];
+  readonly inputMetadata?: readonly OrtValueMetadataLike[] | Record<string, OrtValueMetadataLike>;
   run(feeds: Record<string, OrtTensorLike>): Promise<Record<string, OrtTensorLike>>;
   release(): Promise<void>;
 }
 
+type OnnxModelArch = 'mdx-4d' | 'roformer-stft' | 'waveform-3d';
+
 const workerScope = globalThis as unknown as MinimalWorkerScope;
 
 let activeModelId: SeparationModelId = 'dsp-midside';
+let activeOnnxArch: OnnxModelArch = 'waveform-3d';
 let ortSession: OrtSessionLike | null = null;
 let ortTensorCtor: (new (type: 'float32', data: Float32Array, dims: readonly number[]) => OrtTensorLike) | null = null;
 
@@ -113,7 +146,71 @@ function postInitProgress(requestId: number, progress: ModelLoadProgress): void 
   });
 }
 
-async function fetchModelBytesWithProgress(
+function resolveCandidateUrls(primaryUrl: string): readonly string[] {
+  if (DEFAULT_MDX_VOC_FT_URLS.includes(primaryUrl)) {
+    return [primaryUrl, ...DEFAULT_MDX_VOC_FT_URLS.filter((u) => u !== primaryUrl)];
+  }
+  return [primaryUrl];
+}
+
+async function openModelCache(): Promise<Cache | null> {
+  if (typeof caches === 'undefined') {
+    return null;
+  }
+  try {
+    return await caches.open(MODEL_CACHE_NAME);
+  } catch {
+    return null;
+  }
+}
+
+async function tryReadFromModelCache(
+  cache: Cache | null,
+  urls: readonly string[]
+): Promise<Uint8Array | null> {
+  if (!cache) {
+    return null;
+  }
+  for (const url of urls) {
+    try {
+      const hit = await cache.match(url);
+      if (hit && hit.ok) {
+        const buffer = await hit.arrayBuffer();
+        if (buffer.byteLength > 0) {
+          return new Uint8Array(buffer);
+        }
+      }
+    } catch {
+      // Ignore corrupt or inaccessible cache entries and fall back to network.
+    }
+  }
+  return null;
+}
+
+async function tryStoreInModelCache(
+  cache: Cache | null,
+  cacheKeyUrl: string,
+  modelBytes: Uint8Array
+): Promise<void> {
+  if (!cache) {
+    return;
+  }
+  try {
+    const standaloneBuffer = modelBytes.slice().buffer;
+    const response = new Response(standaloneBuffer, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(modelBytes.byteLength),
+      },
+    });
+    await cache.put(cacheKeyUrl, response);
+  } catch {
+    // Cache API quota exceeded or opaque origin — keep running from in-memory bytes.
+  }
+}
+
+async function fetchSingleUrlWithProgress(
   requestId: number,
   modelUrl: string
 ): Promise<Uint8Array> {
@@ -203,6 +300,88 @@ async function fetchModelBytesWithProgress(
 }
 
 /**
+ * Load ONNX model bytes from local Cache API (`mikrofun-models-v1`) on hit, or
+ * stream-download with progress across primary + mirror fallback URLs and persist to Cache API.
+ */
+async function loadModelBytesWithCacheAndMirrors(
+  requestId: number,
+  primaryUrl: string
+): Promise<Uint8Array> {
+  const candidates = resolveCandidateUrls(primaryUrl);
+  const cache = await openModelCache();
+  const cachedBytes = await tryReadFromModelCache(cache, candidates);
+
+  if (cachedBytes) {
+    postInitProgress(requestId, {
+      phase: 'downloading',
+      loadedBytes: cachedBytes.byteLength,
+      totalBytes: cachedBytes.byteLength,
+      percent: 100,
+      message: `Loaded vocal-removal model from local cache (${formatMegabytes(cachedBytes.byteLength)} MB)`,
+    });
+    return cachedBytes;
+  }
+
+  let lastError: Error | null = null;
+  for (const url of candidates) {
+    try {
+      const downloaded = await fetchSingleUrlWithProgress(requestId, url);
+      await tryStoreInModelCache(cache, primaryUrl, downloaded);
+      return downloaded;
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(`Failed to fetch model from ${url}.`);
+    }
+  }
+
+  throw lastError ?? new Error(`Failed to download ONNX model from ${primaryUrl}.`);
+}
+
+function getFirstInputShape(session: OrtSessionLike): readonly (number | string)[] | undefined {
+  const meta = session.inputMetadata;
+  if (!meta) {
+    return undefined;
+  }
+  if (Array.isArray(meta)) {
+    const first = meta[0] as OrtValueMetadataLike | undefined;
+    return first?.shape;
+  }
+  const inputName = session.inputNames[0];
+  if (!inputName) {
+    return undefined;
+  }
+  const entry = (meta as Record<string, OrtValueMetadataLike | undefined>)[inputName];
+  return entry?.shape;
+}
+
+function detectOnnxArchitecture(session: OrtSessionLike, modelId: SeparationModelId): OnnxModelArch {
+  const shape = getFirstInputShape(session);
+  if (shape) {
+    if (
+      shape.length === 4 &&
+      shape[1] === 4 &&
+      shape[2] === MDX_DIM_F &&
+      shape[3] === MDX_DIM_T
+    ) {
+      return 'mdx-4d';
+    }
+    if (
+      shape.length === 3 &&
+      shape[1] === ROFORMER_DIM_T &&
+      shape[2] === ROFORMER_FEATURES
+    ) {
+      return 'roformer-stft';
+    }
+  }
+  if (modelId === 'roformer-webgpu') {
+    return 'roformer-stft';
+  }
+  if (modelId === 'mdx-voc-ft-webgpu' || modelId === 'mdx-karaoke-webgpu') {
+    return 'mdx-4d';
+  }
+  return 'waveform-3d';
+}
+
+/**
  * Instant Mid/Side stereo DSP separation (`mid = (L+R)/2`, `side = (L-R)/2`).
  * Used as a zero-download preview fallback when no ONNX model URL is attached.
  */
@@ -250,6 +429,7 @@ async function releaseSession(): Promise<void> {
   } finally {
     ortSession = null;
     ortTensorCtor = null;
+    activeOnnxArch = 'waveform-3d';
   }
 }
 
@@ -283,8 +463,11 @@ async function handleInit(
     return;
   }
 
-  const modelBytes = await fetchModelBytesWithProgress(requestId, modelUrl);
+  const modelBytes = await loadModelBytesWithCacheAndMirrors(requestId, modelUrl);
   const ort = await import('onnxruntime-web');
+  // Single-threaded WASM avoids SharedArrayBuffer errors on static hosts without COOP/COEP headers (e.g. GitHub Pages).
+  ort.env.wasm.numThreads = 1;
+
   const providers: ('webgpu' | 'wasm')[] = preferWebGpu ? ['webgpu', 'wasm'] : ['wasm'];
   let chosenProvider: 'webgpu' | 'wasm' = 'wasm';
 
@@ -308,6 +491,7 @@ async function handleInit(
       ortSession = session as unknown as OrtSessionLike;
       ortTensorCtor = ort.Tensor as unknown as typeof ortTensorCtor;
       activeModelId = modelId;
+      activeOnnxArch = detectOnnxArchitecture(ortSession, modelId);
       chosenProvider = provider;
       break;
     } catch {
@@ -338,6 +522,99 @@ async function handleInit(
   });
 }
 
+async function runMdxChunk(
+  session: OrtSessionLike,
+  TensorCtor: new (type: 'float32', data: Float32Array, dims: readonly number[]) => OrtTensorLike,
+  chunk: AudioChunk,
+  n: number,
+  inputName: string,
+  firstOutputName: string
+): Promise<{ readonly vocalLeft: Float32Array; readonly vocalRight: Float32Array }> {
+  const srcLeft = chunk.left.subarray(0, n);
+  const srcRight = chunk.right.subarray(0, n);
+  const stereo44k =
+    chunk.sampleRate === MDX_SAMPLE_RATE
+      ? { left: srcLeft, right: srcRight }
+      : resampleStereo(srcLeft, srcRight, chunk.sampleRate, MDX_SAMPLE_RATE);
+
+  const voc44k = await runMdxSegmented(
+    stereo44k.left,
+    stereo44k.right,
+    async (segLeft, segRight) => {
+      const specIn = mdxStftForward(segLeft, segRight, true);
+      const inputTensor = new TensorCtor('float32', specIn, [1, 4, MDX_DIM_F, MDX_DIM_T]);
+      let rawOut: OrtTensorLike | undefined;
+      try {
+        const outputs = await session.run({ [inputName]: inputTensor });
+        rawOut = outputs[firstOutputName];
+        if (!rawOut) {
+          throw new Error('MDX ONNX separation model returned an empty output map.');
+        }
+        const outFloat =
+          rawOut.data instanceof Float32Array ? rawOut.data : Float32Array.from(rawOut.data);
+        return mdxStftInverse(outFloat);
+      } finally {
+        inputTensor.dispose?.();
+        rawOut?.dispose?.();
+      }
+    },
+    MDX_DEFAULT_OVERLAP,
+    MDX_COMPENSATE
+  );
+
+  if (chunk.sampleRate === MDX_SAMPLE_RATE && voc44k.left.length === n) {
+    return { vocalLeft: voc44k.left, vocalRight: voc44k.right };
+  }
+  const back = resampleStereo(voc44k.left, voc44k.right, MDX_SAMPLE_RATE, chunk.sampleRate, n);
+  return { vocalLeft: back.left, vocalRight: back.right };
+}
+
+async function runRoformerChunk(
+  session: OrtSessionLike,
+  TensorCtor: new (type: 'float32', data: Float32Array, dims: readonly number[]) => OrtTensorLike,
+  chunk: AudioChunk,
+  n: number,
+  inputName: string,
+  firstOutputName: string
+): Promise<{ readonly vocalLeft: Float32Array; readonly vocalRight: Float32Array }> {
+  const srcLeft = chunk.left.subarray(0, n);
+  const srcRight = chunk.right.subarray(0, n);
+  const stereo44k =
+    chunk.sampleRate === ROFORMER_SAMPLE_RATE
+      ? { left: srcLeft, right: srcRight }
+      : resampleStereo(srcLeft, srcRight, chunk.sampleRate, ROFORMER_SAMPLE_RATE);
+
+  const voc44k = await runRoformerSegmented(
+    stereo44k.left,
+    stereo44k.right,
+    async (segLeft, segRight) => {
+      const stftIn = roformerStftForward(segLeft, segRight);
+      const inputTensor = new TensorCtor('float32', stftIn, [1, ROFORMER_DIM_T, ROFORMER_FEATURES]);
+      let rawOut: OrtTensorLike | undefined;
+      try {
+        const outputs = await session.run({ [inputName]: inputTensor });
+        rawOut = outputs[firstOutputName];
+        if (!rawOut) {
+          throw new Error('BS-RoFormer ONNX separation model returned an empty output map.');
+        }
+        const maskFloat =
+          rawOut.data instanceof Float32Array ? rawOut.data : Float32Array.from(rawOut.data);
+        return roformerApplyComplexMaskAndIstft(stftIn, maskFloat);
+      } finally {
+        inputTensor.dispose?.();
+        rawOut?.dispose?.();
+      }
+    },
+    ROFORMER_DEFAULT_OVERLAP
+  );
+
+  if (chunk.sampleRate === ROFORMER_SAMPLE_RATE && voc44k.left.length === n) {
+    return { vocalLeft: voc44k.left, vocalRight: voc44k.right };
+  }
+  const back = resampleStereo(voc44k.left, voc44k.right, ROFORMER_SAMPLE_RATE, chunk.sampleRate, n);
+  return { vocalLeft: back.left, vocalRight: back.right };
+}
+
 async function runOnnxChunk(chunk: AudioChunk): Promise<SeparatedChunk> {
   if (!ortSession || !ortTensorCtor) {
     return runMidSideDsp(chunk, 'dsp-midside');
@@ -345,29 +622,47 @@ async function runOnnxChunk(chunk: AudioChunk): Promise<SeparatedChunk> {
 
   const startMs = performance.now();
   const n = Math.min(chunk.left.length, chunk.right.length);
-  const inputData = new Float32Array(2 * n);
-  inputData.set(chunk.left.subarray(0, n), 0);
-  inputData.set(chunk.right.subarray(0, n), n);
-
   const inputName = ortSession.inputNames[0];
-  if (!inputName) {
-    throw new Error('Loaded ONNX separation model exposes no input tensor.');
-  }
-  const inputTensor = new ortTensorCtor('float32', inputData, [1, 2, n]);
-  const outputs = await ortSession.run({ [inputName]: inputTensor });
-
   const firstOutputName = ortSession.outputNames[0];
-  const rawOut = firstOutputName ? outputs[firstOutputName] : undefined;
-  if (!rawOut) {
-    throw new Error('ONNX separation model returned an empty output map.');
+  if (!inputName || !firstOutputName) {
+    throw new Error('Loaded ONNX separation model exposes missing input/output tensor names.');
   }
 
-  const outFloat =
-    rawOut.data instanceof Float32Array ? rawOut.data : Float32Array.from(rawOut.data);
-  const vocalLeft = outFloat.slice(0, n);
-  const vocalRight = outFloat.length >= 2 * n ? outFloat.slice(n, 2 * n) : vocalLeft.slice();
+  let vocalLeft: Float32Array;
+  let vocalRight: Float32Array;
 
-  // Derive instrumental by phase-coherent subtraction (`mix - vocals`) when a single vocal tensor is output.
+  if (activeOnnxArch === 'mdx-4d') {
+    const res = await runMdxChunk(ortSession, ortTensorCtor, chunk, n, inputName, firstOutputName);
+    vocalLeft = res.vocalLeft;
+    vocalRight = res.vocalRight;
+  } else if (activeOnnxArch === 'roformer-stft') {
+    const res = await runRoformerChunk(ortSession, ortTensorCtor, chunk, n, inputName, firstOutputName);
+    vocalLeft = res.vocalLeft;
+    vocalRight = res.vocalRight;
+  } else {
+    const inputData = new Float32Array(2 * n);
+    inputData.set(chunk.left.subarray(0, n), 0);
+    inputData.set(chunk.right.subarray(0, n), n);
+
+    const inputTensor = new ortTensorCtor('float32', inputData, [1, 2, n]);
+    let rawOut: OrtTensorLike | undefined;
+    try {
+      const outputs = await ortSession.run({ [inputName]: inputTensor });
+      rawOut = outputs[firstOutputName];
+      if (!rawOut) {
+        throw new Error('ONNX separation model returned an empty output map.');
+      }
+      const outFloat =
+        rawOut.data instanceof Float32Array ? rawOut.data : Float32Array.from(rawOut.data);
+      vocalLeft = outFloat.slice(0, n);
+      vocalRight = outFloat.length >= 2 * n ? outFloat.slice(n, 2 * n) : vocalLeft.slice();
+    } finally {
+      inputTensor.dispose?.();
+      rawOut?.dispose?.();
+    }
+  }
+
+  // Derive instrumental by phase-coherent subtraction (`mix - vocals`).
   const instrumentalLeft = new Float32Array(n);
   const instrumentalRight = new Float32Array(n);
   for (let i = 0; i < n; i++) {

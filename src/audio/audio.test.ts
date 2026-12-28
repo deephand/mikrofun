@@ -3,7 +3,19 @@ import { describe, expect, it } from 'vitest';
 import type { AudioChunk, ModelLoadProgress, SeparatedChunk } from '../types/karaoke';
 import {
   ChunkSeparator,
+  DEFAULT_MDX_VOC_FT_URL,
+  DEFAULT_MDX_VOC_FT_URLS,
+  DEFAULT_ROFORMER_URL,
+  MDX_CHUNK_SIZE,
+  MDX_DIM_F,
+  MDX_DIM_T,
+  MDX_SAMPLE_RATE,
   OverlapAddStitcher,
+  ROFORMER_CHUNK_SIZE,
+  ROFORMER_DIM_T,
+  ROFORMER_FEATURES,
+  ROFORMER_MASK_ELEMENTS,
+  ROFORMER_SAMPLE_RATE,
   RollingTabCapture,
   SongOpfsCache,
   YT_PLAYER_STATE,
@@ -12,8 +24,14 @@ import {
   downsampleStereoTo16kMono,
   fetchYouTubeOEmbed,
   mapYouTubePlayerState,
+  mdxStftForward,
+  mdxStftInverse,
   parseYouTubeTimestamp,
   parseYouTubeUrl,
+  resampleStereo,
+  roformerApplyComplexMaskAndIstft,
+  roformerStftForward,
+  runMdxSegmented,
   separateMidSideChunk,
   shouldSeekVideoForDrift,
 } from './index';
@@ -558,5 +576,175 @@ describe('opfsCache.ts — key sanitization and safe non-OPFS fallback', () => {
     expect(await cache.listCachedSongs()).toEqual([]);
     expect(await cache.hasSong('5qChxU4BHVE')).toBe(false);
     expect(await cache.loadSong('5qChxU4BHVE')).toBeNull();
+  });
+});
+
+describe('mdxStft.ts — UVR-MDX-NET-Voc_FT N=7680 STFT/iSTFT, resampling & segmentation', () => {
+  it('exposes verified HuggingFace CDN URLs for MDX-Voc-FT and BS-RoFormer', () => {
+    expect(DEFAULT_MDX_VOC_FT_URLS.length).toBeGreaterThanOrEqual(3);
+    expect(DEFAULT_MDX_VOC_FT_URL).toBe(DEFAULT_MDX_VOC_FT_URLS[0]);
+    for (const url of DEFAULT_MDX_VOC_FT_URLS) {
+      expect(url.startsWith('https://huggingface.co/')).toBe(true);
+      expect(url.endsWith('UVR-MDX-NET-Voc_FT.onnx')).toBe(true);
+    }
+    expect(DEFAULT_ROFORMER_URL.startsWith('https://huggingface.co/')).toBe(true);
+    expect(DEFAULT_ROFORMER_URL.endsWith('.onnx')).toBe(true);
+  });
+
+  it('reconstructs a 261,120-sample 440 Hz + 1200 Hz stereo signal with < 1e-4 error and zeroes bins 0..2', () => {
+    const left = new Float32Array(MDX_CHUNK_SIZE);
+    const right = new Float32Array(MDX_CHUNK_SIZE);
+    // Smooth cosine edge taper avoids >17.64 kHz reflect-boundary discontinuities above dim_f=3072.
+    const taperLen = 4096;
+    for (let i = 0; i < MDX_CHUNK_SIZE; i++) {
+      let env = 1;
+      if (i < taperLen) {
+        env = 0.5 * (1 - Math.cos((Math.PI * i) / taperLen));
+      } else if (i >= MDX_CHUNK_SIZE - taperLen) {
+        env = 0.5 * (1 - Math.cos((Math.PI * (MDX_CHUNK_SIZE - 1 - i)) / taperLen));
+      }
+      const t = i / MDX_SAMPLE_RATE;
+      left[i] = env * (0.5 * Math.sin(2 * Math.PI * 440 * t) + 0.3 * Math.cos(2 * Math.PI * 1200 * t));
+      right[i] = env * (0.4 * Math.sin(2 * Math.PI * 660 * t) - 0.25 * Math.cos(2 * Math.PI * 1800 * t));
+    }
+
+    const spec = mdxStftForward(left, right, true);
+    expect(spec.length).toBe(4 * MDX_DIM_F * MDX_DIM_T);
+
+    // Bins 0, 1, 2 must be strictly zeroed across all 4 channels and 256 frames.
+    for (let c = 0; c < 4; c++) {
+      for (let f = 0; f < 3; f++) {
+        for (let t = 0; t < MDX_DIM_T; t++) {
+          expect(spec[(c * MDX_DIM_F + f) * MDX_DIM_T + t]).toBe(0);
+        }
+      }
+    }
+
+    const rec = mdxStftInverse(spec);
+    expect(rec.left.length).toBe(MDX_CHUNK_SIZE);
+    expect(rec.right.length).toBe(MDX_CHUNK_SIZE);
+
+    let maxErr = 0;
+    for (let i = 0; i < MDX_CHUNK_SIZE; i++) {
+      maxErr = Math.max(
+        maxErr,
+        Math.abs((rec.left[i] ?? 0) - (left[i] ?? 0)),
+        Math.abs((rec.right[i] ?? 0) - (right[i] ?? 0))
+      );
+    }
+    expect(maxErr).toBeLessThan(1e-4);
+  });
+
+  it('resamples 48 kHz <-> 44.1 kHz stereo cleanly and blends multi-window MDX segments', async () => {
+    const sr48 = 48000;
+    const n48 = 4800; // 0.1 s
+    const inL = new Float32Array(n48);
+    const inR = new Float32Array(n48);
+    for (let i = 0; i < n48; i++) {
+      const t = i / sr48;
+      inL[i] = 0.5 * Math.sin(2 * Math.PI * 440 * t);
+      inR[i] = 0.4 * Math.cos(2 * Math.PI * 880 * t);
+    }
+
+    const down = resampleStereo(inL, inR, sr48, MDX_SAMPLE_RATE);
+    expect(down.left.length).toBe(4410);
+    const back = resampleStereo(down.left, down.right, MDX_SAMPLE_RATE, sr48, n48);
+    expect(back.left.length).toBe(n48);
+
+    let maxResampleErr = 0;
+    for (let i = 16; i < n48 - 16; i++) {
+      maxResampleErr = Math.max(
+        maxResampleErr,
+        Math.abs((back.left[i] ?? 0) - (inL[i] ?? 0)),
+        Math.abs((back.right[i] ?? 0) - (inR[i] ?? 0))
+      );
+    }
+    expect(maxResampleErr).toBeLessThan(5e-3);
+
+    // 8.0 s stereo chunk (352,800 samples) -> 2 overlapping MDX segments, identity pass-through.
+    const len8s = MDX_SAMPLE_RATE * 8;
+    const mixL = new Float32Array(len8s);
+    const mixR = new Float32Array(len8s);
+    for (let i = 0; i < len8s; i++) {
+      mixL[i] = Math.sin((2 * Math.PI * 440 * i) / MDX_SAMPLE_RATE);
+      mixR[i] = Math.cos((2 * Math.PI * 330 * i) / MDX_SAMPLE_RATE);
+    }
+
+    let segmentCalls = 0;
+    const stitched = await runMdxSegmented(
+      mixL,
+      mixR,
+      async (segL, segR) => {
+        segmentCalls += 1;
+        expect(segL.length).toBe(MDX_CHUNK_SIZE);
+        expect(segR.length).toBe(MDX_CHUNK_SIZE);
+        return { left: segL.slice(), right: segR.slice() };
+      },
+      0.25,
+      1.0
+    );
+
+    expect(segmentCalls).toBe(2);
+    expect(stitched.left.length).toBe(len8s);
+    let maxSegErr = 0;
+    for (let i = 0; i < len8s; i++) {
+      maxSegErr = Math.max(
+        maxSegErr,
+        Math.abs((stitched.left[i] ?? 0) - (mixL[i] ?? 0)),
+        Math.abs((stitched.right[i] ?? 0) - (mixR[i] ?? 0))
+      );
+    }
+    expect(maxSegErr).toBeLessThan(1e-5);
+  });
+});
+
+describe('roformerStft.ts — BS-RoFormer N=2048 STFT, complex-mask & iSTFT', () => {
+  it('reconstructs a 352,800-sample stereo signal with unity complex mask (1 + 0i) within < 1e-4 error', () => {
+    const left = new Float32Array(ROFORMER_CHUNK_SIZE);
+    const right = new Float32Array(ROFORMER_CHUNK_SIZE);
+    for (let i = 0; i < ROFORMER_CHUNK_SIZE; i++) {
+      const t = i / ROFORMER_SAMPLE_RATE;
+      left[i] = 0.5 * Math.sin(2 * Math.PI * 440 * t) + 0.3 * Math.cos(2 * Math.PI * 1200 * t);
+      right[i] = 0.4 * Math.sin(2 * Math.PI * 660 * t) - 0.25 * Math.cos(2 * Math.PI * 1800 * t);
+    }
+
+    const stft = roformerStftForward(left, right);
+    expect(stft.length).toBe(ROFORMER_DIM_T * ROFORMER_FEATURES);
+
+    // Unity complex mask (1 + 0i) across all 2050 freq*stereo x 801 frames
+    const unityMask = new Float32Array(ROFORMER_MASK_ELEMENTS);
+    for (let i = 0; i < ROFORMER_MASK_ELEMENTS; i += 2) {
+      unityMask[i] = 1.0;
+    }
+
+    const rec = roformerApplyComplexMaskAndIstft(stft, unityMask);
+    expect(rec.left.length).toBe(ROFORMER_CHUNK_SIZE);
+    expect(rec.right.length).toBe(ROFORMER_CHUNK_SIZE);
+
+    let maxErr = 0;
+    for (let i = 0; i < ROFORMER_CHUNK_SIZE; i++) {
+      maxErr = Math.max(
+        maxErr,
+        Math.abs((rec.left[i] ?? 0) - (left[i] ?? 0)),
+        Math.abs((rec.right[i] ?? 0) - (right[i] ?? 0))
+      );
+    }
+    expect(maxErr).toBeLessThan(1e-4);
+
+    // Half-gain mask (0.5 + 0i) scales reconstructed waveform by exact 0.5
+    const halfMask = new Float32Array(ROFORMER_MASK_ELEMENTS);
+    for (let i = 0; i < ROFORMER_MASK_ELEMENTS; i += 2) {
+      halfMask[i] = 0.5;
+    }
+    const halfRec = roformerApplyComplexMaskAndIstft(stft, halfMask);
+    let maxHalfErr = 0;
+    for (let i = 0; i < ROFORMER_CHUNK_SIZE; i += 64) {
+      maxHalfErr = Math.max(
+        maxHalfErr,
+        Math.abs((halfRec.left[i] ?? 0) - 0.5 * (left[i] ?? 0)),
+        Math.abs((halfRec.right[i] ?? 0) - 0.5 * (right[i] ?? 0))
+      );
+    }
+    expect(maxHalfErr).toBeLessThan(1e-4);
   });
 });

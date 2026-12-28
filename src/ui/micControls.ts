@@ -30,6 +30,11 @@ export class MicSessionController {
     this.onSample = onSample;
   }
 
+  /** Return true when live microphone pitch tracking is actively running. */
+  public isActive(): boolean {
+    return Boolean(this.tracker?.isRunning());
+  }
+
   /** Toggle live microphone pitch tracking on or off. */
   public async toggle(): Promise<void> {
     if (this.tracker?.isRunning()) {

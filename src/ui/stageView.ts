@@ -53,6 +53,10 @@ export interface StageDomRefs {
   readonly scoreStreakEl: HTMLElement;
   readonly scoreBreakdownEl: HTMLElement;
 
+  readonly micReadyPrompt: HTMLElement;
+  readonly micPromptEnableBtn: HTMLButtonElement;
+  readonly micPromptDismissBtn: HTMLButtonElement;
+
   readonly captureHud: HTMLElement;
   readonly captureSpinner: SVGSVGElement;
   readonly captureDot: HTMLElement;
@@ -90,9 +94,11 @@ export interface StageDomRefs {
   readonly simSingingBtn: HTMLButtonElement;
   readonly toggleMelodyBtn: HTMLButtonElement;
   readonly toggleScoreBtn: HTMLButtonElement;
+  readonly toggleVideoBgBtn: HTMLButtonElement;
   readonly speakerModeBtn: HTMLButtonElement;
   readonly advancedSeparationBtn: HTMLButtonElement;
   readonly advancedSeparationWarning: HTMLElement;
+  readonly customModelDetails: HTMLDetailsElement;
   readonly advancedModelUrlInput: HTMLInputElement;
   readonly octaveBtn: HTMLButtonElement;
   readonly romanizationBtn: HTMLButtonElement;
@@ -148,6 +154,10 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     scoreStreakEl: requireElement<HTMLElement>(root, '[data-testid="score-streak"]'),
     scoreBreakdownEl: requireElement<HTMLElement>(root, '[data-testid="score-breakdown"]'),
 
+    micReadyPrompt: requireElement<HTMLElement>(root, '[data-testid="mic-ready-prompt"]'),
+    micPromptEnableBtn: requireElement<HTMLButtonElement>(root, '[data-testid="mic-prompt-enable"]'),
+    micPromptDismissBtn: requireElement<HTMLButtonElement>(root, '[data-testid="mic-prompt-dismiss"]'),
+
     captureHud: requireElement<HTMLElement>(root, '[data-testid="capture-hud"]'),
     captureSpinner: requireElement<SVGSVGElement>(root, '[data-testid="capture-spinner"]'),
     captureDot: requireElement<HTMLElement>(root, '[data-testid="capture-dot"]'),
@@ -191,9 +201,11 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     simSingingBtn: requireElement<HTMLButtonElement>(root, '[data-testid="simulate-singing-btn"]'),
     toggleMelodyBtn: requireElement<HTMLButtonElement>(root, '[data-testid="toggle-melody-btn"]'),
     toggleScoreBtn: requireElement<HTMLButtonElement>(root, '[data-testid="toggle-score-btn"]'),
+    toggleVideoBgBtn: requireElement<HTMLButtonElement>(root, '[data-testid="toggle-video-bg-btn"]'),
     speakerModeBtn: requireElement<HTMLButtonElement>(root, '[data-testid="speaker-mode-btn"]'),
     advancedSeparationBtn: requireElement<HTMLButtonElement>(root, '[data-testid="advanced-separation-btn"]'),
     advancedSeparationWarning: requireElement<HTMLElement>(root, '[data-testid="advanced-separation-warning"]'),
+    customModelDetails: requireElement<HTMLDetailsElement>(root, '[data-testid="custom-model-details"]'),
     advancedModelUrlInput: requireElement<HTMLInputElement>(root, '[data-testid="advanced-model-url-input"]'),
     octaveBtn: requireElement<HTMLButtonElement>(root, '[data-testid="octave-invariant-btn"]'),
     romanizationBtn: requireElement<HTMLButtonElement>(root, '[data-testid="romanization-btn"]'),
@@ -215,6 +227,12 @@ export function updateTrackLyricsPill(refs: StageDomRefs, hasLyrics: boolean): v
   refs.openLyricsBtn.className = hasLyrics
     ? 'group inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 hover:bg-violet-500/30 hover:border-violet-300/70 text-xs font-semibold text-emerald-200 hover:text-white transition cursor-pointer'
     : 'group inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-white/15 bg-white/8 hover:bg-violet-500/30 hover:border-violet-300/70 text-xs font-semibold text-zinc-200 hover:text-white transition cursor-pointer';
+}
+
+/** Show or hide the gentle 1-tap microphone prompt banner using mutually exclusive Tailwind classes. */
+export function setMicReadyPromptVisible(refs: StageDomRefs, visible: boolean): void {
+  refs.micReadyPrompt.classList.toggle('hidden', !visible);
+  refs.micReadyPrompt.classList.toggle('flex', visible);
 }
 
 /** Update the top-right Live Score (0-10,000), Circular SVG Accuracy Ring, Streak & S/A/B/C/D Rank HUD. */

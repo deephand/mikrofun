@@ -19,7 +19,7 @@ import {
   type TrackAudioBuffers,
 } from '../audio';
 import { autoSyncPlainLyricsToVocals } from '../lyrics';
-import { KaraokeScoringEngine } from '../pitch';
+import { KaraokeScoringEngine, extractMelodyFromVocalStem } from '../pitch';
 import type {
   LyricsTrack,
   MicPitchSample,
@@ -42,6 +42,7 @@ import { SimulatedSinger } from './simulatedSinger';
 import { bindStageControls } from './stageBindings';
 import {
   mountStageView,
+  setMicReadyPromptVisible,
   setSignedMsText,
   setTogglePillState,
   showStageToast,
@@ -78,6 +79,7 @@ export class KaraokeAppController {
   private octaveInvariant = true;
   private showMelody = true;
   private showScore = true;
+  private videoBackgroundVisible = true;
   private advancedSeparation = false;
   private settingsOpen = false;
   private lyricUserOffsetMs = 0;
@@ -103,6 +105,8 @@ export class KaraokeAppController {
   private activeVocalEntrySec = 0;
   private activeDurationSec = 0;
   private activeLyricsPlain = '';
+  private activeThumbnailUrl: string | undefined = undefined;
+  private activeTrackIsFastMode = false;
   private activeVocalMono16k: { readonly samples: Float32Array; readonly sampleRate: number } | null = null;
   private pendingPlainLyrics: string | null = null;
   private ytMountSeq = 0;
@@ -178,7 +182,11 @@ export class KaraokeAppController {
           buffers,
           lyrics,
           bars,
-          modelId === 'dsp-midside' ? 'Saved · Fast Mode' : 'Saved · Advanced AI',
+          modelId === 'dsp-midside'
+            ? 'Saved · Fast Mode'
+            : modelId === 'roformer-webgpu'
+              ? 'Saved · RoFormer AI'
+              : 'Saved · MDX AI',
         ),
       onStartEmbeddedYouTubeForCapture: async (videoId, startSec) => {
         await this.playback.pause();
@@ -215,7 +223,7 @@ export class KaraokeAppController {
 
   private async bootstrap(): Promise<void> {
     this.refs.advancedModelUrlInput.value = this.modals.getOnnxModelUrl();
-    // Non-blocking background model warmup before any YouTube link is pasted
+    // Non-blocking background MDX AI model warmup (cached once in browser Cache API)
     void this.captureFlow.preloadModel(this.resolveActiveModelUrl(), this.advancedSeparation);
     await this.refreshCacheUi(false);
   }
@@ -234,7 +242,11 @@ export class KaraokeAppController {
   }
 
   private async startFinalizedSingleTabKaraoke(result: FinalizedSingleTabKaraoke): Promise<void> {
-    const sourceBadge = result.isPreviewDsp ? 'Saved · Fast Mode' : 'Saved · Advanced AI';
+    const sourceBadge = result.isPreviewDsp
+      ? 'Saved · Fast Mode'
+      : result.modelId === 'roformer-webgpu'
+        ? 'Saved · RoFormer AI'
+        : 'Saved · MDX AI';
 
     if (result.autoSyncedPlainLyrics) {
       this.pendingPlainLyrics = null;
@@ -313,9 +325,15 @@ export class KaraokeAppController {
     this.refs.trackTitleEl.textContent = metadata.title;
     this.refs.trackArtistEl.textContent = metadata.artist;
     this.refs.trackSourceBadge.textContent = sourceLabel;
+    this.refs.trackSourceBadge.classList.remove('hidden');
+    this.activeTrackIsFastMode = sourceLabel.includes('Fast Mode');
     this.setAmbientThumbnail(metadata.thumbnailUrl);
 
+    // Gently prompt user to enable mic once a song is ready (never fire surprise getUserMedia!)
+    setMicReadyPromptVisible(this.refs, !this.micSession.isActive() && !this.simSinger.isEnabled());
+
     let effectiveLyrics = lyrics;
+    let lyricsUpdated = false;
     if (this.pendingPlainLyrics && (!effectiveLyrics || !effectiveLyrics.isSynced)) {
       effectiveLyrics = autoSyncPlainLyricsToVocals(
         this.pendingPlainLyrics,
@@ -323,6 +341,7 @@ export class KaraokeAppController {
         this.activeVocalMono16k.sampleRate,
         duration,
       );
+      lyricsUpdated = true;
       this.pendingPlainLyrics = null;
       this.captureFlow.setPendingPlainLyrics(null);
       showStageToast(
@@ -343,9 +362,23 @@ export class KaraokeAppController {
       this.updateLyricsPresenceUi(this.hasLoadedLyrics);
     }
 
+    let effectiveBars = bars;
+    if (
+      this.activeTrackIsFastMode &&
+      effectiveLyrics?.isSynced &&
+      effectiveLyrics.lines.length > 0 &&
+      (lyricsUpdated || bars.length === 0)
+    ) {
+      effectiveBars = extractMelodyFromVocalStem(this.activeVocalMono16k.samples, 16000, 0, {
+        includeRapBars: false,
+        clarityMin: 0.5,
+        activeIntervals: effectiveLyrics.lines,
+      }).bars;
+    }
+
     this.scoring.reset();
     this.simSinger.resetClock();
-    this.setNoteBars(bars, true);
+    this.setNoteBars(effectiveBars, true);
     updateScoreHud(this.refs, this.scoring.getState());
     this.applyPitchCue(null);
 
@@ -407,6 +440,7 @@ export class KaraokeAppController {
         this.activeLyricsPlain = autoSynced.plainLyrics;
         this.lyricsOverlay.setTrack(autoSynced, 0);
         this.updateLyricsPresenceUi(autoSynced.lines.length > 0 || autoSynced.plainLyrics.trim().length > 0);
+        this.refreshFastModeBarsForLyrics(autoSynced);
         showStageToast(
           this.refs.toastContainer,
           'Auto-synced pasted lyrics to the vocals. Fine-tune anytime in Settings → Lyric Offset.',
@@ -435,11 +469,29 @@ export class KaraokeAppController {
     this.activeLyricsPlain = track.plainLyrics;
     this.lyricsOverlay.setTrack(track, 0);
     this.updateLyricsPresenceUi(track.lines.length > 0 || track.plainLyrics.trim().length > 0);
+    this.refreshFastModeBarsForLyrics(track);
     showStageToast(
       this.refs.toastContainer,
       `Applied ${track.lines.length} synced lyric lines.`,
       'success',
     );
+  }
+
+  private refreshFastModeBarsForLyrics(track: LyricsTrack): void {
+    if (!this.activeTrackIsFastMode || !this.activeVocalMono16k || !track.isSynced || track.lines.length === 0) {
+      return;
+    }
+    const refreshed = extractMelodyFromVocalStem(
+      this.activeVocalMono16k.samples,
+      this.activeVocalMono16k.sampleRate,
+      0,
+      {
+        includeRapBars: false,
+        clarityMin: 0.5,
+        activeIntervals: track.lines,
+      },
+    );
+    this.setNoteBars(refreshed.bars, true);
   }
 
   private updateLyricsPresenceUi(hasLyrics: boolean): void {
@@ -550,12 +602,25 @@ export class KaraokeAppController {
   }
 
   private setAmbientThumbnail(url?: string): void {
-    if (!url) {
+    this.activeThumbnailUrl = url;
+    if (!url || !this.videoBackgroundVisible) {
       this.refs.ambientThumbnail.style.opacity = '0';
       return;
     }
     this.refs.ambientThumbnail.src = url;
     this.refs.ambientThumbnail.style.opacity = '0.24';
+  }
+
+  private applyVideoBackgroundVisibility(): void {
+    this.refs.ytBackdropLayer.classList.toggle('hidden', !this.videoBackgroundVisible);
+    this.refs.ambientThumbnail.classList.toggle('hidden', !this.videoBackgroundVisible);
+    if (!this.videoBackgroundVisible) {
+      this.refs.ytBackdropLayer.style.opacity = '0';
+      this.refs.ambientThumbnail.style.opacity = '0';
+      return;
+    }
+    this.refs.ytBackdropLayer.style.opacity = this.ytPlayer.isAdOrUnsynced() ? '0' : '1';
+    this.setAmbientThumbnail(this.activeThumbnailUrl);
   }
 
   private async togglePlayPause(): Promise<void> {
@@ -618,6 +683,7 @@ export class KaraokeAppController {
     bindStageControls(this.refs, {
       onSubmitYouTubeUrl: (url) => {
         this.setSettingsOpen(false);
+        setMicReadyPromptVisible(this.refs, false);
         void this.captureFlow.startFromYouTubeUrl(url, this.resolveActiveModelUrl(), this.advancedSeparation);
       },
       onTogglePlayPause: () => void this.togglePlayPause(),
@@ -631,12 +697,16 @@ export class KaraokeAppController {
       },
       onGuideVocalChange: (ratio) => this.playback.setGuideVocalLevel(ratio),
       onMonitorModeChange: (mode) => this.setMonitorMode(mode),
-      onToggleMic: () => void this.micSession.toggle(),
+      onToggleMic: () => {
+        setMicReadyPromptVisible(this.refs, false);
+        void this.micSession.toggle();
+      },
       onToggleSimulatedSinging: () => {
         const next = !this.simSinger.isEnabled();
         this.simSinger.setEnabled(next);
         setTogglePillState(this.refs.simSingingBtn, next, 'emerald');
         if (next) {
+          setMicReadyPromptVisible(this.refs, false);
           showStageToast(
             this.refs.toastContainer,
             'Simulated singer enabled — press Play to see live pitch scoring!',
@@ -657,19 +727,32 @@ export class KaraokeAppController {
         this.refs.scoreHud.classList.toggle('hidden', !this.showScore);
         setTogglePillState(this.refs.toggleScoreBtn, this.showScore, 'emerald');
       },
+      onToggleVideoBackground: () => {
+        this.videoBackgroundVisible = !this.videoBackgroundVisible;
+        setTogglePillState(this.refs.toggleVideoBgBtn, this.videoBackgroundVisible, 'sky');
+        this.applyVideoBackgroundVisibility();
+      },
       onToggleSpeakerMode: () => this.micSession.toggleSpeakerMode(),
       onToggleAdvancedSeparation: () => {
         this.advancedSeparation = !this.advancedSeparation;
         setTogglePillState(this.refs.advancedSeparationBtn, this.advancedSeparation, 'amber');
-        this.refs.advancedSeparationBtn.textContent = this.advancedSeparation ? 'On' : 'Off';
-        this.refs.advancedModelUrlInput.classList.toggle('hidden', !this.advancedSeparation);
+        this.refs.advancedSeparationBtn.textContent = this.advancedSeparation
+          ? 'On · RoFormer AI'
+          : 'Off · MDX AI';
+        this.refs.customModelDetails.classList.toggle('hidden', !this.advancedSeparation);
+        if (!this.advancedSeparation) {
+          this.refs.customModelDetails.open = false;
+        }
+        this.refs.advancedSeparationWarning.textContent = this.advancedSeparation
+          ? 'Warning: RoFormer (~166 MB) uses significantly more RAM and takes much longer to download & separate.'
+          : 'Default: MDX AI (~64 MB, cached once). Turn on for RoFormer (~166 MB) — uses significantly more RAM and takes much longer to download & separate.';
         this.refs.advancedSeparationWarning.className = this.advancedSeparation
           ? 'px-2.5 py-1.5 rounded-lg border border-amber-400/60 bg-amber-500/20 text-xs font-medium text-amber-100 leading-snug transition-colors'
           : 'px-2.5 py-1.5 rounded-lg border border-amber-400/25 bg-amber-500/10 text-xs text-amber-200/90 leading-snug transition-colors';
         if (this.advancedSeparation) {
           showStageToast(
             this.refs.toastContainer,
-            'Advanced separation enabled — uses significantly more RAM/VRAM and takes longer to process.',
+            'RoFormer AI enabled (~166 MB) — uses significantly more RAM and takes much longer to download & separate.',
             'warning',
           );
         }
@@ -712,6 +795,15 @@ export class KaraokeAppController {
         void this.refreshCacheUi(true);
       },
       onToggleSettings: () => this.setSettingsOpen(!this.settingsOpen),
+      onMicPromptEnable: () => {
+        setMicReadyPromptVisible(this.refs, false);
+        if (!this.micSession.isActive()) {
+          void this.micSession.toggle();
+        }
+      },
+      onMicPromptDismiss: () => {
+        setMicReadyPromptVisible(this.refs, false);
+      },
       onCaptureSave: () => void this.captureFlow.stopAndSaveToCache(),
       onCaptureCancel: () => void this.captureFlow.abortActiveCapture(),
     });
@@ -756,7 +848,8 @@ export class KaraokeAppController {
       if (nowMs - this.lastYtSyncMs >= YT_SYNC_INTERVAL_MS) {
         this.lastYtSyncMs = nowMs;
         if (playing) this.ytPlayer.syncToMasterClock(songTime);
-        this.refs.ytBackdropLayer.style.opacity = this.ytPlayer.isAdOrUnsynced() ? '0' : '1';
+        this.refs.ytBackdropLayer.style.opacity =
+          this.videoBackgroundVisible && !this.ytPlayer.isAdOrUnsynced() ? '1' : '0';
         this.refreshLiveStatusPill();
       }
 

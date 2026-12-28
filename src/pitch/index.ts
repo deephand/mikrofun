@@ -32,6 +32,7 @@ export {
   extractMelodyFromVocalStem,
   extractMelodyWithBackend,
   quantizeFramesToBars,
+  type ActiveTimeInterval,
   type MelodyExtractionOptions,
   type MelodyExtractionResult,
   type NeuralPitchBackend,

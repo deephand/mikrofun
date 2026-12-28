@@ -215,6 +215,70 @@ describe('Offline melody extractor & rap tagger (melodyExtractor.ts)', () => {
     const { bars } = extractMelodyFromVocalStem(drumRumble, sr, 0, { includeRapBars: true });
     expect(bars.filter((b) => b.isRap)).toHaveLength(0);
   });
+
+  it('recovers melody under noisy centered backing when clarityMin is lowered (Fast Mode)', () => {
+    const sr = 16000;
+    const vocal = synthesizeHarmonicVocal(220, 0.8, sr, { amplitude: 0.3 });
+    const noisyMix = new Float32Array(vocal.length);
+
+    // Add broadband centered-instrument clutter that pulls MPM clarity into ~0.55..0.68
+    // (below default 0.72, above Fast Mode 0.50).
+    let seed = 0x51a7c3d1;
+    for (let i = 0; i < vocal.length; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const noise = ((seed / 0xffffffff) * 2 - 1) * 0.22;
+      noisyMix[i] = (vocal[i] ?? 0) + noise;
+    }
+
+    const strictRes = extractMelodyFromVocalStem(noisyMix, sr, 0, { includeRapBars: false });
+    const fastModeRes = extractMelodyFromVocalStem(noisyMix, sr, 0, {
+      includeRapBars: false,
+      clarityMin: 0.5,
+    });
+
+    expect(strictRes.bars).toHaveLength(0);
+    expect(fastModeRes.bars.length).toBeGreaterThanOrEqual(1);
+    expect(fastModeRes.bars[0]?.midi).toBe(57);
+  });
+
+  it('gates extracted frames and bars strictly to activeIntervals (+-0.35 s padding)', () => {
+    const sr = 16000;
+    const totalSec = 5.0;
+    const stem = new Float32Array(Math.round(totalSec * sr));
+
+    // Instrumental intro melody at 0.2..1.0 s (A3 = 57) — outside lyrics
+    const introTone = synthesizeHarmonicVocal(220, 0.8, sr);
+    stem.set(introTone, Math.round(0.2 * sr));
+
+    // Sung lyric line melody at 2.2..3.0 s (C4 = 60) — inside activeIntervals
+    const lyricTone = synthesizeHarmonicVocal(midiToHz(60), 0.8, sr);
+    stem.set(lyricTone, Math.round(2.2 * sr));
+
+    // Interlude melody at 4.0..4.8 s (E4 = 64) — outside lyrics
+    const outroTone = synthesizeHarmonicVocal(midiToHz(64), 0.8, sr);
+    stem.set(outroTone, Math.round(4.0 * sr));
+
+    const unfiltered = extractMelodyFromVocalStem(stem, sr, 0, { includeRapBars: false });
+    expect(unfiltered.bars.length).toBeGreaterThanOrEqual(3);
+
+    const gated = extractMelodyFromVocalStem(stem, sr, 0, {
+      includeRapBars: false,
+      activeIntervals: [{ start: 2.2, end: 3.0 }],
+    });
+
+    expect(gated.bars).toHaveLength(1);
+    expect(gated.bars[0]?.midi).toBe(60);
+    expect(gated.bars[0]?.startSec).toBeGreaterThanOrEqual(1.85);
+    expect(gated.bars[0]?.endSec).toBeLessThanOrEqual(3.35);
+
+    // Every voiced frame also respects the [start - 0.35, end + 0.35] window.
+    const voicedFrames = gated.frames.filter((f) => f.voiced);
+    expect(voicedFrames.length).toBeGreaterThan(10);
+    for (const f of voicedFrames) {
+      expect(f.timeSec).toBeGreaterThanOrEqual(2.2 - 0.35);
+      expect(f.timeSec).toBeLessThanOrEqual(3.0 + 0.35);
+    }
+  });
 });
 
 describe('Karaoke scoring engine (scoring.ts)', () => {

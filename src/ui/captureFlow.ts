@@ -19,6 +19,8 @@
 
 import {
   ChunkSeparator,
+  DEFAULT_MDX_VOC_FT_URL,
+  DEFAULT_ROFORMER_URL,
   KaraokePlaybackEngine,
   OverlapAddStitcher,
   RollingTabCapture,
@@ -393,6 +395,7 @@ export class RollingCaptureController {
         this.activeLyrics = syncedLyrics;
         autoSyncedPlainLyrics = true;
       } else if (
+        !this.isPreviewDsp &&
         syncedLyrics &&
         syncedLyrics.isSynced &&
         syncedLyrics.lines.length > 0 &&
@@ -409,6 +412,19 @@ export class RollingCaptureController {
         }
       }
 
+      let finalBars: readonly NoteBar[] = this.accumulatedBars;
+      if (this.isPreviewDsp) {
+        const refreshed = extractMelodyFromVocalStem(vocalMono16k, 16000, 0, {
+          includeRapBars: false,
+          clarityMin: 0.5,
+          ...(syncedLyrics?.isSynced && syncedLyrics.lines.length > 0
+            ? { activeIntervals: syncedLyrics.lines }
+            : {}),
+        });
+        finalBars = refreshed.bars;
+        this.accumulatedBars = [...finalBars];
+      }
+
       const savedEntry = await this.cache.saveSong({
         metadata: updatedMeta,
         modelId: this.activeModelId,
@@ -418,7 +434,7 @@ export class RollingCaptureController {
         vocalLeft: slice.vocalLeft,
         vocalRight: slice.vocalRight,
         ...(syncedLyrics ? { lyrics: syncedLyrics } : {}),
-        pitchBars: this.accumulatedBars,
+        pitchBars: finalBars,
       });
 
       const decodeCtx = new AudioContext({ latencyHint: 'interactive' });
@@ -429,7 +445,7 @@ export class RollingCaptureController {
           metadata: updatedMeta,
           buffers,
           lyrics: syncedLyrics,
-          bars: this.accumulatedBars,
+          bars: finalBars,
           modelId: this.activeModelId,
           isPreviewDsp: this.isPreviewDsp,
           savedEntry,
@@ -491,14 +507,35 @@ export class RollingCaptureController {
     await this.separator.dispose();
   }
 
+  private resolveModelSelection(
+    optionalOnnxModelUrl: string | undefined,
+    advancedSeparation: boolean,
+  ): {
+    readonly requestedModelId: SeparationModelId;
+    readonly modelUrl: string;
+    readonly modelKey: string;
+  } {
+    const customUrl = optionalOnnxModelUrl?.trim();
+    const requestedModelId: SeparationModelId = advancedSeparation
+      ? 'roformer-webgpu'
+      : 'mdx-voc-ft-webgpu';
+    const modelUrl = customUrl || (advancedSeparation ? DEFAULT_ROFORMER_URL : DEFAULT_MDX_VOC_FT_URL);
+    return {
+      requestedModelId,
+      modelUrl,
+      modelKey: `${requestedModelId}|${modelUrl}`,
+    };
+  }
+
   private async ensureSeparatorInitialized(
     optionalOnnxModelUrl: string | undefined,
     reportToCaptureHud: boolean,
     mySession: number,
   ): Promise<SeparatorStatus> {
-    const trimmedUrl = optionalOnnxModelUrl?.trim() || undefined;
-    const requestedModelId: SeparationModelId = trimmedUrl ? 'mdx-voc-ft-webgpu' : 'dsp-midside';
-    const modelKey = `${requestedModelId}|${trimmedUrl ?? ''}`;
+    const { requestedModelId, modelUrl, modelKey } = this.resolveModelSelection(
+      optionalOnnxModelUrl,
+      this.advancedSeparationEnabled,
+    );
 
     if (this.initializedModelKey === modelKey && this.separator.getStatus().initialized) {
       const current = this.separator.getStatus();
@@ -511,39 +548,41 @@ export class RollingCaptureController {
         ready: true,
         provider: current.executionProvider,
         isPreviewDsp: current.isPreviewDsp,
+        modelId: current.activeModelId,
       });
       return current;
     }
 
     if (this.inFlightModelPromise && this.inFlightModelKey === modelKey) {
+      if (reportToCaptureHud && this.lastModelProgress && mySession === this.sessionSeq) {
+        this.emitStatus('loading-model', this.lastModelProgress.message, this.lastCapturedSec, {
+          stageStep: 1,
+          modelProgress: this.lastModelProgress,
+        });
+      }
       return this.inFlightModelPromise;
     }
 
     const webgpu = await isWebGpuAvailable();
     this.activeModelId = requestedModelId;
-    this.isPreviewDsp = !trimmedUrl;
+    this.isPreviewDsp = false;
     this.modelReady = false;
 
-    const initialProgress: ModelLoadProgress = trimmedUrl
-      ? {
-          phase: 'downloading',
-          loadedBytes: 0,
-          executionProvider: webgpu ? 'webgpu' : 'wasm',
-          message: 'Downloading vocal-removal AI model…',
-        }
-      : {
-          phase: 'compiling',
-          loadedBytes: 0,
-          executionProvider: 'dsp',
-          message: 'Preparing fast vocal remover…',
-        };
+    const modelLabel = requestedModelId === 'roformer-webgpu' ? 'RoFormer AI' : 'MDX AI';
+    const initialProgress: ModelLoadProgress = {
+      phase: 'downloading',
+      loadedBytes: 0,
+      executionProvider: webgpu ? 'webgpu' : 'wasm',
+      message: `Downloading ${modelLabel} vocal-removal model…`,
+    };
 
     this.lastModelProgress = initialProgress;
     this.callbacks.onBackgroundModelStatus?.({
       progress: initialProgress,
       ready: false,
       provider: initialProgress.executionProvider ?? (webgpu ? 'webgpu' : 'wasm'),
-      isPreviewDsp: !trimmedUrl,
+      isPreviewDsp: false,
+      modelId: requestedModelId,
     });
 
     if (reportToCaptureHud && mySession === this.sessionSeq) {
@@ -556,7 +595,7 @@ export class RollingCaptureController {
     const promise = this.separator
       .init({
         modelId: requestedModelId,
-        ...(trimmedUrl ? { modelUrl: trimmedUrl } : {}),
+        modelUrl,
         preferWebGpu: webgpu,
         onProgress: (progress) => {
           this.lastModelProgress = progress;
@@ -564,9 +603,10 @@ export class RollingCaptureController {
             progress,
             ready: progress.phase === 'ready',
             provider: progress.executionProvider ?? this.activeProvider,
-            isPreviewDsp: progress.executionProvider === 'dsp' || !trimmedUrl,
+            isPreviewDsp: progress.executionProvider === 'dsp',
+            modelId: requestedModelId,
           });
-          if (reportToCaptureHud && mySession === this.sessionSeq && this.lastEmittedStatus === 'loading-model') {
+          if (this.lastEmittedStatus === 'loading-model') {
             this.emitStatus('loading-model', progress.message, this.lastCapturedSec, {
               stageStep: 1,
               modelProgress: progress,
@@ -585,11 +625,47 @@ export class RollingCaptureController {
           ready: true,
           provider: sepStatus.executionProvider,
           isPreviewDsp: sepStatus.isPreviewDsp,
+          modelId: sepStatus.activeModelId,
         });
-        if (mySession === this.sessionSeq && this.lastEmittedStatus !== 'idle') {
+        if (sepStatus.isPreviewDsp && reportToCaptureHud) {
+          this.callbacks.onToast(
+            `${modelLabel} unavailable (offline or blocked) — using Fast Mode vocal removal instead.`,
+            'warning',
+          );
+        }
+        if (this.lastEmittedStatus !== 'idle') {
           this.reemitCurrentSnapshot();
         }
         return sepStatus;
+      })
+      .catch(async () => {
+        // Hard fallback to Fast Mode if worker/runtime initialization threw unexpectedly
+        const fallbackStatus = await this.separator.init({
+          modelId: 'dsp-midside',
+          preferWebGpu: false,
+        });
+        this.initializedModelKey = null;
+        this.activeModelId = fallbackStatus.activeModelId;
+        this.activeProvider = fallbackStatus.executionProvider;
+        this.isPreviewDsp = true;
+        this.modelReady = true;
+        this.callbacks.onBackgroundModelStatus?.({
+          progress: null,
+          ready: true,
+          provider: 'dsp',
+          isPreviewDsp: true,
+          modelId: 'dsp-midside',
+        });
+        if (reportToCaptureHud) {
+          this.callbacks.onToast(
+            `${modelLabel} unavailable — fell back to Fast Mode vocal removal.`,
+            'warning',
+          );
+        }
+        if (this.lastEmittedStatus !== 'idle') {
+          this.reemitCurrentSnapshot();
+        }
+        return fallbackStatus;
       })
       .finally(() => {
         if (this.inFlightModelKey === modelKey) {
@@ -635,12 +711,13 @@ export class RollingCaptureController {
     this.ytRecordingStatus = 'loading';
     this.lyricsReady = false;
 
-    const trimmedUrl = optionalOnnxModelUrl?.trim() || undefined;
-    const requestedModelId: SeparationModelId = trimmedUrl ? 'mdx-voc-ft-webgpu' : 'dsp-midside';
-    const modelKey = `${requestedModelId}|${trimmedUrl ?? ''}`;
+    const { requestedModelId, modelKey } = this.resolveModelSelection(
+      optionalOnnxModelUrl,
+      this.advancedSeparationEnabled,
+    );
     this.modelReady = this.initializedModelKey === modelKey && this.separator.getStatus().initialized;
 
-    // 1. Step 1 (Metadata + Synced Lyrics) runs in parallel — never blocks Chrome user-activation!
+    // 1. Step 2 (Metadata + Synced Lyrics) runs in parallel — never blocks Chrome user-activation!
     void resolveYouTubeMetadataAndLyrics(ref)
       .then((resolved) => {
         if (mySession !== this.sessionSeq) return;
@@ -663,7 +740,7 @@ export class RollingCaptureController {
         }
       });
 
-    // 2. Step 2 (AI Model) runs in parallel (0 ms if already preloaded on app startup!)
+    // 2. Step 1 (AI Model) runs in parallel (0 ms if already preloaded, or shares in-flight download!)
     const modelInitPromise = this.ensureSeparatorInitialized(optionalOnnxModelUrl, !this.modelReady, mySession);
 
     // 3. Step 3 (Single-Tab Embedded Capture — current-tab, startPaused: true, ZERO popup window!)
@@ -818,6 +895,7 @@ export class RollingCaptureController {
 
         const melody = extractMelodyFromVocalStem(separated.vocalMono16k, 16000, separated.startSec, {
           includeRapBars: !this.isPreviewDsp,
+          ...(this.isPreviewDsp ? { clarityMin: 0.5 } : {}),
         });
         this.mergeIncrementalBars(melody.bars, separated.startSec);
 

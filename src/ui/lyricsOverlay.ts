@@ -736,7 +736,7 @@ export class LyricsOverlayController {
           Paste any YouTube link above to start singing
         </h2>
         <p class="mt-3 text-sm sm:text-base text-zinc-300/85 leading-relaxed max-w-xl">
-          Single-tab audio capture &amp; local browser vocal removal — synced lyrics and melody ribbon appear automatically, saved locally for instant replay.
+          Vocals are removed right in your browser with synced lyrics and a live melody guide.
         </p>
         ${cacheHintHtml}
       </div>

@@ -64,12 +64,23 @@ describe('Model loading progress display (downloading, compiling, ready)', () =>
     expect(hud.spinning).toBe(true);
     expect(hud.progressPercent).toBe(38);
     expect(hud.indeterminate).toBe(false);
-    expect(hud.modelBadgeText).toBe('Advanced AI · Loading');
+    expect(hud.modelBadgeText).toBe('MDX AI · Loading');
     expect(hud.modelBadgeTone).toBe('amber');
     expect(hud.steps[0]?.label).toBe('1. AI Model');
     expect(hud.steps[0]?.state).toBe('active');
     expect(hud.steps[1]?.label).toBe('2. Lyrics');
     expect(hud.steps[1]?.state).toBe('pending');
+
+    const roformerHud = deriveCaptureHudViewModel(
+      makeSnapshot({
+        status: 'buffering-initial',
+        modelId: 'roformer-webgpu',
+        advancedSeparation: true,
+        isPreviewDsp: false,
+      }),
+    );
+    expect(roformerHud.modelBadgeText).toBe('RoFormer AI');
+    expect(roformerHud.modelBadgeTone).toBe('emerald');
   });
 
   it('uses indeterminate shimmer when totalBytes is unknown or while compiling WebGPU', () => {
@@ -184,7 +195,7 @@ describe('5-step pipeline order (1. AI Model -> 2. Lyrics -> 3. Capture -> 4. Se
 });
 
 describe('Always-visible Live Status Pill states', () => {
-  it('reflects background model preload quietly with clean consumer labels', () => {
+  it('reflects background MDX AI & RoFormer AI preload cleanly', () => {
     const preloading = deriveLiveStatusPill({
       capture: null,
       isPlaying: false,
@@ -194,25 +205,26 @@ describe('Always-visible Live Status Pill states', () => {
       backgroundModel: {
         progress: {
           phase: 'downloading',
-          loadedBytes: 26 * 1024 * 1024,
-          totalBytes: 62 * 1024 * 1024,
-          percent: 42,
+          loadedBytes: Math.round(24.3 * 1024 * 1024),
+          totalBytes: Math.round(63.7 * 1024 * 1024),
+          percent: 38,
           executionProvider: 'webgpu',
           message: 'Downloading…',
         },
         ready: false,
         provider: 'webgpu',
         isPreviewDsp: false,
+        modelId: 'mdx-voc-ft-webgpu',
       },
     });
     expect(preloading).toEqual({
-      label: 'Preloading AI Model · 42%',
+      label: 'Downloading AI Model · 24.3 / 63.7 MB (38%)',
       tone: 'amber',
       pulse: true,
       spinning: true,
     });
 
-    const readyGpu = deriveLiveStatusPill({
+    const readyMdx = deriveLiveStatusPill({
       capture: null,
       isPlaying: false,
       isLoadingTrack: false,
@@ -223,10 +235,32 @@ describe('Always-visible Live Status Pill states', () => {
         ready: true,
         provider: 'webgpu',
         isPreviewDsp: false,
+        modelId: 'mdx-voc-ft-webgpu',
       },
     });
-    expect(readyGpu).toEqual({
-      label: 'Advanced AI Ready',
+    expect(readyMdx).toEqual({
+      label: 'AI Ready',
+      tone: 'emerald',
+      pulse: false,
+      spinning: false,
+    });
+
+    const readyRoformer = deriveLiveStatusPill({
+      capture: null,
+      isPlaying: false,
+      isLoadingTrack: false,
+      hasStartedPlayback: false,
+      ytStatus: 'idle',
+      backgroundModel: {
+        progress: null,
+        ready: true,
+        provider: 'wasm',
+        isPreviewDsp: false,
+        modelId: 'roformer-webgpu',
+      },
+    });
+    expect(readyRoformer).toEqual({
+      label: 'RoFormer Ready',
       tone: 'emerald',
       pulse: false,
       spinning: false,
@@ -243,10 +277,11 @@ describe('Always-visible Live Status Pill states', () => {
         ready: true,
         provider: 'dsp',
         isPreviewDsp: true,
+        modelId: 'dsp-midside',
       },
     });
     expect(readyFast).toEqual({
-      label: 'Ready',
+      label: 'Fast Mode',
       tone: 'emerald',
       pulse: false,
       spinning: false,

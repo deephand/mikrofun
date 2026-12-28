@@ -136,12 +136,13 @@ function buildHeaderMarkup(): string {
                   <div class="flex flex-wrap items-center gap-1.5">
                     <button type="button" data-testid="toggle-melody-btn" aria-pressed="true" title="Show or hide the melody pitch ribbon" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-violet-500/25 border-violet-400/60 text-violet-100 transition cursor-pointer">Melody Ribbon</button>
                     <button type="button" data-testid="toggle-score-btn" aria-pressed="true" title="Show or hide the live score & accuracy ring" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-emerald-500/25 border-emerald-400/60 text-emerald-100 transition cursor-pointer">Score & Ring</button>
+                    <button type="button" data-testid="toggle-video-bg-btn" aria-pressed="true" title="Show or hide the YouTube video and thumbnail background" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-sky-500/25 border-sky-400/60 text-sky-100 transition cursor-pointer">Video Background</button>
                     <button type="button" data-testid="romanization-btn" aria-pressed="false" title="Show Romanization beneath Hangul & non-Latin lyrics" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-zinc-900/80 border-white/10 text-zinc-300 hover:border-white/25 transition cursor-pointer">Romanization</button>
                   </div>
                   <label class="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-xl bg-zinc-900/80 border border-white/10 text-zinc-200">
                     <span class="whitespace-nowrap">Video Scrim</span>
                     <div class="flex items-center gap-2 flex-1 max-w-[165px]">
-                      <input data-testid="scrim-slider" type="range" min="40" max="90" step="2" value="72" class="studio-slider flex-1" />
+                      <input data-testid="scrim-slider" type="range" min="40" max="100" step="2" value="72" class="studio-slider flex-1" />
                       <span data-testid="scrim-value" class="font-mono tabular-nums text-xs text-zinc-300 w-9 text-right">72%</span>
                     </div>
                   </label>
@@ -171,18 +172,21 @@ function buildHeaderMarkup(): string {
                   <div class="pt-2 border-t border-white/10 space-y-1.5">
                     <div class="flex items-center justify-between gap-2">
                       <span class="text-zinc-200 font-medium">Advanced Audio Separation</span>
-                      <button type="button" data-testid="advanced-separation-btn" aria-pressed="false" title="Use heavier neural vocal separation model" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-zinc-900/80 border-white/10 text-zinc-300 hover:border-white/25 transition cursor-pointer">Off</button>
+                      <button type="button" data-testid="advanced-separation-btn" aria-pressed="false" title="Switch from default MDX AI (~64 MB) to RoFormer AI (~166 MB)" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-zinc-900/80 border-white/10 text-zinc-300 hover:border-white/25 transition cursor-pointer">Off · MDX AI</button>
                     </div>
                     <p data-testid="advanced-separation-warning" class="px-2.5 py-1.5 rounded-lg border border-amber-400/25 bg-amber-500/10 text-xs text-amber-200/90 leading-snug transition-colors">
-                      Warning: Uses significantly more RAM/VRAM and takes much longer to download &amp; separate.
+                      Default: MDX AI (~64 MB, cached once). Turn on for RoFormer (~166 MB) — uses significantly more RAM and takes much longer to download &amp; separate.
                     </p>
-                    <input
-                      data-testid="advanced-model-url-input"
-                      type="url"
-                      placeholder="Custom .onnx URL (e.g. Mel-RoFormer / MDX-Voc-FT)"
-                      aria-label="Advanced ONNX model URL"
-                      class="hidden w-full px-2.5 py-1.5 rounded-lg bg-zinc-950/90 border border-amber-400/40 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-300"
-                    />
+                    <details data-testid="custom-model-details" class="hidden pt-1">
+                      <summary class="text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer select-none">Custom model URL</summary>
+                      <input
+                        data-testid="advanced-model-url-input"
+                        type="url"
+                        placeholder="Optional custom .onnx URL (leave blank for RoFormer)"
+                        aria-label="Custom ONNX model URL"
+                        class="mt-1.5 w-full px-2.5 py-1.5 rounded-lg bg-zinc-950/90 border border-amber-400/40 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-300"
+                      />
+                    </details>
                   </div>
                 </div>
 
@@ -257,8 +261,8 @@ function buildStageMarkup(): string {
             <div class="flex items-center gap-2 flex-wrap">
               <span
                 data-testid="track-source-badge"
-                class="px-2.5 py-0.5 rounded-full text-xs font-bold tracking-wide bg-violet-500/20 text-violet-200 border border-violet-400/35"
-              >Single-Tab Studio</span>
+                class="hidden px-2.5 py-0.5 rounded-full text-xs font-bold tracking-wide bg-violet-500/20 text-violet-200 border border-violet-400/35"
+              ></span>
               <button
                 type="button"
                 data-testid="open-lyrics-modal"
@@ -320,6 +324,29 @@ function buildStageMarkup(): string {
               data-testid="score-rank"
               class="w-9 h-9 rounded-xl flex items-center justify-center text-base font-black bg-zinc-800 text-zinc-200 border border-white/15 shrink-0"
             >D</div>
+          </div>
+        </div>
+
+        <!-- Gentle 1-Tap Mic Prompt shown when a song finishes preparing/loading with Mic Off -->
+        <div
+          data-testid="mic-ready-prompt"
+          class="hidden items-center justify-between flex-wrap gap-3 stage-glass-strong rounded-2xl px-4 py-2.5 border-emerald-400/35 max-w-2xl w-full mx-auto"
+        >
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span class="w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0"></span>
+            <span class="text-xs sm:text-sm font-semibold text-zinc-100">Song ready! Enable your mic for live pitch tracking?</span>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="mic-prompt-enable"
+              class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition cursor-pointer"
+            >Enable Mic</button>
+            <button
+              type="button"
+              data-testid="mic-prompt-dismiss"
+              class="px-2.5 py-1.5 rounded-lg bg-zinc-800/90 hover:bg-zinc-700 text-xs font-medium text-zinc-300 transition cursor-pointer"
+            >Not now</button>
           </div>
         </div>
 

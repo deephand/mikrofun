@@ -154,6 +154,7 @@ export function detectPitchMpm(
   sampleRate: number,
   minHz: number = DEFAULT_MIN_SINGING_HZ,
   maxHz: number = DEFAULT_MAX_SINGING_HZ,
+  clarityMinOverride?: number,
 ): MpmPitchResult {
   const n = samples.length;
   if (n < 32 || sampleRate <= 0) {
@@ -219,7 +220,8 @@ export function detectPitchMpm(
   const f0Hz = refined.lag > 0 ? sampleRate / refined.lag : 0;
   const inRange = f0Hz >= minHz && f0Hz <= maxHz;
   const clarity = refined.value;
-  const voiced = inRange && clarity >= clarityThresholdForHz(f0Hz);
+  const minClarity = clarityMinOverride ?? clarityThresholdForHz(f0Hz);
+  const voiced = inRange && clarity >= minClarity;
 
   return {
     f0Hz: voiced ? f0Hz : 0,

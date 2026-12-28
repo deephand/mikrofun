@@ -50,6 +50,7 @@ export type SeparationModelId =
   | 'scnet-webgpu'
   | 'mdx-karaoke-webgpu'
   | 'mdx-voc-ft-webgpu'
+  | 'roformer-webgpu'
   | 'preseparated-demo';
 
 /** Lifecycle phase of the 10-second rolling tab-audio capture pipeline. */

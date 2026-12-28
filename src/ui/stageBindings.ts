@@ -21,6 +21,7 @@ export interface StageControlActions {
   readonly onToggleSimulatedSinging: () => void;
   readonly onToggleMelody: () => void;
   readonly onToggleScore: () => void;
+  readonly onToggleVideoBackground: () => void;
   readonly onToggleSpeakerMode: () => void;
   readonly onToggleAdvancedSeparation: () => void;
   readonly onAdvancedModelUrlChange: (url: string) => void;
@@ -32,6 +33,8 @@ export interface StageControlActions {
   readonly onOpenLyricsModal: () => void;
   readonly onOpenCacheModal: () => void;
   readonly onToggleSettings: () => void;
+  readonly onMicPromptEnable: () => void;
+  readonly onMicPromptDismiss: () => void;
   readonly onCaptureSave: () => void;
   readonly onCaptureCancel: () => void;
 }
@@ -67,6 +70,7 @@ export function bindStageControls(refs: StageDomRefs, actions: StageControlActio
   refs.simSingingBtn.addEventListener('click', () => actions.onToggleSimulatedSinging());
   refs.toggleMelodyBtn.addEventListener('click', () => actions.onToggleMelody());
   refs.toggleScoreBtn.addEventListener('click', () => actions.onToggleScore());
+  refs.toggleVideoBgBtn.addEventListener('click', () => actions.onToggleVideoBackground());
   refs.speakerModeBtn.addEventListener('click', () => actions.onToggleSpeakerMode());
   refs.advancedSeparationBtn.addEventListener('click', () => actions.onToggleAdvancedSeparation());
   refs.advancedModelUrlInput.addEventListener('change', () =>
@@ -94,6 +98,8 @@ export function bindStageControls(refs: StageDomRefs, actions: StageControlActio
     e.stopPropagation();
     actions.onToggleSettings();
   });
+  refs.micPromptEnableBtn.addEventListener('click', () => actions.onMicPromptEnable());
+  refs.micPromptDismissBtn.addEventListener('click', () => actions.onMicPromptDismiss());
   refs.captureSaveBtn.addEventListener('click', () => actions.onCaptureSave());
   refs.captureCancelBtn.addEventListener('click', () => actions.onCaptureCancel());
 }
