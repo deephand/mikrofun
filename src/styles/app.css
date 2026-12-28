@@ -1,0 +1,301 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    --stage-bg: #07070b;
+    --stage-surface: rgba(16, 16, 24, 0.78);
+    --stage-surface-strong: rgba(13, 14, 21, 0.92);
+    --stage-border: rgba(255, 255, 255, 0.11);
+    --pitch-perfect: #34d399;
+    --pitch-good: #38bdf8;
+    --pitch-ok: #fbbf24;
+    --pitch-miss: #f87171;
+    --pitch-rap: #c084fc;
+  }
+
+  html,
+  body,
+  #app {
+    min-height: 100%;
+    background-color: var(--stage-bg);
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR",
+      "Apple SD Gothic Neo", sans-serif;
+  }
+}
+
+.stage-glass {
+  background: var(--stage-surface);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--stage-border);
+}
+
+.stage-glass-strong {
+  background: var(--stage-surface-strong);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+/* Warm-dark cinema ambient backdrop shown smoothly when YouTube IFrame is offline, ad-blocked, or buffering */
+.cinema-ambient-bg {
+  background:
+    radial-gradient(ellipse 72% 55% at 20% 22%, rgba(139, 92, 246, 0.28), transparent 64%),
+    radial-gradient(ellipse 64% 48% at 82% 26%, rgba(14, 165, 233, 0.2), transparent 64%),
+    radial-gradient(ellipse 78% 55% at 48% 90%, rgba(236, 72, 153, 0.17), transparent 70%),
+    linear-gradient(180deg, #090810 0%, #0d0a16 52%, #07070b 100%);
+}
+
+/* Ensure YouTube IFrame covers full stage bleed without letterbox bars */
+.yt-cover-container iframe {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 112%;
+  height: 112%;
+  min-width: 100%;
+  min-height: 100%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  border: 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Apple Music Sing Multi-Line Scrolling Lyrics (Editorial Hug — Left-Aligned)
+ * --------------------------------------------------------------------------- */
+
+.ams-lyrics-viewport {
+  position: relative;
+  height: 256px;
+  overflow: hidden;
+  transition: height 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(0, 0, 0, 0.92) 15%,
+    #000 30%,
+    #000 78%,
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(0, 0, 0, 0.92) 15%,
+    #000 30%,
+    #000 78%,
+    transparent 100%
+  );
+}
+
+[data-cinema-expanded="true"] .ams-lyrics-viewport {
+  height: 332px;
+}
+
+.ams-lyrics-track {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.9rem;
+  padding: 5.5rem 0 7.5rem;
+  transition: transform 440ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.ams-lyric-line {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  width: 100%;
+  transform-origin: left center;
+  transition:
+    opacity 360ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 360ms ease;
+}
+
+.ams-lyric-line[data-line-state="far"] {
+  opacity: 0;
+  transform: scale(0.88);
+  filter: blur(2.5px);
+  pointer-events: none;
+}
+
+.ams-lyric-line[data-line-state="past"] {
+  opacity: 0.34;
+  transform: scale(0.9);
+  filter: blur(0.6px);
+}
+
+.ams-lyric-line[data-line-state="active"] {
+  opacity: 1;
+  transform: scale(1);
+  filter: none;
+}
+
+.ams-lyric-line[data-line-state="next"] {
+  opacity: 0.56;
+  transform: scale(0.92);
+  filter: blur(0.4px);
+}
+
+.ams-lyric-line[data-line-state="upcoming"] {
+  opacity: 0.3;
+  transform: scale(0.89);
+  filter: blur(1.15px);
+}
+
+.ams-lyric-line[data-line-state="distant"] {
+  opacity: 0.14;
+  transform: scale(0.86);
+  filter: blur(1.8px);
+}
+
+/* 60 fps progressive left-to-right word fill sweep via CSS --fill (0% -> 100%) */
+.ams-word {
+  --fill: 0%;
+  position: relative;
+  display: inline-block;
+  padding: 0 0.04em;
+  color: transparent;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), filter 160ms ease;
+  will-change: background-image, transform;
+}
+
+.ams-word[data-word-state="upcoming"] {
+  background-image: linear-gradient(90deg, rgba(244, 244, 245, 0.46), rgba(244, 244, 245, 0.46));
+  filter: drop-shadow(0 2px 8px rgba(0, 0, 0, 0.72));
+}
+
+.ams-word[data-word-state="active"] {
+  background-image: linear-gradient(
+    90deg,
+    #fffdf5 0%,
+    #fef08a max(0%, calc(var(--fill) - 6%)),
+    #fde047 var(--fill),
+    rgba(244, 244, 245, 0.46) min(100%, calc(var(--fill) + 5%)),
+    rgba(244, 244, 245, 0.46) 100%
+  );
+  transform: translateY(-2.5px) scale(1.04);
+  filter: drop-shadow(0 0 14px rgba(250, 204, 21, 0.6)) drop-shadow(0 2px 10px rgba(0, 0, 0, 0.85));
+}
+
+.ams-word[data-word-state="past"] {
+  background-image: linear-gradient(90deg, #fffdf7, #f8fafc);
+  filter: drop-shadow(0 2px 12px rgba(56, 189, 248, 0.32));
+}
+
+/* Non-active lines keep clean crisp muted text without mid-sweep gradients */
+.ams-lyric-line:not([data-line-state="active"]) .ams-word {
+  background-image: none;
+  color: rgba(244, 244, 245, 0.9);
+  -webkit-text-fill-color: rgba(244, 244, 245, 0.9);
+  transform: none;
+  filter: none;
+}
+
+/* 3 pulsing Apple Music Sing instrumental break dots */
+@keyframes amsDotPulse {
+  0%,
+  100% {
+    transform: scale(0.72);
+    opacity: 0.35;
+  }
+  45% {
+    transform: scale(1.22);
+    opacity: 1;
+  }
+}
+
+.ams-break-dot {
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 9999px;
+  background: linear-gradient(135deg, #c4b5fd 0%, #38bdf8 100%);
+  box-shadow: 0 0 12px rgba(167, 139, 250, 0.65);
+  animation: amsDotPulse 1.35s ease-in-out infinite;
+}
+
+.ams-break-dot:nth-child(2) {
+  animation-delay: 0.22s;
+}
+
+.ams-break-dot:nth-child(3) {
+  animation-delay: 0.44s;
+}
+
+/* Animated shimmer for WebGPU compile / indeterminate download states */
+@keyframes shimmerSlide {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.progress-indeterminate {
+  background-size: 200% 100%;
+  background-image: linear-gradient(90deg, #f59e0b 0%, #fde047 45%, #a78bfa 75%, #f59e0b 100%);
+  animation: shimmerSlide 1.6s linear infinite;
+}
+
+/* Smooth circular SVG accuracy ring transition */
+.accuracy-ring-arc {
+  transition: stroke-dashoffset 220ms ease, stroke 220ms ease;
+}
+
+/* Refined dark studio range inputs */
+input[type="range"].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #f8fafc;
+  border: 2px solid #8b5cf6;
+  box-shadow: 0 0 10px rgba(139, 92, 246, 0.55);
+  transition: transform 120ms ease;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.16);
+}
+
+input[type="range"].studio-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #f8fafc;
+  border: 2px solid #8b5cf6;
+  box-shadow: 0 0 10px rgba(139, 92, 246, 0.55);
+}
+
+@keyframes pulseGlow {
+  0%,
+  100% {
+    opacity: 0.78;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.animate-pulse-glow {
+  animation: pulseGlow 2.2s ease-in-out infinite;
+}

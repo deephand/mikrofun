@@ -1,0 +1,446 @@
+/**
+ * Offline vocal-stem melody & prosody extractor.
+ *
+ * Runs fast frame-wise pitch, RMS, and onset-flux analysis (20 ms hop via MPM)
+ * directly on a 16 kHz mono vocal stem (~80–150 ms for a 30 s clip in pure TS),
+ * gates out breaths and reverb tails, quantizes sung phrases into SingStar/UltraStar
+ * `NoteBar[]` with continuous vibrato contours, and automatically tags unpitched
+ * rhythmic speech/rap regions (`isRap: true`).
+ *
+ * Also exposes a clean `NeuralPitchBackend` hook so an optional `SwiftF0` ONNX
+ * Runtime Web session can feed raw `PitchFrame[]` into the exact same quantization
+ * and rap-detection pipeline.
+ */
+
+import type { NoteBar, PitchFrame } from '../types/karaoke';
+import {
+  DEFAULT_MAX_SINGING_HZ,
+  DEFAULT_MIN_SINGING_HZ,
+  detectPitchMpm,
+  hzToMidi,
+  midiToNoteName,
+} from './mpm';
+
+/** 20 ms hop between offline melody frames (50 Hz frame rate). */
+const HOP_SEC = 0.02;
+
+/** 40 ms analysis window (~2.6 full cycles at C2 = 65 Hz). */
+const WINDOW_SEC = 0.04;
+
+/** Voicing clarity threshold for offline vocal stems (slightly looser than live mic). */
+const OFFLINE_CLARITY_MIN = 0.72;
+
+/** Absolute acoustic silence floor in dBFS — gates out reverb tails and breath pauses. */
+const SILENCE_FLOOR_DBFS = -48;
+
+/** Relative drop below local phrase peak (±1 s window) to reject quiet tail bleed. */
+const LOCAL_PEAK_DROP_DB = 28;
+
+/** Minimum duration of a quantized melodic note bar (80 ms = 4 frames). */
+const MIN_NOTE_DURATION_SEC = 0.08;
+
+/** Visual gap preserved between adjacent touching note bars (~45 ms). */
+const ADJACENT_NOTE_GAP_SEC = 0.045;
+
+/** Minimum energy threshold (dBFS) to consider an unvoiced span as rhythmic speech/rap. */
+const RAP_MIN_DBFS = -34;
+
+/** Minimum duration for a rap/spoken bar (140 ms). */
+const MIN_RAP_DURATION_SEC = 0.14;
+
+/** Default visual pitch (C4 = MIDI 60) used for rap bars if a track has no melodic bars. */
+const DEFAULT_RAP_MIDI = 60;
+
+/** Optional plug-in interface for a neural pitch tracker such as SwiftF0 ONNX. */
+export interface NeuralPitchBackend {
+  readonly name: string;
+  extractFrames(
+    mono16k: Float32Array,
+    sampleRate: number,
+    startTimeSec: number,
+  ): Promise<PitchFrame[]>;
+}
+
+/** Combined offline melody analysis output. */
+export interface MelodyExtractionResult {
+  readonly frames: PitchFrame[];
+  readonly bars: NoteBar[];
+}
+
+/** Convert linear RMS amplitude `[0, 1]` to dBFS (clamped at `-100 dBFS`). */
+function rmsToDbfs(rms: number): number {
+  if (rms <= 1e-5) return -100;
+  return 20 * Math.log10(rms);
+}
+
+/** Return the median of a non-empty numeric array without mutating the input. */
+function median(values: readonly number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[mid] ?? 0;
+  return ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) * 0.5;
+}
+
+/** Compute sliding-window local peak dBFS (±1.0 s = ±50 frames) for relative silence gating. */
+function computeLocalPeakDbfs(rmsDb: readonly number[], halfWindowFrames: number): number[] {
+  const n = rmsDb.length;
+  const peaks = new Array<number>(n).fill(-100);
+  for (let i = 0; i < n; i++) {
+    const start = Math.max(0, i - halfWindowFrames);
+    const end = Math.min(n - 1, i + halfWindowFrames);
+    let best = -100;
+    for (let j = start; j <= end; j++) {
+      const val = rmsDb[j] ?? -100;
+      if (val > best) best = val;
+    }
+    peaks[i] = best;
+  }
+  return peaks;
+}
+
+/**
+ * Suppress isolated single-frame ±12 semitone octave jumps and smooth micro-jitter
+ * with a 3-frame median filter on continuous MIDI values.
+ */
+function smoothOctaveContinuity(frames: readonly PitchFrame[]): PitchFrame[] {
+  const n = frames.length;
+  const repairedMidi = frames.map((f) => (f.voiced ? f.midi : 0));
+
+  // Pass 1: Repair isolated 1-frame octave glitches where both neighbors agree.
+  for (let i = 1; i < n - 1; i++) {
+    const curr = repairedMidi[i] ?? 0;
+    const prev = repairedMidi[i - 1] ?? 0;
+    const next = repairedMidi[i + 1] ?? 0;
+    if (curr <= 0 || prev <= 0 || next <= 0) continue;
+    if (Math.abs(prev - next) > 2.5) continue;
+
+    const neighborAvg = (prev + next) * 0.5;
+    const diff = curr - neighborAvg;
+    if (Math.abs(Math.abs(diff) - 12) <= 1.5) {
+      repairedMidi[i] = curr - Math.sign(diff) * 12;
+    }
+  }
+
+  // Pass 2: 3-frame median filter over consecutive voiced frames.
+  return frames.map((frame, i) => {
+    const curr = repairedMidi[i] ?? 0;
+    if (!frame.voiced || curr <= 0) return frame;
+
+    const prev = i > 0 ? (repairedMidi[i - 1] ?? 0) : 0;
+    const next = i + 1 < n ? (repairedMidi[i + 1] ?? 0) : 0;
+    let smoothed = curr;
+    if (prev > 0 && next > 0) {
+      smoothed = Math.max(Math.min(prev, curr), Math.min(Math.max(prev, curr), next));
+    }
+
+    return {
+      ...frame,
+      midi: smoothed,
+      frequencyHz: smoothed > 0 ? 440 * 2 ** ((smoothed - 69) / 12) : 0,
+    };
+  });
+}
+
+/** Compute zero-crossing rate for a window — high ZCR + high RMS distinguishes speech/rap bursts. */
+function computeZeroCrossingRate(samples: Float32Array): number {
+  let crossings = 0;
+  for (let i = 1; i < samples.length; i++) {
+    const prev = samples[i - 1] ?? 0;
+    const curr = samples[i] ?? 0;
+    if ((prev >= 0 && curr < 0) || (prev < 0 && curr >= 0)) {
+      crossings++;
+    }
+  }
+  return samples.length > 1 ? crossings / (samples.length - 1) : 0;
+}
+
+/**
+ * Quantize smoothed `PitchFrame[]` into SingStar/UltraStar-style `NoteBar[]`,
+ * preserving ~45 ms visual separation gaps between touching notes and automatically
+ * tagging unpitched high-energy speech/rap segments (`isRap: true`).
+ */
+export function quantizeFramesToBars(
+  frames: readonly PitchFrame[],
+  zcrPerFrame?: readonly number[],
+): NoteBar[] {
+  if (frames.length === 0) return [];
+
+  const frameStepSec =
+    frames.length >= 2
+      ? Math.max(0.005, (frames[1]?.timeSec ?? HOP_SEC) - (frames[0]?.timeSec ?? 0))
+      : HOP_SEC;
+
+  interface DraftBar {
+    startSec: number;
+    endSec: number;
+    midi: number;
+    isRap: boolean;
+    contour?: Array<{ readonly timeSec: number; readonly midi: number }>;
+  }
+
+  const melodicDrafts: DraftBar[] = [];
+  let spanIndices: number[] = [];
+  let pendingShiftFrames = 0;
+
+  const flushMelodicSpan = (): void => {
+    if (spanIndices.length === 0) return;
+    const first = frames[spanIndices[0] ?? 0];
+    const last = frames[spanIndices[spanIndices.length - 1] ?? 0];
+    if (!first || !last) {
+      spanIndices = [];
+      return;
+    }
+    const startSec = Math.max(0, first.timeSec - frameStepSec * 0.5);
+    const endSec = last.timeSec + frameStepSec * 0.5;
+    if (endSec - startSec >= MIN_NOTE_DURATION_SEC) {
+      const midis = spanIndices.map((idx) => frames[idx]?.midi ?? 0).filter((m) => m > 0);
+      const quantizedMidi = Math.round(median(midis));
+      const contour = spanIndices
+        .map((idx) => frames[idx])
+        .filter((f): f is PitchFrame => Boolean(f && f.voiced && f.midi > 0))
+        .map((f) => ({ timeSec: f.timeSec, midi: f.midi }));
+      melodicDrafts.push({ startSec, endSec, midi: quantizedMidi, isRap: false, contour });
+    }
+    spanIndices = [];
+    pendingShiftFrames = 0;
+  };
+
+  let unvoicedGapCount = 0;
+  const maxGapFrames = Math.max(1, Math.round(0.06 / frameStepSec));
+
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i];
+    if (!f) continue;
+
+    if (!f.voiced || f.midi <= 0) {
+      unvoicedGapCount++;
+      if (spanIndices.length > 0 && unvoicedGapCount >= maxGapFrames) {
+        flushMelodicSpan();
+      }
+      continue;
+    }
+
+    unvoicedGapCount = 0;
+    if (spanIndices.length === 0) {
+      spanIndices.push(i);
+      continue;
+    }
+
+    // Compare against the current span's running median pitch so vibrato doesn't split a bar.
+    const currentMidis = spanIndices.map((idx) => frames[idx]?.midi ?? 0);
+    const spanMedian = median(currentMidis);
+    const pitchDelta = Math.abs(f.midi - spanMedian);
+
+    if (pitchDelta >= 0.85) {
+      pendingShiftFrames++;
+      // Require 2 consecutive shifted frames (40 ms) before starting a new quantized note.
+      if (pendingShiftFrames >= 2) {
+        const shiftStartIdx = spanIndices.pop();
+        flushMelodicSpan();
+        if (shiftStartIdx !== undefined) spanIndices.push(shiftStartIdx);
+        spanIndices.push(i);
+      } else {
+        spanIndices.push(i);
+      }
+    } else {
+      pendingShiftFrames = 0;
+      spanIndices.push(i);
+    }
+  }
+  flushMelodicSpan();
+
+  // Compute song's median vocal pitch so rap bars sit naturally in the visual center of the lane.
+  const songMedianMidi =
+    melodicDrafts.length > 0
+      ? Math.round(median(melodicDrafts.map((b) => b.midi)))
+      : DEFAULT_RAP_MIDI;
+
+  // Detect unvoiced, high-energy rhythmic speech/rap regions outside melodic bars.
+  const rmsDb = frames.map((f) => rmsToDbfs(f.rms));
+  const localPeakDb = computeLocalPeakDbfs(rmsDb, Math.round(1.0 / frameStepSec));
+  const rapDrafts: DraftBar[] = [];
+  let rapStartIdx = -1;
+  let rapMaxOnsetDb = 0;
+
+  const isInsideMelodic = (timeSec: number): boolean =>
+    melodicDrafts.some((b) => timeSec >= b.startSec - 0.02 && timeSec <= b.endSec + 0.02);
+
+  const flushRapSpan = (endIdx: number): void => {
+    if (rapStartIdx < 0) return;
+    const first = frames[rapStartIdx];
+    const last = frames[endIdx];
+    if (first && last) {
+      const startSec = Math.max(0, first.timeSec - frameStepSec * 0.5);
+      const endSec = last.timeSec + frameStepSec * 0.5;
+      // Require genuine speech articulation (duration >= 140 ms + crisp energy onset >= 3 dB).
+      if (endSec - startSec >= MIN_RAP_DURATION_SEC && rapMaxOnsetDb >= 3.0) {
+        rapDrafts.push({
+          startSec,
+          endSec,
+          midi: songMedianMidi,
+          isRap: true,
+        });
+      }
+    }
+    rapStartIdx = -1;
+    rapMaxOnsetDb = 0;
+  };
+
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i];
+    if (!f) continue;
+    const db = rmsDb[i] ?? -100;
+    const prevDb = i >= 2 ? (rmsDb[i - 2] ?? -100) : -100;
+    const peakDb = localPeakDb[i] ?? -100;
+    const zcr = zcrPerFrame ? (zcrPerFrame[i] ?? 0.1) : 0.1;
+
+    // Unvoiced high-energy speech/rap criterion: loud enough, low pitch periodicity,
+    // not already claimed by a melodic note, and non-DC articulation.
+    const isRapFrame =
+      !f.voiced &&
+      !isInsideMelodic(f.timeSec) &&
+      f.confidence < 0.65 &&
+      db > RAP_MIN_DBFS &&
+      db > peakDb - 24 &&
+      zcr > 0.02;
+
+    if (isRapFrame) {
+      if (rapStartIdx < 0) rapStartIdx = i;
+      const onsetDb = db - prevDb;
+      if (onsetDb > rapMaxOnsetDb) rapMaxOnsetDb = onsetDb;
+    } else if (rapStartIdx >= 0) {
+      flushRapSpan(i - 1);
+    }
+  }
+  if (rapStartIdx >= 0) {
+    flushRapSpan(frames.length - 1);
+  }
+
+  // Merge melodic and rap bars chronologically and enforce ~45 ms gap between touching bars.
+  const combined = [...melodicDrafts, ...rapDrafts].sort((a, b) => a.startSec - b.startSec);
+  const finalBars: NoteBar[] = [];
+
+  for (let i = 0; i < combined.length; i++) {
+    const curr = combined[i];
+    if (!curr) continue;
+    const next = combined[i + 1];
+
+    let endSec = curr.endSec;
+    if (next && next.startSec - endSec < ADJACENT_NOTE_GAP_SEC) {
+      const trimmedEnd = next.startSec - ADJACENT_NOTE_GAP_SEC;
+      // Preserve minimum readable bar length; never shift the next note's onset.
+      if (trimmedEnd - curr.startSec >= MIN_NOTE_DURATION_SEC) {
+        endSec = trimmedEnd;
+      } else if (endSec > next.startSec) {
+        endSec = next.startSec;
+      }
+    }
+
+    finalBars.push({
+      id: i,
+      startSec: curr.startSec,
+      endSec,
+      midi: curr.midi,
+      noteName: curr.isRap ? 'RAP' : midiToNoteName(curr.midi),
+      isRap: curr.isRap,
+      ...(curr.contour ? { contour: curr.contour } : {}),
+    });
+  }
+
+  return finalBars;
+}
+
+/**
+ * Extract frame-wise vocal pitch + SingStar/UltraStar `NoteBar[]` from a 16 kHz mono vocal stem.
+ *
+ * Uses pure-TypeScript MPM with 20 ms hop (~80–150 ms for a 30 s clip), acoustic silence gating
+ * (`-48 dBFS` absolute and `-28 dB` relative to local phrase peak), octave-continuity smoothing,
+ * ~45 ms visual separation gaps, and automatic `isRap` tagging.
+ */
+export function extractMelodyFromVocalStem(
+  mono16k: Float32Array,
+  sampleRate: number = 16000,
+  startTimeSec: number = 0,
+): MelodyExtractionResult {
+  if (mono16k.length === 0 || sampleRate <= 0) {
+    return { frames: [], bars: [] };
+  }
+
+  const windowSamples = Math.max(256, Math.round(WINDOW_SEC * sampleRate));
+  const hopSamples = Math.max(64, Math.round(HOP_SEC * sampleRate));
+  const numFrames =
+    mono16k.length < windowSamples
+      ? 1
+      : Math.floor((mono16k.length - windowSamples) / hopSamples) + 1;
+
+  const rawFrames: PitchFrame[] = [];
+  const rawRmsDb: number[] = [];
+  const zcrPerFrame: number[] = [];
+  const sliceBuf = new Float32Array(windowSamples);
+
+  for (let i = 0; i < numFrames; i++) {
+    const offset = i * hopSamples;
+    const avail = Math.min(windowSamples, mono16k.length - offset);
+    sliceBuf.fill(0);
+    sliceBuf.set(mono16k.subarray(offset, offset + avail), 0);
+
+    const timeSec = startTimeSec + (offset + windowSamples * 0.5) / sampleRate;
+    const mpm = detectPitchMpm(
+      sliceBuf,
+      sampleRate,
+      DEFAULT_MIN_SINGING_HZ,
+      DEFAULT_MAX_SINGING_HZ,
+    );
+    const db = rmsToDbfs(mpm.rms);
+    rawRmsDb.push(db);
+    zcrPerFrame.push(computeZeroCrossingRate(sliceBuf));
+
+    const midi = mpm.f0Hz > 0 ? hzToMidi(mpm.f0Hz) : 0;
+    rawFrames.push({
+      timeSec,
+      frequencyHz: mpm.f0Hz,
+      midi,
+      confidence: mpm.clarity,
+      rms: mpm.rms,
+      voiced: mpm.f0Hz > 0 && mpm.clarity >= OFFLINE_CLARITY_MIN && db > SILENCE_FLOOR_DBFS,
+    });
+  }
+
+  // Apply local phrase peak silence gating (-28 dB below ±1 s local peak) to kill reverb tails.
+  const localPeaks = computeLocalPeakDbfs(rawRmsDb, Math.round(1.0 / HOP_SEC));
+  const gatedFrames: PitchFrame[] = rawFrames.map((f, i) => {
+    const db = rawRmsDb[i] ?? -100;
+    const peak = localPeaks[i] ?? -100;
+    const voiced =
+      f.voiced &&
+      f.confidence >= OFFLINE_CLARITY_MIN &&
+      db > SILENCE_FLOOR_DBFS &&
+      db > peak - LOCAL_PEAK_DROP_DB;
+
+    return voiced
+      ? f
+      : { ...f, voiced: false, frequencyHz: 0, midi: 0 };
+  });
+
+  const frames = smoothOctaveContinuity(gatedFrames);
+  const bars = quantizeFramesToBars(frames, zcrPerFrame);
+
+  return { frames, bars };
+}
+
+/**
+ * Optional async entry point allowing a neural F0 backend (e.g. SwiftF0 ONNX) to supply
+ * raw pitch frames while reusing the identical smoothing, note quantization, and rap-tagging pipeline.
+ */
+export async function extractMelodyWithBackend(
+  mono16k: Float32Array,
+  backend: NeuralPitchBackend,
+  sampleRate: number = 16000,
+  startTimeSec: number = 0,
+): Promise<MelodyExtractionResult> {
+  const rawFrames = await backend.extractFrames(mono16k, sampleRate, startTimeSec);
+  const frames = smoothOctaveContinuity(rawFrames);
+  const bars = quantizeFramesToBars(frames);
+  return { frames, bars };
+}

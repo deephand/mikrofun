@@ -1,0 +1,898 @@
+/**
+ * Single-Tab Embedded YouTube capture & in-browser separation orchestrator.
+ *
+ * Pipeline architecture (Record → Separate → Sync → Sing — zero popup windows):
+ * 1. **Background Model Preload (`preloadModel`)**: warms up `ChunkSeparator` on app
+ *    startup before any YouTube URL is entered, deduplicating `(modelId, modelUrl)`
+ *    so subsequent captures reuse the initialized model in 0 ms.
+ * 2. **Parallel Step 1 (Metadata/Lyrics) & Step 3 (Single-Tab Capture)**: after
+ *    synchronous URL parsing and a fast local OPFS cache check (`< 5 ms`), launches
+ *    oEmbed + LRCLIB/SponsorBlock lookup concurrently with Chrome's `current-tab`
+ *    `getDisplayMedia` (`preferCurrentTab: true`, `suppressLocalAudioPlayback: true`,
+ *    `startPaused: true`) so Chrome's user-activation window is never stalled.
+ * 3. **Exact `YT.Player` Pause / Buffer / End Sync**: routes embedded YouTube status
+ *    directly into `capture.setPaused(status !== 'playing')` (zero silent gaps on
+ *    buffering/pause), flushes the tail chunk on `'ended'` or **"Stop & Sing Now"**,
+ *    runs vocal-activity lyrics drift correction, persists stems to OPFS, and starts
+ *    clean muted-backdrop karaoke playback right in the same tab.
+ */
+
+import {
+  ChunkSeparator,
+  KaraokePlaybackEngine,
+  OverlapAddStitcher,
+  RollingTabCapture,
+  SongOpfsCache,
+  downsampleStereoTo16kMono,
+  isWebGpuAvailable,
+  parseYouTubeUrl,
+  type SeparatorStatus,
+  type TrackAudioBuffers,
+} from '../audio';
+import { applyOffsetToTrack, autoSyncPlainLyricsToVocals, detectLyricsDrift } from '../lyrics';
+import { extractMelodyFromVocalStem } from '../pitch';
+import type {
+  AudioChunk,
+  CachedSongEntry,
+  CaptureStatus,
+  LyricsTrack,
+  ModelLoadProgress,
+  NoteBar,
+  SeparationModelId,
+  SongMetadata,
+  YouTubePlaybackStatus,
+  YouTubeVideoRef,
+} from '../types/karaoke';
+import { materializeCachedBuffers, resolveYouTubeMetadataAndLyrics } from './captureLookup';
+import {
+  describeCaptureFlowMessage,
+  resolveCaptureStageStep,
+  type BackgroundModelStatus,
+  type CaptureStageStep,
+} from './statusFormatter';
+
+const CHUNK_DURATION_SEC = 8.0;
+const CHUNK_OVERLAP_SEC = 1.5;
+const INITIAL_BUFFER_SEC = 10.0;
+
+/** Observable UI snapshot for the 5-step Capture & Separation HUD. */
+export interface CaptureFlowSnapshot {
+  readonly active: boolean;
+  readonly status: CaptureStatus;
+  readonly message: string;
+  readonly capturedSec: number;
+  readonly separatedSec: number;
+  readonly bufferAheadSec: number;
+  readonly targetInitialBufferSec: number;
+  readonly pendingChunks: number;
+  readonly modelId: SeparationModelId;
+  readonly isPreviewDsp: boolean;
+  readonly modelProgress?: ModelLoadProgress;
+  readonly stageStep?: CaptureStageStep;
+  readonly modelReady?: boolean;
+  readonly lyricsReady?: boolean;
+  readonly totalDurationSec?: number;
+  readonly ytRecordingStatus?: YouTubePlaybackStatus;
+  readonly advancedSeparation?: boolean;
+  readonly errorMessage?: string;
+}
+
+/** Stitched stems, synced lyrics, pitch bars, and OPFS record ready for instant karaoke playback. */
+export interface FinalizedSingleTabKaraoke {
+  readonly metadata: SongMetadata;
+  readonly buffers: TrackAudioBuffers;
+  readonly lyrics: LyricsTrack | null;
+  readonly bars: readonly NoteBar[];
+  readonly modelId: SeparationModelId;
+  readonly isPreviewDsp: boolean;
+  readonly savedEntry: CachedSongEntry | null;
+  readonly driftOffsetMs: number;
+  readonly autoSyncedPlainLyrics: boolean;
+}
+
+/** Create a clean idle snapshot for initial UI controller state. */
+export function createIdleCaptureSnapshot(): CaptureFlowSnapshot {
+  return {
+    active: false,
+    status: 'idle',
+    message: '',
+    capturedSec: 0,
+    separatedSec: 0,
+    bufferAheadSec: 0,
+    targetInitialBufferSec: INITIAL_BUFFER_SEC,
+    pendingChunks: 0,
+    modelId: 'dsp-midside',
+    isPreviewDsp: true,
+  };
+}
+
+/** Callbacks allowing `KaraokeAppController` to react cleanly to single-tab capture events. */
+export interface RollingCaptureCallbacks {
+  readonly onSnapshot: (snapshot: CaptureFlowSnapshot) => void;
+  readonly onBackgroundModelStatus?: (status: BackgroundModelStatus) => void;
+  readonly onMetadataAndLyrics: (metadata: SongMetadata, lyrics: LyricsTrack, note?: string) => void;
+  readonly onCachedSongLoaded: (
+    metadata: SongMetadata,
+    buffers: TrackAudioBuffers,
+    lyrics: LyricsTrack | null,
+    bars: readonly NoteBar[],
+    modelId: SeparationModelId,
+  ) => void;
+  readonly onStartEmbeddedYouTubeForCapture: (videoId: string, startSeconds?: number) => Promise<void>;
+  readonly getEmbeddedYouTubeDurationSec: () => number;
+  readonly onFinalizeSingleTabKaraoke: (result: FinalizedSingleTabKaraoke) => void;
+  readonly onNoteBarsUpdated: (bars: readonly NoteBar[]) => void;
+  readonly onToast: (message: string, tone: 'info' | 'warning' | 'error' | 'success') => void;
+}
+
+/** Orchestrates background model preload, OPFS instant replay, and Single-Tab Embedded YouTube capture. */
+export class RollingCaptureController {
+  private readonly playbackEngine: KaraokePlaybackEngine;
+  private readonly cache: SongOpfsCache;
+  private readonly callbacks: RollingCaptureCallbacks;
+  private readonly separator = new ChunkSeparator();
+
+  private tabCapture: RollingTabCapture | null = null;
+  private stitcher: OverlapAddStitcher | null = null;
+  private activeMetadata: SongMetadata | null = null;
+  private activeLyrics: LyricsTrack | null = null;
+  private accumulatedBars: NoteBar[] = [];
+  private activeModelId: SeparationModelId = 'dsp-midside';
+  private activeProvider: 'webgpu' | 'wasm' | 'dsp' = 'dsp';
+  private isPreviewDsp = true;
+  private pendingChunks = 0;
+  private lastCapturedSec = 0;
+  private separatedDurationSec = 0;
+  private targetSongDurationSec = 0;
+  private ytRecordingStatus: YouTubePlaybackStatus = 'idle';
+  private isRecordingSingleTab = false;
+  private isFinalizing = false;
+  private separationQueue: Promise<void> = Promise.resolve();
+  private sessionSeq = 0;
+
+  // Deduplicated model initialization state across background preload and live capture
+  private initializedModelKey: string | null = null;
+  private inFlightModelKey: string | null = null;
+  private inFlightModelPromise: Promise<SeparatorStatus> | null = null;
+  private modelReady = false;
+  private lyricsReady = false;
+  private advancedSeparationEnabled = false;
+  private pendingPlainLyrics: string | null = null;
+  private manualLyricsOverride: LyricsTrack | null = null;
+  private lastEmittedStatus: CaptureStatus = 'idle';
+  private lastEmittedStep: CaptureStageStep = 1;
+  private lastEmittedMessage = '';
+  private lastModelProgress: ModelLoadProgress | undefined = undefined;
+
+  public constructor(
+    playbackEngine: KaraokePlaybackEngine,
+    cache: SongOpfsCache,
+    callbacks: RollingCaptureCallbacks,
+  ) {
+    this.playbackEngine = playbackEngine;
+    this.cache = cache;
+    this.callbacks = callbacks;
+  }
+
+  /** Store user-pasted plain lyrics to auto-sync against the vocal stem when capture finishes. */
+  public setPendingPlainLyrics(plainText: string | null): void {
+    this.pendingPlainLyrics = plainText && plainText.trim() ? plainText.trim() : null;
+    if (this.pendingPlainLyrics) {
+      this.manualLyricsOverride = null;
+    }
+  }
+
+  /** Store an explicit user-applied synced lyrics track so capture persists it cleanly to OPFS. */
+  public setManualLyricsOverride(track: LyricsTrack | null): void {
+    this.manualLyricsOverride = track;
+    if (track?.isSynced) {
+      this.pendingPlainLyrics = null;
+      this.activeLyrics = track;
+    }
+  }
+
+  /** Extract 16 kHz mono vocal PCM from the currently stitched capture buffer (if any chunks arrived). */
+  public getCapturedVocalMono16k(): { readonly samples: Float32Array; readonly sampleRate: number } | null {
+    const stitcher = this.stitcher;
+    if (!stitcher) return null;
+    const totalSamples = stitcher.getStitchedLength();
+    if (totalSamples <= 0) return null;
+    const slice = stitcher.sliceRange(0, totalSamples);
+    return {
+      samples: downsampleStereoTo16kMono(slice.vocalLeft, slice.vocalRight, slice.sampleRate),
+      sampleRate: 16000,
+    };
+  }
+
+  /**
+   * Warm up the separation model quietly in the background before any YouTube link is pasted.
+   * Safe to call repeatedly: deduplicates identical `(modelId, modelUrl)` pairs in 0 ms.
+   */
+  public async preloadModel(optionalOnnxModelUrl?: string, advancedSeparation = false): Promise<void> {
+    this.advancedSeparationEnabled = advancedSeparation;
+    try {
+      await this.ensureSeparatorInitialized(optionalOnnxModelUrl, false, this.sessionSeq);
+    } catch {
+      // Non-fatal during background warmup; live capture will report any error explicitly if needed.
+    }
+  }
+
+  /**
+   * Sync embedded `YouTubeBackgroundPlayer` state straight into `RollingTabCapture.setPaused()`
+   * and auto-finalize when the song ends.
+   */
+  public handleEmbeddedYouTubeStatus(status: YouTubePlaybackStatus): void {
+    if (!this.isRecordingSingleTab || !this.tabCapture || this.isFinalizing) {
+      return;
+    }
+
+    this.ytRecordingStatus = status;
+
+    if (status === 'playing') {
+      const dur = this.callbacks.getEmbeddedYouTubeDurationSec();
+      if (dur > 0) {
+        this.targetSongDurationSec = dur;
+      }
+      this.tabCapture.setPaused(false);
+      return;
+    }
+
+    if (status === 'buffering' || status === 'paused' || status === 'loading') {
+      this.tabCapture.setPaused(true);
+      const step = resolveCaptureStageStep('buffering-initial', undefined, {
+        pendingChunks: this.pendingChunks,
+        separatedSec: this.separatedDurationSec,
+      });
+      this.emitStatus(
+        'paused',
+        describeCaptureFlowMessage({
+          status: 'paused',
+          capturedSec: this.lastCapturedSec,
+          separatedSec: this.separatedDurationSec,
+          bufferAheadSec: 0,
+          targetInitialBufferSec: INITIAL_BUFFER_SEC,
+          pendingChunks: this.pendingChunks,
+          stageStep: step,
+          ...(this.targetSongDurationSec > 0 ? { totalDurationSec: this.targetSongDurationSec } : {}),
+          ytRecordingStatus: status,
+        }),
+        this.lastCapturedSec,
+        { stageStep: step },
+      );
+      return;
+    }
+
+    if (status === 'ended') {
+      void this.stopAndSaveToCache();
+    }
+  }
+
+  /** Start karaoke from a pasted YouTube URL (fast OPFS cache hit first, else Single-Tab Embedded Capture). */
+  public async startFromYouTubeUrl(
+    rawInput: string,
+    optionalOnnxModelUrl?: string,
+    advancedSeparation = false,
+  ): Promise<void> {
+    this.advancedSeparationEnabled = advancedSeparation;
+    const ref = parseYouTubeUrl(rawInput);
+    if (!ref) {
+      this.emitIdle();
+      this.callbacks.onToast('Paste a valid YouTube watch URL, youtu.be link, or 11-char video ID.', 'error');
+      return;
+    }
+
+    const mySession = ++this.sessionSeq;
+    await this.abortActiveCapture();
+
+    // Fast local OPFS lookup (< 5 ms on disk, zero remote fetch before user-activation)
+    const cached = await this.cache.loadSong(ref.videoId);
+    if (mySession !== this.sessionSeq) return;
+
+    if (cached) {
+      const buffers = await materializeCachedBuffers(cached);
+      if (mySession !== this.sessionSeq) return;
+      this.emitIdle();
+      this.callbacks.onCachedSongLoaded(
+        cached.entry.metadata,
+        buffers,
+        cached.lyrics ?? null,
+        cached.pitchBars ?? [],
+        cached.entry.modelId,
+      );
+      this.callbacks.onToast(`Instant OPFS replay loaded for "${cached.entry.metadata.title}" (<1s).`, 'success');
+      if (!cached.lyrics) {
+        void resolveYouTubeMetadataAndLyrics(ref, cached.entry.durationSec).then((resolved) => {
+          if (mySession === this.sessionSeq) {
+            this.callbacks.onMetadataAndLyrics(resolved.metadata, resolved.lyrics, resolved.sponsorBlockNote);
+          }
+        });
+      }
+      return;
+    }
+
+    await this.launchSingleTabCapture(ref, optionalOnnxModelUrl, mySession);
+  }
+
+  /**
+   * Finish recording (called automatically on YouTube `'ended'` or when clicking "Stop & Sing Now"):
+   * flush tail chunk, stop `getDisplayMedia` (unmuting speakers!), finish final chunk separation,
+   * run vocal-activity drift check, save stems to OPFS, and start karaoke playback in the same tab.
+   */
+  public async stopAndSaveToCache(): Promise<void> {
+    if (this.isFinalizing) {
+      return;
+    }
+    this.isFinalizing = true;
+    this.isRecordingSingleTab = false;
+
+    try {
+      if (this.tabCapture) {
+        this.tabCapture.flushFinalChunk();
+        this.tabCapture.stop();
+        this.tabCapture = null;
+      }
+
+      if (this.pendingChunks > 0 || this.stitcher) {
+        this.emitStatus(
+          'buffering-initial',
+          'Finishing final vocal separation & syncing lyrics…',
+          this.lastCapturedSec,
+          { stageStep: 5 },
+        );
+      }
+
+      await this.separationQueue.catch(() => undefined);
+
+      const stitcher = this.stitcher;
+      const metadata = this.activeMetadata;
+      if (!stitcher || !metadata || stitcher.getStitchedLength() === 0) {
+        this.emitIdle();
+        this.callbacks.onToast('No audio was captured yet — let YouTube play for a moment before stopping.', 'warning');
+        return;
+      }
+
+      const totalSamples = stitcher.getStitchedLength();
+      const slice = stitcher.sliceRange(0, totalSamples);
+      const durationSec = totalSamples / slice.sampleRate;
+      const updatedMeta: SongMetadata = { ...metadata, durationSec };
+
+      const vocalMono16k = downsampleStereoTo16kMono(
+        slice.vocalLeft,
+        slice.vocalRight,
+        slice.sampleRate,
+      );
+
+      // Sync priority: explicit user LRC > pending user plain lyrics (0 MB VAD auto-sync)
+      // > unsynced LRCLIB plain fallback (0 MB VAD auto-sync) > synced LRCLIB + VAD drift check
+      let syncedLyrics = this.manualLyricsOverride ?? this.activeLyrics;
+      let driftOffsetMs = 0;
+      let autoSyncedPlainLyrics = false;
+
+      if (this.pendingPlainLyrics) {
+        syncedLyrics = autoSyncPlainLyricsToVocals(
+          this.pendingPlainLyrics,
+          vocalMono16k,
+          16000,
+          durationSec,
+        );
+        this.activeLyrics = syncedLyrics;
+        this.pendingPlainLyrics = null;
+        autoSyncedPlainLyrics = true;
+      } else if (
+        syncedLyrics &&
+        !syncedLyrics.isSynced &&
+        syncedLyrics.plainLyrics.trim().length > 0
+      ) {
+        syncedLyrics = autoSyncPlainLyricsToVocals(
+          syncedLyrics.plainLyrics,
+          vocalMono16k,
+          16000,
+          durationSec,
+        );
+        this.activeLyrics = syncedLyrics;
+        autoSyncedPlainLyrics = true;
+      } else if (
+        syncedLyrics &&
+        syncedLyrics.isSynced &&
+        syncedLyrics.lines.length > 0 &&
+        syncedLyrics.source !== 'user-pasted'
+      ) {
+        const drift = detectLyricsDrift(vocalMono16k, syncedLyrics.lines);
+        if (
+          drift.recommendedMode === 'shifted_windowed_ctc' &&
+          Math.abs(drift.estimatedOffsetMs) >= 150
+        ) {
+          driftOffsetMs = Math.round(drift.estimatedOffsetMs);
+          syncedLyrics = applyOffsetToTrack(syncedLyrics, driftOffsetMs);
+          this.activeLyrics = syncedLyrics;
+        }
+      }
+
+      const savedEntry = await this.cache.saveSong({
+        metadata: updatedMeta,
+        modelId: this.activeModelId,
+        sampleRate: slice.sampleRate,
+        instrumentalLeft: slice.instrumentalLeft,
+        instrumentalRight: slice.instrumentalRight,
+        vocalLeft: slice.vocalLeft,
+        vocalRight: slice.vocalRight,
+        ...(syncedLyrics ? { lyrics: syncedLyrics } : {}),
+        pitchBars: this.accumulatedBars,
+      });
+
+      const decodeCtx = new AudioContext({ latencyHint: 'interactive' });
+      try {
+        const buffers = stitcher.toAudioBuffers(decodeCtx);
+        this.emitIdle();
+        this.callbacks.onFinalizeSingleTabKaraoke({
+          metadata: updatedMeta,
+          buffers,
+          lyrics: syncedLyrics,
+          bars: this.accumulatedBars,
+          modelId: this.activeModelId,
+          isPreviewDsp: this.isPreviewDsp,
+          savedEntry,
+          driftOffsetMs,
+          autoSyncedPlainLyrics,
+        });
+      } finally {
+        await decodeCtx.close().catch(() => undefined);
+      }
+    } finally {
+      this.isFinalizing = false;
+      this.ytRecordingStatus = 'idle';
+      this.targetSongDurationSec = 0;
+    }
+  }
+
+  public async abortActiveCapture(): Promise<void> {
+    this.isRecordingSingleTab = false;
+    this.isFinalizing = false;
+    this.tabCapture?.stop();
+    this.tabCapture = null;
+    this.stitcher = null;
+    this.pendingChunks = 0;
+    this.lastCapturedSec = 0;
+    this.separatedDurationSec = 0;
+    this.targetSongDurationSec = 0;
+    this.ytRecordingStatus = 'idle';
+    this.lyricsReady = false;
+    this.emitIdle();
+  }
+
+  public async loadFromCache(videoIdOrKey: string): Promise<void> {
+    const cached = await this.cache.loadSong(videoIdOrKey);
+    if (!cached) {
+      this.callbacks.onToast('Cached song could not be loaded from OPFS.', 'error');
+      return;
+    }
+    await this.abortActiveCapture();
+    const buffers = await materializeCachedBuffers(cached);
+    this.callbacks.onCachedSongLoaded(
+      cached.entry.metadata,
+      buffers,
+      cached.lyrics ?? null,
+      cached.pitchBars ?? [],
+      cached.entry.modelId,
+    );
+  }
+
+  public async dispose(): Promise<void> {
+    this.sessionSeq += 1;
+    this.isRecordingSingleTab = false;
+    this.isFinalizing = false;
+    this.tabCapture?.stop();
+    this.tabCapture = null;
+    this.initializedModelKey = null;
+    this.inFlightModelKey = null;
+    this.inFlightModelPromise = null;
+    this.modelReady = false;
+    await this.separator.dispose();
+  }
+
+  private async ensureSeparatorInitialized(
+    optionalOnnxModelUrl: string | undefined,
+    reportToCaptureHud: boolean,
+    mySession: number,
+  ): Promise<SeparatorStatus> {
+    const trimmedUrl = optionalOnnxModelUrl?.trim() || undefined;
+    const requestedModelId: SeparationModelId = trimmedUrl ? 'mdx-voc-ft-webgpu' : 'dsp-midside';
+    const modelKey = `${requestedModelId}|${trimmedUrl ?? ''}`;
+
+    if (this.initializedModelKey === modelKey && this.separator.getStatus().initialized) {
+      const current = this.separator.getStatus();
+      this.activeModelId = current.activeModelId;
+      this.activeProvider = current.executionProvider;
+      this.isPreviewDsp = current.isPreviewDsp;
+      this.modelReady = true;
+      this.callbacks.onBackgroundModelStatus?.({
+        progress: null,
+        ready: true,
+        provider: current.executionProvider,
+        isPreviewDsp: current.isPreviewDsp,
+      });
+      return current;
+    }
+
+    if (this.inFlightModelPromise && this.inFlightModelKey === modelKey) {
+      return this.inFlightModelPromise;
+    }
+
+    const webgpu = await isWebGpuAvailable();
+    this.activeModelId = requestedModelId;
+    this.isPreviewDsp = !trimmedUrl;
+    this.modelReady = false;
+
+    const initialProgress: ModelLoadProgress = trimmedUrl
+      ? {
+          phase: 'downloading',
+          loadedBytes: 0,
+          executionProvider: webgpu ? 'webgpu' : 'wasm',
+          message: 'Downloading vocal-removal AI model…',
+        }
+      : {
+          phase: 'compiling',
+          loadedBytes: 0,
+          executionProvider: 'dsp',
+          message: 'Initializing instant Mid/Side preview DSP…',
+        };
+
+    this.lastModelProgress = initialProgress;
+    this.callbacks.onBackgroundModelStatus?.({
+      progress: initialProgress,
+      ready: false,
+      provider: initialProgress.executionProvider ?? (webgpu ? 'webgpu' : 'wasm'),
+      isPreviewDsp: !trimmedUrl,
+    });
+
+    if (reportToCaptureHud && mySession === this.sessionSeq) {
+      this.emitStatus('loading-model', initialProgress.message, this.lastCapturedSec, {
+        stageStep: 2,
+        modelProgress: initialProgress,
+      });
+    }
+
+    const promise = this.separator
+      .init({
+        modelId: requestedModelId,
+        ...(trimmedUrl ? { modelUrl: trimmedUrl } : {}),
+        preferWebGpu: webgpu,
+        onProgress: (progress) => {
+          this.lastModelProgress = progress;
+          this.callbacks.onBackgroundModelStatus?.({
+            progress,
+            ready: progress.phase === 'ready',
+            provider: progress.executionProvider ?? this.activeProvider,
+            isPreviewDsp: progress.executionProvider === 'dsp' || !trimmedUrl,
+          });
+          if (reportToCaptureHud && mySession === this.sessionSeq && this.lastEmittedStatus === 'loading-model') {
+            this.emitStatus('loading-model', progress.message, this.lastCapturedSec, {
+              stageStep: 2,
+              modelProgress: progress,
+            });
+          }
+        },
+      })
+      .then((sepStatus) => {
+        this.initializedModelKey = modelKey;
+        this.activeModelId = sepStatus.activeModelId;
+        this.activeProvider = sepStatus.executionProvider;
+        this.isPreviewDsp = sepStatus.isPreviewDsp;
+        this.modelReady = true;
+        this.callbacks.onBackgroundModelStatus?.({
+          progress: null,
+          ready: true,
+          provider: sepStatus.executionProvider,
+          isPreviewDsp: sepStatus.isPreviewDsp,
+        });
+        if (mySession === this.sessionSeq && this.lastEmittedStatus !== 'idle') {
+          this.reemitCurrentSnapshot();
+        }
+        return sepStatus;
+      })
+      .finally(() => {
+        if (this.inFlightModelKey === modelKey) {
+          this.inFlightModelKey = null;
+          this.inFlightModelPromise = null;
+        }
+      });
+
+    this.inFlightModelKey = modelKey;
+    this.inFlightModelPromise = promise;
+    return promise;
+  }
+
+  private async launchSingleTabCapture(
+    ref: YouTubeVideoRef,
+    optionalOnnxModelUrl: string | undefined,
+    mySession: number,
+  ): Promise<void> {
+    const placeholderMetadata: SongMetadata = {
+      id: ref.videoId,
+      title: `YouTube (${ref.videoId})`,
+      artist: 'Fetching track info…',
+      durationSec: 210,
+      youtubeVideoId: ref.videoId,
+      thumbnailUrl: `https://i.ytimg.com/vi/${ref.videoId}/hqdefault.jpg`,
+    };
+    const emptyLyrics: LyricsTrack = {
+      source: 'none',
+      isSynced: false,
+      hasWordSync: false,
+      offsetMs: 0,
+      lines: [],
+      plainLyrics: '',
+    };
+
+    this.activeMetadata = placeholderMetadata;
+    this.activeLyrics = emptyLyrics;
+    this.accumulatedBars = [];
+    this.lastCapturedSec = 0;
+    this.separatedDurationSec = 0;
+    this.pendingChunks = 0;
+    this.targetSongDurationSec = 0;
+    this.ytRecordingStatus = 'loading';
+    this.lyricsReady = false;
+
+    const trimmedUrl = optionalOnnxModelUrl?.trim() || undefined;
+    const requestedModelId: SeparationModelId = trimmedUrl ? 'mdx-voc-ft-webgpu' : 'dsp-midside';
+    const modelKey = `${requestedModelId}|${trimmedUrl ?? ''}`;
+    this.modelReady = this.initializedModelKey === modelKey && this.separator.getStatus().initialized;
+
+    // 1. Step 1 (Metadata + Synced Lyrics) runs in parallel — never blocks Chrome user-activation!
+    void resolveYouTubeMetadataAndLyrics(ref)
+      .then((resolved) => {
+        if (mySession !== this.sessionSeq) return;
+        this.activeMetadata = resolved.metadata;
+        const effectiveLyrics = this.manualLyricsOverride ?? resolved.lyrics;
+        if (!this.pendingPlainLyrics) {
+          this.activeLyrics = effectiveLyrics;
+        }
+        this.lyricsReady = true;
+        this.callbacks.onMetadataAndLyrics(resolved.metadata, effectiveLyrics, resolved.sponsorBlockNote);
+        if (this.lastEmittedStatus !== 'idle') {
+          this.reemitCurrentSnapshot();
+        }
+      })
+      .catch(() => {
+        if (mySession !== this.sessionSeq) return;
+        this.lyricsReady = true;
+        if (this.lastEmittedStatus !== 'idle') {
+          this.reemitCurrentSnapshot();
+        }
+      });
+
+    // 2. Step 2 (AI Model) runs in parallel (0 ms if already preloaded on app startup!)
+    const modelInitPromise = this.ensureSeparatorInitialized(optionalOnnxModelUrl, !this.modelReady, mySession);
+
+    // 3. Step 3 (Single-Tab Embedded Capture — current-tab, startPaused: true, ZERO popup window!)
+    this.emitStatus(
+      'requesting-tab',
+      describeCaptureFlowMessage({
+        status: 'requesting-tab',
+        capturedSec: 0,
+        separatedSec: 0,
+        bufferAheadSec: 0,
+        targetInitialBufferSec: INITIAL_BUFFER_SEC,
+        stageStep: 3,
+      }),
+      0,
+      { stageStep: 3 },
+    );
+
+    const capture = new RollingTabCapture({
+      captureMode: 'current-tab',
+      startPaused: true,
+      chunkDurationSec: CHUNK_DURATION_SEC,
+      overlapSec: CHUNK_OVERLAP_SEC,
+      modelId: requestedModelId,
+      webgpuAvailable: this.activeProvider === 'webgpu',
+      onChunk: (chunk) => {
+        if (mySession === this.sessionSeq) this.enqueueSeparation(chunk, mySession, modelInitPromise);
+      },
+      onStateChange: (state) => {
+        if (mySession !== this.sessionSeq || this.isFinalizing) return;
+        this.lastCapturedSec = state.capturedDurationSec;
+        const dur = this.callbacks.getEmbeddedYouTubeDurationSec();
+        if (dur > 0) this.targetSongDurationSec = dur;
+        const stageStep = resolveCaptureStageStep(
+          state.status === 'paused' ? 'buffering-initial' : state.status,
+          undefined,
+          {
+            pendingChunks: this.pendingChunks,
+            separatedSec: this.separatedDurationSec,
+          },
+        );
+        const bufferAheadSec = this.playbackEngine.getBufferAheadSec();
+        this.emitStatus(
+          state.status,
+          describeCaptureFlowMessage({
+            status: state.status,
+            capturedSec: state.capturedDurationSec,
+            separatedSec: this.separatedDurationSec,
+            bufferAheadSec,
+            targetInitialBufferSec: INITIAL_BUFFER_SEC,
+            pendingChunks: this.pendingChunks,
+            stageStep,
+            ...(this.targetSongDurationSec > 0 ? { totalDurationSec: this.targetSongDurationSec } : {}),
+            ytRecordingStatus: this.ytRecordingStatus,
+            ...(state.errorMessage ? { errorMessage: state.errorMessage } : {}),
+          }),
+          state.capturedDurationSec,
+          {
+            stageStep,
+            ...(state.errorMessage ? { errorMessage: state.errorMessage } : {}),
+          },
+        );
+      },
+    });
+    this.tabCapture = capture;
+
+    try {
+      await capture.start();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to start single-tab audio capture.';
+      this.callbacks.onToast(msg, 'error');
+      this.emitStatus('error', msg, 0, { stageStep: 3, errorMessage: msg });
+      return;
+    }
+
+    if (mySession !== this.sessionSeq) {
+      capture.stop();
+      return;
+    }
+
+    this.isRecordingSingleTab = true;
+
+    // Tab share granted (speakers silenced by suppressLocalAudioPlayback) — play embedded YouTube unmuted!
+    try {
+      await this.callbacks.onStartEmbeddedYouTubeForCapture(ref.videoId, ref.startSeconds ?? 0);
+      if (mySession !== this.sessionSeq) return;
+      const dur = this.callbacks.getEmbeddedYouTubeDurationSec();
+      if (dur > 0) {
+        this.targetSongDurationSec = dur;
+      }
+    } catch (err) {
+      if (mySession !== this.sessionSeq) return;
+      const msg = err instanceof Error ? err.message : 'Unable to start embedded YouTube player for capture.';
+      this.isRecordingSingleTab = false;
+      capture.stop();
+      this.tabCapture = null;
+      this.callbacks.onToast(msg, 'error');
+      this.emitStatus('error', msg, 0, { stageStep: 3, errorMessage: msg });
+      return;
+    }
+
+    // Verify model initialization succeeded without errors
+    try {
+      await modelInitPromise;
+    } catch (err) {
+      if (mySession !== this.sessionSeq) return;
+      const msg = err instanceof Error ? err.message : 'Unable to initialize vocal-separation model.';
+      this.isRecordingSingleTab = false;
+      capture.stop();
+      this.tabCapture = null;
+      this.callbacks.onToast(msg, 'error');
+      this.emitStatus('error', msg, 0, { stageStep: 2, errorMessage: msg });
+    }
+  }
+
+  private enqueueSeparation(
+    chunk: AudioChunk,
+    mySession: number,
+    modelInitPromise: Promise<SeparatorStatus>,
+  ): void {
+    this.pendingChunks += 1;
+    if (this.isRecordingSingleTab && !this.isFinalizing) {
+      const bufferAheadSec = this.playbackEngine.getBufferAheadSec();
+      this.emitStatus(
+        'buffering-initial',
+        describeCaptureFlowMessage({
+          status: 'buffering-initial',
+          capturedSec: this.lastCapturedSec,
+          separatedSec: this.separatedDurationSec,
+          bufferAheadSec,
+          targetInitialBufferSec: INITIAL_BUFFER_SEC,
+          pendingChunks: this.pendingChunks,
+          stageStep: 4,
+          ...(this.targetSongDurationSec > 0 ? { totalDurationSec: this.targetSongDurationSec } : {}),
+          ytRecordingStatus: this.ytRecordingStatus,
+        }),
+        this.lastCapturedSec,
+        { stageStep: 4 },
+      );
+    }
+    this.separationQueue = this.separationQueue.then(async () => {
+      if (mySession !== this.sessionSeq) return;
+      try {
+        await modelInitPromise;
+        if (mySession !== this.sessionSeq) return;
+        const separated = await this.separator.separate(chunk);
+        if (mySession !== this.sessionSeq) return;
+        if (!this.stitcher) {
+          this.stitcher = new OverlapAddStitcher(separated.sampleRate, CHUNK_OVERLAP_SEC, 600);
+        }
+        this.stitcher.appendChunk(separated);
+
+        const melody = extractMelodyFromVocalStem(separated.vocalMono16k, 16000, separated.startSec);
+        this.mergeIncrementalBars(melody.bars, separated.startSec);
+
+        this.separatedDurationSec = Math.max(this.separatedDurationSec, separated.startSec + separated.durationSec);
+        this.pendingChunks = Math.max(0, this.pendingChunks - 1);
+        this.tabCapture?.updateSeparationProgress(
+          this.separatedDurationSec,
+          this.playbackEngine.getBufferAheadSec(),
+          this.pendingChunks,
+        );
+      } catch (err) {
+        this.pendingChunks = Math.max(0, this.pendingChunks - 1);
+        this.callbacks.onToast(err instanceof Error ? err.message : 'Chunk separation failed.', 'error');
+      }
+    });
+  }
+
+  private mergeIncrementalBars(newBars: readonly NoteBar[], chunkStartSec: number): void {
+    const cutoff = chunkStartSec > 0 ? chunkStartSec + CHUNK_OVERLAP_SEC * 0.5 : 0;
+    const kept = this.accumulatedBars.filter((b) => b.endSec <= cutoff + 0.05);
+    const additions = newBars.filter((b) => b.startSec >= cutoff);
+    this.accumulatedBars = [...kept, ...additions]
+      .sort((a, b) => a.startSec - b.startSec)
+      .map((bar, id) => ({ ...bar, id }));
+    this.callbacks.onNoteBarsUpdated(this.accumulatedBars);
+  }
+
+  private reemitCurrentSnapshot(): void {
+    this.emitStatus(this.lastEmittedStatus, this.lastEmittedMessage, this.lastCapturedSec, {
+      stageStep: this.lastEmittedStep,
+      ...(this.lastModelProgress && this.lastEmittedStatus === 'loading-model'
+        ? { modelProgress: this.lastModelProgress }
+        : {}),
+    });
+  }
+
+  private emitStatus(
+    status: CaptureStatus,
+    message: string,
+    capturedSec: number,
+    options?: {
+      readonly errorMessage?: string;
+      readonly modelProgress?: ModelLoadProgress;
+      readonly stageStep?: CaptureStageStep;
+    },
+  ): void {
+    const resolvedStep =
+      options?.stageStep ??
+      resolveCaptureStageStep(status, undefined, {
+        pendingChunks: this.pendingChunks,
+        separatedSec: this.separatedDurationSec,
+      });
+    this.lastEmittedStatus = status;
+    this.lastEmittedStep = resolvedStep;
+    this.lastEmittedMessage = message;
+
+    const isActive = status !== 'idle' && status !== 'stopped';
+    this.callbacks.onSnapshot({
+      active: isActive,
+      status,
+      message,
+      capturedSec,
+      separatedSec: this.separatedDurationSec,
+      bufferAheadSec: this.playbackEngine.getBufferAheadSec(),
+      targetInitialBufferSec: INITIAL_BUFFER_SEC,
+      pendingChunks: this.pendingChunks,
+      modelId: this.activeModelId,
+      isPreviewDsp: this.isPreviewDsp,
+      ...(isActive ? { modelReady: this.modelReady, lyricsReady: this.lyricsReady } : {}),
+      ...(isActive && this.targetSongDurationSec > 0 ? { totalDurationSec: this.targetSongDurationSec } : {}),
+      ...(isActive && this.isRecordingSingleTab ? { ytRecordingStatus: this.ytRecordingStatus } : {}),
+      ...(isActive ? { advancedSeparation: this.advancedSeparationEnabled } : {}),
+      ...(options?.modelProgress ? { modelProgress: options.modelProgress } : {}),
+      stageStep: resolvedStep,
+      ...(options?.errorMessage ? { errorMessage: options.errorMessage } : {}),
+    });
+  }
+
+  private emitIdle(): void {
+    this.emitStatus('idle', '', 0, { stageStep: 1 });
+  }
+}

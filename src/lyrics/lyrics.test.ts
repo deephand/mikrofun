@@ -1,0 +1,509 @@
+import { describe, expect, it } from 'vitest';
+import type { LyricLine, LyricsTrack } from '../types/karaoke';
+import {
+  alignWordsWithCtc,
+  applyOffsetToTrack,
+  autoSyncPlainLyricsToVocals,
+  cleanYouTubeTitle,
+  computeVocalActivityMask,
+  createManualLyricsTrack,
+  detectLyricsDrift,
+  detectScriptLanguageHint,
+  detectVocalSpans,
+  foldToAscii,
+  interpolateLineWords,
+  lookupLyrics,
+  parseLrc,
+  parseLyricsfileYaml,
+  parseSponsorBlockSegments,
+  romanizeForCtc,
+  stringSimilarity,
+  viterbiCtcAlign,
+  type FetchLike,
+} from './index';
+
+function synthesizeBursts(
+  durationSec: number,
+  bursts: ReadonlyArray<readonly [number, number]>,
+  bleedDbBelowVocal?: number,
+): Float32Array {
+  const sr = 16000;
+  const n = Math.round(durationSec * sr);
+  const samples = new Float32Array(n);
+  const vocalAmp = 0.6;
+  const bleedAmp =
+    bleedDbBelowVocal !== undefined ? vocalAmp * Math.pow(10, -bleedDbBelowVocal / 20) : 0;
+
+  if (bleedAmp > 0) {
+    const bleedOmega = (2 * Math.PI * 110) / sr;
+    for (let i = 0; i < n; i++) {
+      samples[i] = bleedAmp * Math.sin(bleedOmega * i);
+    }
+  }
+
+  const vocalOmega = (2 * Math.PI * 330) / sr;
+  for (const [startSec, endSec] of bursts) {
+    const i0 = Math.max(0, Math.round(startSec * sr));
+    const i1 = Math.min(n, Math.round(endSec * sr));
+    for (let i = i0; i < i1; i++) {
+      samples[i] = (samples[i] ?? 0) + vocalAmp * Math.sin(vocalOmega * i);
+    }
+  }
+  return samples;
+}
+
+function makeMockResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+describe('titleCleaner', () => {
+  it('cleans noisy YouTube titles, ft./feat., pipes, - Topic, and VEVO channels', () => {
+    expect(
+      cleanYouTubeTitle(
+        'Queen - Bohemian Rhapsody (Official Video Remastered) [4K] (Lyrics)',
+        'Queen Official',
+      ),
+    ).toEqual({ artist: 'Queen', title: 'Bohemian Rhapsody' });
+
+    expect(
+      cleanYouTubeTitle('Blinding Lights (feat. Rosalía) [Official Audio]', 'The Weeknd - Topic'),
+    ).toEqual({ artist: 'The Weeknd', title: 'Blinding Lights' });
+
+    expect(
+      cleanYouTubeTitle(
+        'Daft Punk - Get Lucky ft. Pharrell Williams | Official Music Video',
+        'DaftPunkVEVO',
+      ),
+    ).toEqual({ artist: 'Daft Punk', title: 'Get Lucky' });
+
+    expect(cleanYouTubeTitle('Altın Gün: Goca Dünya [HD]')).toEqual({
+      artist: 'Altın Gün',
+      title: 'Goca Dünya',
+    });
+  });
+
+  it('folds Turkish and German diacritics accurately for similarity ranking', () => {
+    expect(foldToAscii('Altın Gün — Goca Dünya')).toBe('altin gun goca dunya');
+    expect(foldToAscii('İstanbul Şımarık')).toBe('istanbul simarik');
+    expect(foldToAscii('Fußabdrücke')).toBe('fussabdrucke');
+
+    expect(stringSimilarity('Altin Gun', 'Altın Gün')).toBe(1);
+    expect(stringSimilarity('Goca Dunya', 'Goca Dünya')).toBe(1);
+    expect(stringSimilarity('나는 반딧불', '나는 반딧불')).toBe(1);
+  });
+});
+
+describe('lrcParser', () => {
+  it('parses compressed multi-timestamp LRC, [offset:], and ELRC inline word tags', () => {
+    const raw = `
+      [ti:Demo Song]
+      [offset:500]
+      [00:10.50][00:40.50]Repeated chorus line
+      [00:15.00]<00:15.00>Hello <00:15.60>world <00:16.20>
+    `;
+    const lines = parseLrc(raw);
+    expect(lines).toHaveLength(3);
+    expect(lines[0]?.start).toBeCloseTo(10.0, 3);
+    expect(lines[0]?.text).toBe('Repeated chorus line');
+
+    expect(lines[1]?.start).toBeCloseTo(14.5, 3);
+    expect(lines[1]?.words.map((w) => w.word)).toEqual(['Hello', 'world']);
+    expect(lines[1]?.words[0]?.start).toBeCloseTo(14.5, 3);
+    expect(lines[1]?.words[0]?.end).toBeCloseTo(15.1, 3);
+    expect(lines[1]?.words[1]?.start).toBeCloseTo(15.1, 3);
+    expect(lines[1]?.words[1]?.end).toBeCloseTo(15.7, 3);
+    expect(lines[2]?.start).toBeCloseTo(40.0, 3);
+  });
+
+  it('parses LRCLIB v2 YAML lyricsfile word-by-word sync cleanly', () => {
+    const yaml = `version: '1.0'
+metadata:
+  title: Blinding Lights
+  artist: The Weeknd
+lines:
+- text: I've been tryna call
+  start_ms: 27100
+  end_ms: 28500
+  words:
+  - text: 'I''ve '
+    start_ms: 27139
+  - text: 'been '
+    start_ms: 27528
+  - text: call
+    start_ms: 28130
+`;
+    const lines = parseLyricsfileYaml(yaml);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.words.map((w) => w.word)).toEqual(["I've", 'been', 'call']);
+    expect(lines[0]?.words[0]?.start).toBeCloseTo(27.139, 3);
+    expect(lines[0]?.words[0]?.end).toBeCloseTo(27.528, 3);
+    expect(lines[0]?.words[2]?.end).toBeCloseTo(28.5, 3);
+  });
+
+  it('interpolates proportional word timings and shifts tracks immutably', () => {
+    const line: LyricLine = { start: 10, end: 13, text: 'Hey gidi koca dünya', words: [] };
+    const withWords = interpolateLineWords(line);
+    expect(withWords.words).toHaveLength(4);
+    expect(withWords.words[0]?.start).toBeCloseTo(10, 3);
+    expect(withWords.words[3]?.end).toBeCloseTo(13, 3);
+
+    const track: LyricsTrack = {
+      source: 'lrclib',
+      isSynced: true,
+      hasWordSync: true,
+      offsetMs: 0,
+      lines: [withWords],
+      plainLyrics: line.text,
+    };
+    const shifted = applyOffsetToTrack(track, 500);
+    expect(track.lines[0]?.start).toBe(10); // original untouched
+    expect(shifted.offsetMs).toBe(500);
+    expect(shifted.lines[0]?.start).toBeCloseTo(10.5, 3);
+    expect(shifted.lines[0]?.words[0]?.start).toBeCloseTo(10.5, 3);
+  });
+});
+
+describe('lrclibClient & SponsorBlock guard', () => {
+  it('splits SponsorBlock intro, mid-song skits, and outro segments', () => {
+    const sb = parseSponsorBlockSegments(
+      [
+        { category: 'music_offtopic', segment: [0, 24.5] },
+        { category: 'music_offtopic', segment: [110, 128] },
+        { category: 'music_offtopic', segment: [235, 250] },
+        { category: 'sponsor', segment: [50, 60] },
+      ],
+      250,
+    );
+    expect(sb.introOffsetMs).toBe(24500);
+    expect(sb.midSkits).toEqual([{ start: 110, end: 128 }]);
+  });
+
+  it('enforces SponsorBlock double-shift guard on pre-shifted MV vs unshifted album LRC', async () => {
+    // Case A: LRCLIB already starts at 35.99s (>= 23.09s SB intro) -> MUST NOT double-shift!
+    const mockPreShiftedFetch: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.includes('sponsor.ajay.app')) {
+        return makeMockResponse(200, [{ category: 'music_offtopic', segment: [0, 23.093] }]);
+      }
+      if (url.includes('/api/get')) {
+        return makeMockResponse(200, {
+          id: 3762545,
+          trackName: 'Blinding Lights',
+          artistName: 'The Weeknd',
+          duration: 263,
+          syncedLyrics: '[00:35.99] Yeah\n[00:49.90] I been tryna call',
+          plainLyrics: 'Yeah\nI been tryna call',
+        });
+      }
+      return makeMockResponse(404, {});
+    };
+
+    const resA = await lookupLyrics(
+      {
+        youtubeTitle: 'The Weeknd - Blinding Lights (Official Video)',
+        youtubeVideoId: '4NRXx6U8ABQ',
+        durationSec: 263,
+      },
+      mockPreShiftedFetch,
+    );
+    expect(resA.sponsorBlockIntroOffsetMs).toBeCloseTo(23093, 0);
+    expect(resA.track.offsetMs).toBe(0);
+    expect(resA.track.lines[0]?.start).toBeCloseTo(35.99, 2);
+    expect(resA.warnings.some((w) => w.includes('double-offsetting'))).toBe(true);
+
+    // Case B: LRCLIB starts at 5.82s (< 74.94s SB intro) -> MUST apply +74941 ms shift!
+    const mockUnshiftedFetch: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.includes('sponsor.ajay.app')) {
+        return makeMockResponse(200, [{ category: 'music_offtopic', segment: [0, 74.941] }]);
+      }
+      if (url.includes('/api/get')) {
+        return makeMockResponse(200, {
+          id: 4737809,
+          trackName: 'Hello',
+          artistName: 'Adele',
+          duration: 366,
+          syncedLyrics: "[00:05.82] Hello, it's me\n[00:11.47] I was wondering",
+          plainLyrics: "Hello, it's me\nI was wondering",
+        });
+      }
+      return makeMockResponse(404, {});
+    };
+
+    const resB = await lookupLyrics(
+      {
+        artist: 'Adele',
+        title: 'Hello',
+        youtubeVideoId: 'YQHsXMglC9A',
+        durationSec: 367,
+      },
+      mockUnshiftedFetch,
+    );
+    expect(resB.track.offsetMs).toBeCloseTo(74941, 0);
+    expect(resB.track.lines[0]?.start).toBeCloseTo(80.761, 2);
+  });
+
+  it('builds manual pasted lyrics tracks for both LRC and plain text', () => {
+    const lrcTrack = createManualLyricsTrack('[00:02.00]Line one\n[00:06.00]Line two', 30);
+    expect(lrcTrack.source).toBe('user-pasted');
+    expect(lrcTrack.isSynced).toBe(true);
+    expect(lrcTrack.lines).toHaveLength(2);
+
+    const plainTrack = createManualLyricsTrack('Line one\nLine two\nLine three', 30);
+    expect(plainTrack.source).toBe('user-pasted');
+    expect(plainTrack.isSynced).toBe(false);
+    expect(plainTrack.lines).toHaveLength(3);
+    expect(plainTrack.lines[0]?.words.length).toBeGreaterThan(0);
+  });
+});
+
+describe('romanize', () => {
+  it('romanizes Korean Hangul, Turkish, German, Spanish, and detects script language hints', () => {
+    expect(romanizeForCtc('나는 반딧불')).toBe('naneun banditbul');
+    expect(romanizeForCtc('빛나는 별')).toBe('bitnaneun byeol');
+    expect(romanizeForCtc('Fußabdrücke')).toBe('fussabdrucke');
+    expect(romanizeForCtc("Şımarık İstanbul'da")).toBe("simarik istanbul'da");
+
+    expect(detectScriptLanguageHint('나는 반딧불')).toBe('ko');
+    expect(detectScriptLanguageHint('Gidecek yerim mi var ağları')).toBe('tr');
+    expect(detectScriptLanguageHint('Ich könnte Fußabdrücke sehen')).toBe('de');
+    expect(detectScriptLanguageHint('Hello world')).toBe('en');
+  });
+});
+
+describe('ctcAligner', () => {
+  it('recovers a +7500 ms intro offset through -9 dB continuous backing bleed via p15 adaptive VAD', () => {
+    const albumLines: LyricLine[] = [
+      { start: 1.5, end: 4.0, text: 'First phrase here', words: [] },
+      { start: 5.5, end: 7.5, text: 'Second shorter line', words: [] },
+      { start: 10.0, end: 13.5, text: 'Third chorus line', words: [] },
+      { start: 15.0, end: 17.5, text: 'Final line here', words: [] },
+    ];
+    const trueOffsetSec = 7.5;
+    const bursts = albumLines.map((ln) => [ln.start + trueOffsetSec, ln.end + trueOffsetSec] as const);
+
+    const noisyStem = synthesizeBursts(30.0, bursts, 9.0);
+    const vad = computeVocalActivityMask(noisyStem);
+    expect(vad.activeRatio).toBeGreaterThan(0.2);
+    expect(vad.activeRatio).toBeLessThan(0.7);
+
+    const drift = detectLyricsDrift(noisyStem, albumLines);
+    expect(Math.abs(drift.estimatedOffsetMs - 7500)).toBeLessThanOrEqual(60);
+    expect(drift.correlationAtBest).toBeGreaterThan(0.85);
+    expect(drift.recommendedMode).toBe('shifted_windowed_ctc');
+  });
+
+  it('performs exact expanded-state CTC Viterbi alignment enforcing repeat-token blanks & Hangul romanization', () => {
+    // 1. Repeat-letter CTC rule: "hello" has consecutive 'l', 'l' requiring blank between them
+    const vocab: Record<string, number> = {
+      '<blank>': 0,
+      h: 1,
+      e: 2,
+      l: 3,
+      o: 4,
+    };
+    const V = 5;
+    const makeFrame = (tok: string, p = 0.9): Float32Array => {
+      const other = (1 - p) / (V - 1);
+      const arr = new Float32Array(V).fill(Math.log(other));
+      const idx = vocab[tok];
+      if (idx !== undefined) {
+        arr[idx] = Math.log(p);
+      }
+      return arr;
+    };
+
+    // Frames (20 ms each): 0..3 blank, 4..5 h, 6..7 e, 8..9 l, 10..11 blank, 12..13 l, 14..15 o, 16..19 blank
+    const seq = [
+      '<blank>', '<blank>', '<blank>', '<blank>',
+      'h', 'h', 'e', 'e', 'l', 'l', '<blank>', '<blank>', 'l', 'l', 'o', 'o',
+      '<blank>', '<blank>', '<blank>', '<blank>',
+    ];
+    const logProbs = seq.map((tok) => makeFrame(tok));
+    const aligned = viterbiCtcAlign(logProbs, [1, 2, 3, 3, 4], 0, 0.02);
+
+    expect(aligned).toHaveLength(5);
+    expect(aligned[0]?.startFrame).toBe(4);
+    expect(aligned[2]?.endFrame).toBe(10); // first 'l'
+    expect(aligned[3]?.startFrame).toBe(12); // second 'l' separated by mandatory blank
+    expect(aligned[4]?.endFrame).toBe(16);
+    expect(aligned[0]?.confidence).toBeCloseTo(0.9, 1);
+
+    // 2. Korean Hangul word alignment via alignWordsWithCtc ("나는" -> naneun, "반딧불" -> banditbul)
+    const koVocab: Record<string, number> = {
+      '<blank>': 0,
+      n: 1,
+      a: 2,
+      e: 3,
+      u: 4,
+      b: 5,
+      d: 6,
+      i: 7,
+      t: 8,
+      l: 9,
+    };
+    const Vko = 10;
+    const makeKoFrame = (tok: string, p = 0.9): Float32Array => {
+      const other = (1 - p) / (Vko - 1);
+      const arr = new Float32Array(Vko).fill(Math.log(other));
+      const idx = koVocab[tok];
+      if (idx !== undefined) {
+        arr[idx] = Math.log(p);
+      }
+      return arr;
+    };
+    const koSeq = [
+      '<blank>', '<blank>',
+      'n', 'a', 'n', 'e', 'u', 'n',
+      '<blank>', '<blank>',
+      'b', 'a', 'n', 'd', 'i', 't', 'b', 'u', 'l',
+      '<blank>', '<blank>',
+    ];
+    const koWords = alignWordsWithCtc(
+      koSeq.map((t) => makeKoFrame(t)),
+      ['나는', '반딧불'],
+      koVocab,
+      0.02,
+      0,
+    );
+    expect(koWords.map((w) => w.word)).toEqual(['나는', '반딧불']);
+    expect(koWords[0]?.romanized).toBe('naneun');
+    expect(koWords[1]?.romanized).toBe('banditbul');
+    expect(koWords[0]?.start).toBeCloseTo(0.04, 3);
+    expect(koWords[0]?.end).toBeCloseTo(0.16, 3);
+    expect(koWords[1]?.start).toBeCloseTo(0.2, 3);
+    expect(koWords[1]?.end).toBeCloseTo(0.38, 3);
+  });
+});
+
+describe('plainAutoSync', () => {
+  it('skips leading intro silence (0–5 s silent, 5–15 s active) and interpolates word timings', () => {
+    const vocal = synthesizeBursts(18.0, [[5.0, 15.0]]);
+    const plainText = [
+      'Tut şunun ucunu döşeyelim abi',
+      'Kolonları kirişleri dolanalım abi',
+      'Mutfağa banyoya ulaşalım abi',
+      'Hiç bir şey olmaz Fırat bu abi',
+    ].join('\n');
+
+    const track = autoSyncPlainLyricsToVocals(plainText, vocal, 16000, 18.0);
+    expect(track.source).toBe('user-pasted');
+    expect(track.isSynced).toBe(true);
+    expect(track.hasWordSync).toBe(true);
+    expect(track.lines).toHaveLength(4);
+
+    // First line must start near 5.0 s (not 0 s), and last line must end near 15.0 s.
+    expect(track.lines[0]?.start).toBeGreaterThanOrEqual(4.8);
+    expect(track.lines[0]?.start).toBeLessThanOrEqual(5.2);
+    expect(track.lines[3]?.end).toBeGreaterThanOrEqual(14.8);
+    expect(track.lines[3]?.end).toBeLessThanOrEqual(15.2);
+
+    // Every line has valid monotonic interpolated words for smooth 60 fps sweeps.
+    for (let i = 0; i < track.lines.length; i++) {
+      const ln = track.lines[i];
+      expect(ln).toBeDefined();
+      expect(ln?.words.length).toBeGreaterThan(0);
+      if (i > 0) {
+        const prev = track.lines[i - 1];
+        expect(ln!.start).toBeGreaterThanOrEqual(prev!.end - 1e-4);
+      }
+    }
+  });
+
+  it('skips mid-song instrumental breaks cleanly (5–10 s active, 10–18 s silent, 18–23 s active)', () => {
+    // Include -10 dB continuous backing bleed + a short 180 ms breath dip inside the first span
+    // to verify bleed-adaptive p15 thresholding and 250 ms hangover bridging simultaneously.
+    const vocal = synthesizeBursts(
+      26.0,
+      [
+        [5.0, 7.4],
+        [7.58, 10.0],
+        [18.0, 23.0],
+      ],
+      10.0,
+    );
+    const spans = detectVocalSpans(vocal, 16000, 26.0);
+    expect(spans).toHaveLength(2);
+    expect(spans[0]?.start).toBeCloseTo(5.0, 1);
+    expect(spans[0]?.end).toBeCloseTo(10.0, 1);
+    expect(spans[1]?.start).toBeCloseTo(18.0, 1);
+    expect(spans[1]?.end).toBeCloseTo(23.0, 1);
+
+    const plainText = [
+      'First verse line number one',
+      'First verse line number two',
+      'Second verse line number one',
+      'Second verse line number two',
+    ].join('\n');
+
+    const track = autoSyncPlainLyricsToVocals(plainText, vocal, 16000, 26.0);
+    expect(track.lines).toHaveLength(4);
+
+    // First two lines map into [5, 10]; last two lines jump past [10, 18] into [18, 23].
+    expect(track.lines[0]?.start).toBeGreaterThanOrEqual(4.8);
+    expect(track.lines[1]?.end).toBeLessThanOrEqual(10.2);
+    expect(track.lines[2]?.start).toBeGreaterThanOrEqual(17.8);
+    expect(track.lines[3]?.end).toBeLessThanOrEqual(23.2);
+
+    // No line may straddle the silent 10–18 s break.
+    for (const ln of track.lines) {
+      const overlapsBreak = ln.start < 17.5 && ln.end > 10.5;
+      expect(overlapsBreak).toBe(false);
+    }
+  });
+
+  it('strips bracketed and standalone section headers like [Nakarat] cleanly while preserving parenthetical lyrics', () => {
+    const vocal = synthesizeBursts(16.0, [[2.0, 12.0]]);
+    const plainText = `
+      [Intro]
+      [Verse 1]
+      Tut şunun ucunu döşeyelim abi
+      (Tut şunun ucunu döşeyelim abi)
+
+      [Nakarat]
+      Nakarat:
+      Kuş gibi uçma, Fırat'tan şaşma
+      [Outro]
+    `;
+
+    const track = autoSyncPlainLyricsToVocals(plainText, vocal, 16000, 16.0);
+    expect(track.lines.map((l) => l.text)).toEqual([
+      'Tut şunun ucunu döşeyelim abi',
+      '(Tut şunun ucunu döşeyelim abi)',
+      "Kuş gibi uçma, Fırat'tan şaşma",
+    ]);
+    expect(track.plainLyrics).not.toContain('[Nakarat]');
+    expect(track.plainLyrics).not.toContain('[Verse 1]');
+  });
+
+  it('falls back to valid ordered timestamps across [0.05*dur, 0.95*dur] on a silent or empty vocal stem', () => {
+    const silentVocal = new Float32Array(16000 * 20); // 20 s of pure silence
+    const plainText = 'Line alpha\nLine beta longer text here\nLine gamma';
+
+    const track = autoSyncPlainLyricsToVocals(plainText, silentVocal, 16000, 20.0);
+    expect(track.source).toBe('user-pasted');
+    expect(track.isSynced).toBe(true);
+    expect(track.hasWordSync).toBe(true);
+    expect(track.lines).toHaveLength(3);
+    expect(track.lines[0]?.start).toBeCloseTo(1.0, 2); // 0.05 * 20
+    expect(track.lines[2]?.end).toBeCloseTo(19.0, 2); // 0.95 * 20
+
+    // Strictly ordered and weighted (middle line is longer than first/third).
+    const dur0 = (track.lines[0]?.end ?? 0) - (track.lines[0]?.start ?? 0);
+    const dur1 = (track.lines[1]?.end ?? 0) - (track.lines[1]?.start ?? 0);
+    const dur2 = (track.lines[2]?.end ?? 0) - (track.lines[2]?.start ?? 0);
+    expect(dur1).toBeGreaterThan(dur0);
+    expect(dur1).toBeGreaterThan(dur2);
+    expect(track.lines[1]!.start).toBeGreaterThanOrEqual(track.lines[0]!.end);
+    expect(track.lines[2]!.start).toBeGreaterThanOrEqual(track.lines[1]!.end);
+
+    // Also verify empty Float32Array works identically.
+    const emptyStemTrack = autoSyncPlainLyricsToVocals(plainText, new Float32Array(0), 16000, 20.0);
+    expect(emptyStemTrack.isSynced).toBe(true);
+    expect(emptyStemTrack.lines).toHaveLength(3);
+    expect(emptyStemTrack.lines[0]?.start).toBeCloseTo(1.0, 2);
+  });
+});

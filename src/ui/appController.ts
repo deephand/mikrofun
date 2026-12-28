@@ -1,0 +1,726 @@
+/**
+ * Top-level MikroFun (`Editorial Hug`) Karaoke Stage application controller.
+ *
+ * Coordinates playback (`KaraokePlaybackEngine`), single-tab embedded YouTube video
+ * (`YouTubeBackgroundPlayer`), full-width bottom Melody Ribbon (`PitchStageCanvas`),
+ * Apple Music Sing scrolling lyrics (`LyricsOverlayController`), live scoring
+ * (`KaraokeScoringEngine`), mic / simulated singing, OPFS cache, background model
+ * preloading, top-right Settings popover (including Advanced Audio Separation),
+ * and Single-Tab Embedded Capture (`RollingCaptureController`).
+ */
+
+import {
+  KaraokePlaybackEngine,
+  SongOpfsCache,
+  YouTubeBackgroundPlayer,
+  downsampleStereoTo16kMono,
+  mapYouTubePlayerState,
+  type PlaybackMonitorMode,
+  type TrackAudioBuffers,
+} from '../audio';
+import { autoSyncPlainLyricsToVocals } from '../lyrics';
+import { KaraokeScoringEngine } from '../pitch';
+import type {
+  LyricsTrack,
+  MicPitchSample,
+  NoteBar,
+  SongMetadata,
+  YouTubePlaybackStatus,
+} from '../types/karaoke';
+import {
+  RollingCaptureController,
+  createIdleCaptureSnapshot,
+  type CaptureFlowSnapshot,
+  type FinalizedSingleTabKaraoke,
+} from './captureFlow';
+import { formatTime } from './formatters';
+import { LyricsOverlayController } from './lyricsOverlay';
+import { MicSessionController } from './micControls';
+import { StageModalsController } from './modals';
+import { PitchStageCanvas } from './pitchCanvas';
+import { SimulatedSinger } from './simulatedSinger';
+import { bindStageControls } from './stageBindings';
+import {
+  mountStageView,
+  setSignedMsText,
+  setTogglePillState,
+  showStageToast,
+  updateCaptureHud,
+  updateLiveStatusPill,
+  updatePitchCueBadge,
+  updateScoreHud,
+  type StageDomRefs,
+} from './stageView';
+import {
+  deriveLiveStatusPill,
+  derivePitchCue,
+  type BackgroundModelStatus,
+} from './statusFormatter';
+
+const YT_SYNC_INTERVAL_MS = 250;
+const YT_AMBIENT_FALLBACK_TIMEOUT_MS = 5000;
+
+/** Main lifecycle controller binding the MikroFun Stage UI to all feature engines. */
+export class KaraokeAppController {
+  private readonly refs: StageDomRefs;
+  private readonly playback = new KaraokePlaybackEngine();
+  private readonly ytPlayer: YouTubeBackgroundPlayer;
+  private readonly cache = new SongOpfsCache();
+  private readonly scoring = new KaraokeScoringEngine();
+  private readonly simSinger = new SimulatedSinger();
+  private readonly pitchCanvas: PitchStageCanvas;
+  private readonly lyricsOverlay: LyricsOverlayController;
+  private readonly micSession: MicSessionController;
+  private readonly modals: StageModalsController;
+  private readonly captureFlow: RollingCaptureController;
+
+  private octaveInvariant = true;
+  private showMelody = true;
+  private showScore = true;
+  private advancedSeparation = false;
+  private settingsOpen = false;
+  private lyricUserOffsetMs = 0;
+  private isScrubbing = false;
+
+  private readonly handleDocumentClick = (event: MouseEvent): void => {
+    if (!this.settingsOpen) return;
+    const target = event.target;
+    if (!(target instanceof Node)) return;
+    if (this.refs.settingsMenu.contains(target) || this.refs.settingsBtn.contains(target)) {
+      return;
+    }
+    this.setSettingsOpen(false);
+  };
+
+  private readonly handleDocumentKeyDown = (event: KeyboardEvent): void => {
+    if (this.settingsOpen && event.key === 'Escape') {
+      this.setSettingsOpen(false);
+      this.refs.settingsBtn.focus();
+    }
+  };
+
+  private activeVocalEntrySec = 0;
+  private activeDurationSec = 0;
+  private activeLyricsPlain = '';
+  private activeVocalMono16k: { readonly samples: Float32Array; readonly sampleRate: number } | null = null;
+  private pendingPlainLyrics: string | null = null;
+  private ytMountSeq = 0;
+  private ytFallbackTimerId: number | null = null;
+  private rafId = 0;
+  private lastYtSyncMs = 0;
+
+  // Live Status Pill & Pitch Cue state
+  private captureSnapshot: CaptureFlowSnapshot = createIdleCaptureSnapshot();
+  private backgroundModelStatus: BackgroundModelStatus | null = null;
+  private ytStatus: YouTubePlaybackStatus = 'idle';
+  private isLoadingTrack = false;
+  private hasStartedPlayback = false;
+  private lastRenderedPillKey = '';
+  private lastRenderedCueKey = '';
+
+  public constructor(root: HTMLElement) {
+    this.refs = mountStageView(root);
+    this.pitchCanvas = new PitchStageCanvas(this.refs.pitchCanvas);
+    this.lyricsOverlay = new LyricsOverlayController(this.refs.lyricsMount);
+    this.micSession = new MicSessionController(
+      this.refs,
+      () => this.playback.getCurrentTime(),
+      (sample) => this.handleSingerSample(sample),
+    );
+
+    this.ytPlayer = new YouTubeBackgroundPlayer({
+      onStateChange: (stateCode) => {
+        this.handleYouTubeStatusChange(mapYouTubePlayerState(stateCode));
+      },
+      onStatusChange: (status) => {
+        this.handleYouTubeStatusChange(status);
+      },
+      onError: () => {
+        this.refs.ytBackdropLayer.style.opacity = '0';
+        this.handleYouTubeStatusChange('ambient-fallback');
+      },
+    });
+
+    this.modals = new StageModalsController(root, {
+      getDurationSec: () => this.activeDurationSec || this.playback.getDuration(),
+      onApplyLyrics: (track) => this.applyManualLyrics(track),
+      onPlayCachedSong: (key) => void this.captureFlow.loadFromCache(key),
+      onDeleteCachedSong: async (key) => {
+        await this.cache.deleteSong(key);
+        await this.refreshCacheUi(true);
+      },
+    });
+
+    this.captureFlow = new RollingCaptureController(this.playback, this.cache, {
+      onSnapshot: (snap) => {
+        this.captureSnapshot = snap;
+        updateCaptureHud(this.refs, snap);
+        this.refreshLiveStatusPill();
+      },
+      onBackgroundModelStatus: (status) => {
+        this.backgroundModelStatus = status;
+        this.refreshLiveStatusPill();
+      },
+      onMetadataAndLyrics: (meta, lyrics, note) => this.applyMetadataAndLyrics(meta, lyrics, note),
+      onCachedSongLoaded: (meta, buffers, lyrics, bars, modelId) =>
+        this.mountLoadedBuffers(meta, buffers, lyrics, bars, `OPFS · ${modelId}`),
+      onStartEmbeddedYouTubeForCapture: async (videoId, startSec) => {
+        await this.playback.pause();
+        this.refs.playPauseBtn.textContent = '▶';
+        await this.mountYouTubeBackdrop(videoId, startSec ?? 0, true, false);
+        this.ytPlayer.unmute();
+        this.ytPlayer.play();
+      },
+      getEmbeddedYouTubeDurationSec: () => this.ytPlayer.getDurationSec(),
+      onFinalizeSingleTabKaraoke: (result) => void this.startFinalizedSingleTabKaraoke(result),
+      onNoteBarsUpdated: (bars) => this.setNoteBars(bars, false),
+      onToast: (msg, tone) => showStageToast(this.refs.toastContainer, msg, tone),
+    });
+
+    this.wireControls();
+    document.addEventListener('click', this.handleDocumentClick);
+    document.addEventListener('keydown', this.handleDocumentKeyDown);
+    this.refreshLiveStatusPill();
+    this.startRenderLoop();
+    void this.bootstrap();
+  }
+
+  public async destroy(): Promise<void> {
+    cancelAnimationFrame(this.rafId);
+    document.removeEventListener('click', this.handleDocumentClick);
+    document.removeEventListener('keydown', this.handleDocumentKeyDown);
+    this.clearYtFallbackTimer();
+    this.micSession.stop();
+    this.ytPlayer.destroy();
+    this.pitchCanvas.destroy();
+    await this.captureFlow.dispose();
+    await this.playback.destroy();
+  }
+
+  private async bootstrap(): Promise<void> {
+    // Non-blocking background model warmup before any YouTube link is pasted
+    void this.captureFlow.preloadModel(this.resolveActiveModelUrl(), this.advancedSeparation);
+    await this.refreshCacheUi(false);
+  }
+
+  /** Return the active 16 kHz mono separated vocal stem (from loaded OPFS/capture buffers or live capture). */
+  public getActiveVocalMono16k(): { readonly samples: Float32Array; readonly sampleRate: number } | null {
+    return this.activeVocalMono16k ?? this.captureFlow.getCapturedVocalMono16k();
+  }
+
+  private resolveActiveModelUrl(): string | undefined {
+    const advancedUrl = this.refs.advancedModelUrlInput.value.trim();
+    if (this.advancedSeparation && advancedUrl) {
+      return advancedUrl;
+    }
+    return this.modals.getOnnxModelUrl();
+  }
+
+  private async startFinalizedSingleTabKaraoke(result: FinalizedSingleTabKaraoke): Promise<void> {
+    const sourceBadge = result.isPreviewDsp
+      ? 'OPFS · Preview DSP'
+      : this.advancedSeparation
+        ? `OPFS · Advanced ${result.modelId}`
+        : `OPFS · ${result.modelId}`;
+
+    if (result.autoSyncedPlainLyrics) {
+      this.pendingPlainLyrics = null;
+    }
+
+    // Mount stitched stems + synced lyrics without destroying the already-mounted YouTube iframe
+    this.mountLoadedBuffers(
+      result.metadata,
+      result.buffers,
+      result.lyrics,
+      result.bars,
+      sourceBadge,
+      true,
+      false,
+    );
+
+    // Mute & rewind the embedded YouTube backdrop cleanly to 0:00 and begin karaoke playback
+    this.ytPlayer.mute();
+    this.ytPlayer.seekTo(0);
+    this.hasStartedPlayback = true;
+    await this.playback.play();
+    this.ytPlayer.play();
+    this.refs.playPauseBtn.textContent = '❚❚';
+    this.refreshLiveStatusPill();
+
+    if (result.savedEntry) {
+      void this.refreshCacheUi(false);
+    }
+
+    if (result.autoSyncedPlainLyrics) {
+      showStageToast(
+        this.refs.toastContainer,
+        'Auto-synced pasted lyrics to vocal stem (0 MB VAD). Fine-tune anytime in Settings → Lyric Offset.',
+        'success',
+      );
+      return;
+    }
+
+    const driftSuffix =
+      result.driftOffsetMs !== 0
+        ? ` (auto-synced ${result.driftOffsetMs > 0 ? '+' : ''}${result.driftOffsetMs} ms)`
+        : '';
+    showStageToast(
+      this.refs.toastContainer,
+      `Ready to sing "${result.metadata.title}"${driftSuffix} — saved to OPFS cache!`,
+      'success',
+    );
+  }
+
+  private mountLoadedBuffers(
+    metadata: SongMetadata,
+    buffers: TrackAudioBuffers,
+    lyrics: LyricsTrack | null,
+    bars: readonly NoteBar[],
+    sourceLabel: string,
+    resetLyrics = true,
+    remountYouTube = true,
+  ): void {
+    const duration = this.playback.loadFromBuffers(buffers);
+    this.activeDurationSec = duration;
+    this.hasStartedPlayback = false;
+    this.isLoadingTrack = false;
+    this.refs.scrubSlider.max = duration.toFixed(2);
+    this.refs.scrubSlider.value = '0';
+    this.refs.currentTimeEl.textContent = '0:00';
+    this.refs.durationEl.textContent = formatTime(duration);
+    this.refs.playPauseBtn.textContent = '▶';
+
+    // Cache 16 kHz mono vocal stem for instant 0 MB VAD plain-lyrics auto-sync
+    const left = buffers.vocals.getChannelData(0);
+    const right = buffers.vocals.numberOfChannels > 1 ? buffers.vocals.getChannelData(1) : left;
+    this.activeVocalMono16k = {
+      samples: downsampleStereoTo16kMono(left, right, buffers.vocals.sampleRate),
+      sampleRate: 16000,
+    };
+
+    this.refs.trackTitleEl.textContent = metadata.title;
+    this.refs.trackArtistEl.textContent = metadata.artist;
+    this.refs.trackSourceBadge.textContent = sourceLabel;
+    this.setAmbientThumbnail(metadata.thumbnailUrl);
+
+    let effectiveLyrics = lyrics;
+    if (this.pendingPlainLyrics && (!effectiveLyrics || !effectiveLyrics.isSynced)) {
+      effectiveLyrics = autoSyncPlainLyricsToVocals(
+        this.pendingPlainLyrics,
+        this.activeVocalMono16k.samples,
+        this.activeVocalMono16k.sampleRate,
+        duration,
+      );
+      this.pendingPlainLyrics = null;
+      this.captureFlow.setPendingPlainLyrics(null);
+      showStageToast(
+        this.refs.toastContainer,
+        'Auto-synced pasted lyrics to vocal stem (0 MB VAD). Fine-tune anytime in Settings → Lyric Offset.',
+        'success',
+      );
+    }
+
+    if (resetLyrics && effectiveLyrics) this.applyLyricsTrack(effectiveLyrics, metadata.language === 'ko');
+
+    this.scoring.reset();
+    this.simSinger.resetClock();
+    this.setNoteBars(bars, true);
+    updateScoreHud(this.refs, this.scoring.getState());
+    this.applyPitchCue(null);
+
+    if (remountYouTube) {
+      if (metadata.youtubeVideoId) {
+        void this.mountYouTubeBackdrop(metadata.youtubeVideoId, 0, false, true);
+      } else {
+        this.clearYtFallbackTimer();
+        this.ytPlayer.destroy();
+        this.refs.ytBackdropLayer.style.opacity = '0';
+        this.handleYouTubeStatusChange('ambient-fallback');
+      }
+    }
+    this.refreshLiveStatusPill();
+  }
+
+  private applyMetadataAndLyrics(metadata: SongMetadata, lyrics: LyricsTrack, note?: string): void {
+    this.activeVocalEntrySec = 0;
+    this.refs.trackTitleEl.textContent = metadata.title;
+    this.refs.trackArtistEl.textContent = metadata.artist;
+    this.refs.trackMetaNote.textContent = note ?? '';
+    this.refs.jumpVocalsBtn.classList.add('hidden');
+    this.refs.vocalEntryMarker.classList.add('hidden');
+    this.setAmbientThumbnail(metadata.thumbnailUrl);
+    if (!this.pendingPlainLyrics) {
+      this.applyLyricsTrack(lyrics, metadata.language === 'ko');
+    }
+  }
+
+  private applyLyricsTrack(track: LyricsTrack, autoRomanize: boolean): void {
+    this.lyricUserOffsetMs = 0;
+    setSignedMsText(this.refs.lyricOffsetValueEl, 0);
+    this.activeLyricsPlain = track.plainLyrics;
+    this.lyricsOverlay.setShowRomanization(autoRomanize);
+    setTogglePillState(this.refs.romanizationBtn, autoRomanize, 'sky');
+    this.lyricsOverlay.setTrack(track, 0);
+  }
+
+  private applyManualLyrics(track: LyricsTrack): void {
+    this.lyricUserOffsetMs = 0;
+    setSignedMsText(this.refs.lyricOffsetValueEl, 0);
+
+    if (!track.isSynced && track.plainLyrics.trim()) {
+      const vocal = this.getActiveVocalMono16k();
+      if (vocal && vocal.samples.length > 0) {
+        const durationSec =
+          this.activeDurationSec > 0 ? this.activeDurationSec : vocal.samples.length / vocal.sampleRate;
+        const autoSynced = autoSyncPlainLyricsToVocals(
+          track.plainLyrics,
+          vocal.samples,
+          vocal.sampleRate,
+          durationSec,
+        );
+        this.pendingPlainLyrics = null;
+        this.captureFlow.setPendingPlainLyrics(null);
+        this.captureFlow.setManualLyricsOverride(autoSynced);
+        this.activeLyricsPlain = autoSynced.plainLyrics;
+        this.lyricsOverlay.setTrack(autoSynced, 0);
+        showStageToast(
+          this.refs.toastContainer,
+          'Auto-synced pasted lyrics to vocal stem (0 MB VAD). Fine-tune anytime in Settings → Lyric Offset.',
+          'success',
+        );
+        return;
+      }
+
+      // No separated vocal stem yet (user pasted plain lyrics before recording)
+      this.pendingPlainLyrics = track.plainLyrics.trim();
+      this.captureFlow.setPendingPlainLyrics(this.pendingPlainLyrics);
+      this.activeLyricsPlain = track.plainLyrics;
+      this.lyricsOverlay.setTrack(track, 0);
+      showStageToast(
+        this.refs.toastContainer,
+        'Plain lyrics saved — will auto-sync to vocals as soon as capture finishes.',
+        'info',
+      );
+      return;
+    }
+
+    this.pendingPlainLyrics = null;
+    this.captureFlow.setPendingPlainLyrics(null);
+    this.captureFlow.setManualLyricsOverride(track);
+    this.activeLyricsPlain = track.plainLyrics;
+    this.lyricsOverlay.setTrack(track, 0);
+    showStageToast(
+      this.refs.toastContainer,
+      `Applied ${track.lines.length} synced lyric lines.`,
+      'success',
+    );
+  }
+
+  private setNoteBars(bars: readonly NoteBar[], resetVisuals: boolean): void {
+    this.scoring.setNoteBars(bars);
+    this.simSinger.setNoteBars(bars);
+    this.pitchCanvas.setNoteBars(bars, resetVisuals);
+    this.refs.pitchBarCountBadge.textContent = `${bars.length} bars`;
+  }
+
+  private async mountYouTubeBackdrop(
+    videoId: string,
+    startSec: number,
+    autoPlay: boolean,
+    muted = true,
+  ): Promise<void> {
+    const myMount = ++this.ytMountSeq;
+    this.clearYtFallbackTimer();
+    this.refs.ytBackdropLayer.style.opacity = '0';
+    this.ytPlayer.destroy();
+    this.refs.ytPlayerMount.innerHTML = '';
+    const inner = document.createElement('div');
+    inner.className = 'w-full h-full';
+    this.refs.ytPlayerMount.appendChild(inner);
+
+    this.handleYouTubeStatusChange('loading');
+
+    // Guard against blocked/offline YouTube IFrame script hanging indefinitely
+    this.ytFallbackTimerId = window.setTimeout(() => {
+      if (this.ytMountSeq === myMount && this.ytStatus === 'loading') {
+        this.refs.ytBackdropLayer.style.opacity = '0';
+        this.handleYouTubeStatusChange('ambient-fallback');
+      }
+    }, YT_AMBIENT_FALLBACK_TIMEOUT_MS);
+
+    try {
+      await this.ytPlayer.mount(inner, videoId, startSec, { autoplay: autoPlay, muted });
+      if (this.ytMountSeq !== myMount) return;
+      this.clearYtFallbackTimer();
+      if (autoPlay || this.playback.getIsPlaying()) this.ytPlayer.play();
+    } catch {
+      if (this.ytMountSeq !== myMount) return;
+      this.clearYtFallbackTimer();
+      this.refs.ytBackdropLayer.style.opacity = '0';
+      this.handleYouTubeStatusChange('ambient-fallback');
+    }
+  }
+
+  private clearYtFallbackTimer(): void {
+    if (this.ytFallbackTimerId !== null) {
+      window.clearTimeout(this.ytFallbackTimerId);
+      this.ytFallbackTimerId = null;
+    }
+  }
+
+  private handleYouTubeStatusChange(status: YouTubePlaybackStatus): void {
+    if (status !== 'loading') {
+      this.clearYtFallbackTimer();
+    }
+    this.ytStatus = status === 'error' ? 'ambient-fallback' : status;
+    this.captureFlow.handleEmbeddedYouTubeStatus(this.ytStatus);
+    this.refreshLiveStatusPill();
+  }
+
+  private refreshLiveStatusPill(): void {
+    const isPlaying = this.playback.getIsPlaying();
+    const effectiveYtStatus: YouTubePlaybackStatus =
+      isPlaying && this.ytStatus === 'playing' && this.ytPlayer.isAdOrUnsynced()
+        ? 'ambient-fallback'
+        : this.ytStatus;
+
+    const pillState = deriveLiveStatusPill({
+      capture: this.captureSnapshot,
+      isPlaying,
+      isLoadingTrack: this.isLoadingTrack,
+      hasStartedPlayback: this.hasStartedPlayback,
+      ytStatus: effectiveYtStatus,
+      backgroundModel: this.backgroundModelStatus,
+    });
+
+    const key = `${pillState.tone}|${pillState.pulse ? 1 : 0}|${pillState.label}`;
+    if (key === this.lastRenderedPillKey) {
+      return;
+    }
+    this.lastRenderedPillKey = key;
+    updateLiveStatusPill(this.refs, pillState);
+  }
+
+  private applyPitchCue(result: Parameters<typeof derivePitchCue>[0]): void {
+    const cue = derivePitchCue(result);
+    const key = `${cue.tone}|${cue.label}`;
+    if (key === this.lastRenderedCueKey) {
+      return;
+    }
+    this.lastRenderedCueKey = key;
+    updatePitchCueBadge(this.refs, cue);
+  }
+
+  private setAmbientThumbnail(url?: string): void {
+    if (!url) {
+      this.refs.ambientThumbnail.style.opacity = '0';
+      return;
+    }
+    this.refs.ambientThumbnail.src = url;
+    this.refs.ambientThumbnail.style.opacity = '0.24';
+  }
+
+  private async togglePlayPause(): Promise<void> {
+    if (this.playback.getIsPlaying()) {
+      await this.playback.pause();
+      this.ytPlayer.pause();
+      this.refs.playPauseBtn.textContent = '▶';
+      this.applyPitchCue(null);
+    } else {
+      this.hasStartedPlayback = true;
+      await this.playback.play();
+      this.ytPlayer.mute();
+      this.ytPlayer.play();
+      this.refs.playPauseBtn.textContent = '❚❚';
+    }
+    this.refreshLiveStatusPill();
+  }
+
+  private seekTo(timeSec: number): void {
+    this.playback.seek(timeSec);
+    this.simSinger.resetClock();
+    this.pitchCanvas.clearLiveState();
+    this.ytPlayer.syncToMasterClock(timeSec);
+    this.lyricsOverlay.update(timeSec);
+    this.refs.currentTimeEl.textContent = formatTime(timeSec);
+    this.refs.scrubSlider.value = timeSec.toFixed(2);
+    this.applyPitchCue(null);
+  }
+
+  private handleSingerSample(sample: MicPitchSample): void {
+    const result = this.scoring.evaluateSample(sample);
+    this.pitchCanvas.recordSingerFrame(sample, result);
+    updateScoreHud(this.refs, this.scoring.getState());
+    this.applyPitchCue(result);
+  }
+
+  private setMonitorMode(mode: PlaybackMonitorMode): void {
+    this.playback.setPlaybackMode(mode);
+    const isOrig = mode === 'original';
+    this.refs.modeKaraokeBtn.className = isOrig
+      ? 'px-2.5 py-1 rounded-lg text-zinc-400 hover:text-white transition cursor-pointer'
+      : 'px-2.5 py-1 rounded-lg bg-violet-600 text-white transition cursor-pointer';
+    this.refs.modeOriginalBtn.className = isOrig
+      ? 'px-2.5 py-1 rounded-lg bg-sky-600 text-white transition cursor-pointer'
+      : 'px-2.5 py-1 rounded-lg text-zinc-400 hover:text-white transition cursor-pointer';
+  }
+
+  private async refreshCacheUi(openModalAfter: boolean): Promise<void> {
+    const available = await this.cache.isAvailable();
+    const entries = available ? await this.cache.listCachedSongs() : [];
+    this.refs.cacheCountBadge.textContent = `${entries.length}`;
+    this.lyricsOverlay.setCachedSongCount(entries.length);
+    if (openModalAfter) this.modals.openCacheModal(entries, available);
+    else this.modals.renderCacheEntries(entries, available);
+  }
+
+  private wireControls(): void {
+    bindStageControls(this.refs, {
+      onSubmitYouTubeUrl: (url) => {
+        this.setSettingsOpen(false);
+        void this.captureFlow.startFromYouTubeUrl(url, this.resolveActiveModelUrl(), this.advancedSeparation);
+      },
+      onTogglePlayPause: () => void this.togglePlayPause(),
+      onJumpToVocals: () => this.seekTo(Math.max(0, this.activeVocalEntrySec - 0.8)),
+      onScrubStart: () => {
+        this.isScrubbing = true;
+      },
+      onScrubCommit: (sec) => {
+        this.isScrubbing = false;
+        this.seekTo(sec);
+      },
+      onGuideVocalChange: (ratio) => this.playback.setGuideVocalLevel(ratio),
+      onMonitorModeChange: (mode) => this.setMonitorMode(mode),
+      onToggleMic: () => void this.micSession.toggle(),
+      onToggleSimulatedSinging: () => {
+        const next = !this.simSinger.isEnabled();
+        this.simSinger.setEnabled(next);
+        setTogglePillState(this.refs.simSingingBtn, next, 'emerald');
+        if (next) {
+          showStageToast(
+            this.refs.toastContainer,
+            'Simulated singer enabled — press Play to see live pitch scoring!',
+            'info',
+          );
+        } else {
+          this.applyPitchCue(null);
+        }
+      },
+      onToggleMelody: () => {
+        this.showMelody = !this.showMelody;
+        this.refs.melodyPanel.classList.toggle('hidden', !this.showMelody);
+        this.refs.lyricsMount.dataset['cinemaExpanded'] = this.showMelody ? 'false' : 'true';
+        setTogglePillState(this.refs.toggleMelodyBtn, this.showMelody, 'violet');
+      },
+      onToggleScore: () => {
+        this.showScore = !this.showScore;
+        this.refs.scoreHud.classList.toggle('hidden', !this.showScore);
+        setTogglePillState(this.refs.toggleScoreBtn, this.showScore, 'emerald');
+      },
+      onToggleSpeakerMode: () => this.micSession.toggleSpeakerMode(),
+      onToggleAdvancedSeparation: () => {
+        this.advancedSeparation = !this.advancedSeparation;
+        setTogglePillState(this.refs.advancedSeparationBtn, this.advancedSeparation, 'amber');
+        this.refs.advancedSeparationBtn.textContent = this.advancedSeparation ? 'On' : 'Off';
+        this.refs.advancedModelUrlInput.classList.toggle('hidden', !this.advancedSeparation);
+        this.refs.advancedSeparationWarning.className = this.advancedSeparation
+          ? 'px-2.5 py-1.5 rounded-lg border border-amber-400/60 bg-amber-500/20 text-xs font-medium text-amber-100 leading-snug transition-colors'
+          : 'px-2.5 py-1.5 rounded-lg border border-amber-400/25 bg-amber-500/10 text-xs text-amber-200/90 leading-snug transition-colors';
+        if (this.advancedSeparation) {
+          showStageToast(
+            this.refs.toastContainer,
+            'Advanced separation enabled — uses significantly more RAM/VRAM and takes longer to process.',
+            'warning',
+          );
+        }
+        void this.captureFlow.preloadModel(this.resolveActiveModelUrl(), this.advancedSeparation);
+      },
+      onAdvancedModelUrlChange: (url) => {
+        if (this.advancedSeparation && url) {
+          void this.captureFlow.preloadModel(url, true);
+        }
+      },
+      onToggleOctaveInvariant: () => {
+        this.octaveInvariant = !this.octaveInvariant;
+        this.scoring.updateConfig({ octaveInvariant: this.octaveInvariant });
+        this.pitchCanvas.setPitchOptions({ octaveInvariant: this.octaveInvariant });
+        setTogglePillState(this.refs.octaveBtn, this.octaveInvariant, 'violet');
+      },
+      onToggleRomanization: () => {
+        const next = !this.lyricsOverlay.getShowRomanization();
+        this.lyricsOverlay.setShowRomanization(next);
+        setTogglePillState(this.refs.romanizationBtn, next, 'sky');
+        this.lyricsOverlay.update(this.playback.getCurrentTime());
+      },
+      onScrimOpacityChange: (opacity) => {
+        this.refs.scrimLayer.style.opacity = opacity.toFixed(2);
+      },
+      onNudgeMicLatencyMs: (delta) => this.micSession.nudgeLatencyMs(delta),
+      onNudgeLyricOffsetMs: (delta) => {
+        this.lyricUserOffsetMs += delta;
+        this.lyricsOverlay.setUserOffsetMs(this.lyricUserOffsetMs);
+        this.lyricsOverlay.update(this.playback.getCurrentTime());
+        setSignedMsText(this.refs.lyricOffsetValueEl, this.lyricUserOffsetMs);
+      },
+      onOpenLyricsModal: () => {
+        this.setSettingsOpen(false);
+        this.modals.openLyricsModal(this.activeLyricsPlain);
+      },
+      onOpenCacheModal: () => {
+        this.setSettingsOpen(false);
+        void this.refreshCacheUi(true);
+      },
+      onToggleSettings: () => this.setSettingsOpen(!this.settingsOpen),
+      onCaptureSave: () => void this.captureFlow.stopAndSaveToCache(),
+      onCaptureCancel: () => void this.captureFlow.abortActiveCapture(),
+    });
+  }
+
+  private setSettingsOpen(open: boolean): void {
+    if (this.settingsOpen === open) return;
+    this.settingsOpen = open;
+    this.refs.settingsMenu.classList.toggle('hidden', !open);
+    this.refs.settingsBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    this.refs.settingsBtn.className = open
+      ? 'w-9 h-9 rounded-xl bg-violet-500/25 border border-violet-400/60 text-violet-100 inline-flex items-center justify-center transition cursor-pointer'
+      : 'w-9 h-9 rounded-xl bg-zinc-900/90 hover:bg-zinc-800 border border-white/12 text-zinc-200 hover:text-white inline-flex items-center justify-center transition cursor-pointer';
+  }
+
+  private startRenderLoop(): void {
+    const tick = (nowMs: number): void => {
+      const songTime = this.playback.getCurrentTime();
+      const playing = this.playback.getIsPlaying();
+
+      if (playing && this.simSinger.isEnabled()) {
+        for (const sample of this.simSinger.step(songTime)) {
+          this.handleSingerSample(sample);
+        }
+      }
+
+      if (this.showMelody) {
+        this.pitchCanvas.render(songTime);
+      }
+      this.lyricsOverlay.update(songTime);
+
+      if (!this.isScrubbing) {
+        this.refs.currentTimeEl.textContent = formatTime(songTime);
+        this.refs.scrubSlider.value = songTime.toFixed(2);
+      }
+      if (!playing && this.refs.playPauseBtn.textContent === '❚❚') {
+        this.refs.playPauseBtn.textContent = '▶';
+        this.applyPitchCue(null);
+        this.refreshLiveStatusPill();
+      }
+
+      if (nowMs - this.lastYtSyncMs >= YT_SYNC_INTERVAL_MS) {
+        this.lastYtSyncMs = nowMs;
+        if (playing) this.ytPlayer.syncToMasterClock(songTime);
+        this.refs.ytBackdropLayer.style.opacity = this.ytPlayer.isAdOrUnsynced() ? '0' : '1';
+        this.refreshLiveStatusPill();
+      }
+
+      this.rafId = requestAnimationFrame(tick);
+    };
+    this.rafId = requestAnimationFrame(tick);
+  }
+}

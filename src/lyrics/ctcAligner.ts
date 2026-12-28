@@ -1,0 +1,506 @@
+/**
+ * Vocal-activity masking (with p15 bleed-floor adaptation), cross-correlation drift detection,
+ * and exact expanded-state CTC Viterbi forced alignment in pure TypeScript.
+ */
+
+import type { AlignmentMode, DriftAnalysis, LyricLine, LyricWord } from '../types/karaoke';
+import { romanizeForCtc } from './romanize';
+
+const SAMPLE_RATE_16K = 16000;
+const HOP_MS = 10;
+const NEG_INF = -1e30;
+
+/** Output of RMS vocal-activity masking on a 16 kHz mono vocal stem. */
+export interface VocalActivityMaskResult {
+  readonly mask: Uint8Array;
+  readonly rms: Float32Array;
+  readonly activeRatio: number;
+  readonly frameSec: number;
+}
+
+/** Single aligned CTC token span returned by `viterbiCtcAlign`. */
+export interface AlignedCtcToken {
+  readonly tokenId: number;
+  readonly startFrame: number;
+  readonly endFrame: number;
+  readonly startSec: number;
+  readonly endSec: number;
+  readonly confidence: number;
+}
+
+function percentile(values: Float32Array, q: number): number {
+  if (values.length === 0) {
+    return 0;
+  }
+  const sorted = Float32Array.from(values).sort();
+  const idx = (sorted.length - 1) * Math.max(0, Math.min(1, q / 100));
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  const vLo = sorted[lo] ?? 0;
+  const vHi = sorted[hi] ?? vLo;
+  return lo === hi ? vLo : vLo * (hi - idx) + vHi * (idx - lo);
+}
+
+/**
+ * Compute an O(N) sliding-window RMS envelope and binary vocal-activity mask on 16 kHz mono PCM.
+ *
+ * Includes **p15 bleed-floor adaptation**: on clean separated stems, `p15` sits near zero so the
+ * standard `-26 dB below p95` threshold captures soft breaths and singing. On moderate-bleed stems
+ * (e.g. `~-9 dB` backing bleed or Mid/Side DSP), `p15` rises above `relThresh`, so the threshold
+ * adapts to `min(0.65 * p95, p15 + 0.30 * (p95 - p15))` to prevent VAD collapse (`activeRatio = 1.0`).
+ */
+export function computeVocalActivityMask(
+  mono16k: Float32Array,
+  frameMs = 20,
+): VocalActivityMaskResult {
+  const frameSec = HOP_MS / 1000;
+  const n = mono16k.length;
+  if (n === 0) {
+    return {
+      mask: new Uint8Array(0),
+      rms: new Float32Array(0),
+      activeRatio: 0,
+      frameSec,
+    };
+  }
+
+  const frameLen = Math.max(1, Math.round((SAMPLE_RATE_16K * frameMs) / 1000));
+  const hopLen = Math.max(1, Math.round((SAMPLE_RATE_16K * HOP_MS) / 1000));
+  const nFrames = Math.max(1, 1 + Math.floor(Math.max(0, n - frameLen) / hopLen));
+
+  // Prefix sum of squared samples computes exact sliding RMS in O(N).
+  const prefix = new Float64Array(n + 1);
+  let acc = 0;
+  for (let i = 0; i < n; i++) {
+    const x = mono16k[i] ?? 0;
+    acc += x * x;
+    prefix[i + 1] = acc;
+  }
+
+  const rms = new Float32Array(nFrames);
+  for (let f = 0; f < nFrames; f++) {
+    const start = f * hopLen;
+    const end = Math.min(n, start + frameLen);
+    const count = Math.max(1, end - start);
+    const sumSq = (prefix[end] ?? 0) - (prefix[start] ?? 0);
+    rms[f] = Math.sqrt(Math.max(0, sumSq / count));
+  }
+
+  const p95 = percentile(rms, 95);
+  const p15 = percentile(rms, 15);
+  const relThresh = p95 * Math.pow(10, -26 / 20);
+  let threshold = Math.max(0.005, relThresh);
+
+  if (p15 > relThresh && p95 > p15 * 1.35) {
+    const bleedThresh = Math.min(0.65 * p95, p15 + 0.3 * (p95 - p15));
+    threshold = Math.max(threshold, bleedThresh);
+  }
+
+  const mask = new Uint8Array(nFrames);
+  for (let f = 0; f < nFrames; f++) {
+    mask[f] = (rms[f] ?? 0) >= threshold ? 1 : 0;
+  }
+
+  // Hangover bridging (120 ms) prevents brief unvoiced consonants from chopping phrases.
+  const hangFrames = Math.round(120 / HOP_MS);
+  let i = 0;
+  while (i < nFrames) {
+    if (mask[i] === 1) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < nFrames && mask[j] === 0) {
+      j++;
+    }
+    if (i > 0 && j < nFrames && j - i <= hangFrames) {
+      for (let k = i; k < j; k++) {
+        mask[k] = 1;
+      }
+    }
+    i = j;
+  }
+
+  // Drop isolated noise blips shorter than 80 ms.
+  const minActiveFrames = Math.max(1, Math.round(80 / HOP_MS));
+  let activeCount = 0;
+  i = 0;
+  while (i < nFrames) {
+    if (mask[i] === 0) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < nFrames && mask[j] === 1) {
+      j++;
+    }
+    if (j - i < minActiveFrames) {
+      for (let k = i; k < j; k++) {
+        mask[k] = 0;
+      }
+    } else {
+      activeCount += j - i;
+    }
+    i = j;
+  }
+
+  return {
+    mask,
+    rms,
+    activeRatio: Math.round((activeCount / nFrames) * 10000) / 10000,
+    frameSec,
+  };
+}
+
+function buildLrcActivityVector(
+  lines: readonly LyricLine[],
+  nFrames: number,
+  hopMs: number,
+): Float32Array {
+  const vec = new Float32Array(nFrames);
+  const maxLineSpanSec = 8.0;
+
+  for (const line of lines) {
+    const startSec = Math.max(0, line.start);
+    let endSec = line.end;
+    if (endSec - startSec > maxLineSpanSec) {
+      const wordCount = line.text.trim().split(/\s+/).filter(Boolean).length;
+      endSec = startSec + Math.min(maxLineSpanSec, Math.max(2.0, 0.35 * wordCount));
+    }
+    const f0 = Math.max(0, Math.round((startSec * 1000) / hopMs));
+    const f1 = Math.min(nFrames, Math.round((endSec * 1000) / hopMs));
+    for (let f = f0; f < f1; f++) {
+      vec[f] = 1;
+    }
+  }
+  return vec;
+}
+
+function evalCenteredCorrelation(
+  audioVec: Uint8Array,
+  lrcVec: Float32Array,
+  lag: number,
+): number {
+  const n = audioVec.length;
+  let dot = 0;
+  let aSum = 0;
+  let lSum = 0;
+  let lSq = 0;
+
+  for (let t = 0; t < n; t++) {
+    const av = audioVec[t] ?? 0;
+    const ltIdx = t - lag;
+    const lv = ltIdx >= 0 && ltIdx < n ? (lrcVec[ltIdx] ?? 0) : 0;
+    aSum += av;
+    lSum += lv;
+    lSq += lv * lv;
+    dot += av * lv;
+  }
+
+  const aMean = aSum / n;
+  const lMean = lSum / n;
+  const varA = Math.max(0, aSum - n * aMean * aMean); // since av in {0, 1}, sum(av^2) == aSum
+  const varL = Math.max(0, lSq - n * lMean * lMean);
+  if (varA <= 1e-12 || varL <= 1e-12) {
+    return 0;
+  }
+  return (dot - n * aMean * lMean) / Math.sqrt(varA * varL);
+}
+
+/**
+ * Estimate global offset (ms to ADD to LRCLIB timestamps) by cross-correlating
+ * vocal-stem RMS activity against LRCLIB line intervals (`±45 s`, coarse `100 ms` -> fine `10 ms`).
+ *
+ * Triggers `'shifted_windowed_ctc'` even for moderate `>= 200 ms` LRCLIB clock biases when
+ * correlation improves `>= 0.05`, preventing tight per-line windows from clipping sung ends.
+ */
+export function detectLyricsDrift(
+  mono16k: Float32Array,
+  lines: readonly LyricLine[],
+  hasMidSongSkits = false,
+): DriftAnalysis {
+  const vad = computeVocalActivityMask(mono16k);
+  const n = vad.mask.length;
+  if (n === 0 || lines.length === 0) {
+    return {
+      estimatedOffsetMs: 0,
+      correlationAtZero: 0,
+      correlationAtBest: 0,
+      correlationImprovement: 0,
+      recommendedMode: 'full_stem_ctc',
+      reason: 'Missing vocal audio or synced LRC lines; use full-stem CTC alignment.',
+    };
+  }
+
+  const hopMs = vad.frameSec * 1000;
+  const lrcVec = buildLrcActivityVector(lines, n, hopMs);
+  const maxLag = Math.min(n - 1, Math.round((45 * 1000) / hopMs));
+  const coarseStep = Math.max(1, Math.round(100 / hopMs));
+  const fineStep = 1; // 10 ms
+
+  const corrZero = evalCenteredCorrelation(vad.mask, lrcVec, 0);
+  let bestLag = 0;
+  let bestCorr = corrZero;
+
+  for (let lag = -maxLag; lag <= maxLag; lag += coarseStep) {
+    const corr = evalCenteredCorrelation(vad.mask, lrcVec, lag);
+    if (corr > bestCorr) {
+      bestCorr = corr;
+      bestLag = lag;
+    }
+  }
+
+  const fineLo = Math.max(-maxLag, bestLag - coarseStep);
+  const fineHi = Math.min(maxLag, bestLag + coarseStep);
+  for (let lag = fineLo; lag <= fineHi; lag += fineStep) {
+    const corr = evalCenteredCorrelation(vad.mask, lrcVec, lag);
+    if (corr > bestCorr) {
+      bestCorr = corr;
+      bestLag = lag;
+    }
+  }
+
+  const estMs = Math.round(bestLag * hopMs * 10) / 10;
+  const improvement = Math.round((bestCorr - corrZero) * 10000) / 10000;
+
+  let recommendedMode: AlignmentMode;
+  let reason: string;
+  if (hasMidSongSkits) {
+    recommendedMode = 'full_stem_ctc';
+    reason = 'Mid-song skit(s) detected; global shift is insufficient, use full-stem CTC.';
+  } else if (bestCorr < 0.25) {
+    recommendedMode = 'full_stem_ctc';
+    reason = `Weak vocal-activity correlation (${bestCorr.toFixed(2)} < 0.25); use full-stem CTC.`;
+  } else if (
+    Math.abs(estMs) <= 2000 &&
+    corrZero >= 0.3 &&
+    (Math.abs(estMs) < 200 || improvement < 0.05)
+  ) {
+    recommendedMode = 'windowed_ctc';
+    reason = `LRCLIB aligns closely at 0 ms (corr=${corrZero.toFixed(2)}); windowed CTC is safe.`;
+  } else {
+    recommendedMode = 'shifted_windowed_ctc';
+    reason = `Detected ${estMs >= 0 ? '+' : ''}${Math.round(estMs)} ms global offset (corr ${corrZero.toFixed(2)} -> ${bestCorr.toFixed(2)}); shift before windowed CTC.`;
+  }
+
+  return {
+    estimatedOffsetMs: estMs,
+    correlationAtZero: Math.round(corrZero * 10000) / 10000,
+    correlationAtBest: Math.round(bestCorr * 10000) / 10000,
+    correlationImprovement: improvement,
+    recommendedMode,
+    reason,
+  };
+}
+
+/**
+ * Exact expanded-state CTC Viterbi forced alignment decoder (Graves 2006 / torchaudio MMS_FA).
+ *
+ * State expansion `S` of length `2L + 1`:
+ * - Even states `S[2k] = blankId` (optional silence / separator)
+ * - Odd states `S[2k + 1] = targetTokens[k]`
+ *
+ * CTC blank-skip rule: transition `s - 2 -> s` is permitted **only** when `s` is odd (non-blank)
+ * AND `S[s] !== S[s - 2]`. Two identical consecutive tokens (e.g. `"l", "l"` in `"hello"`, or
+ * `"n", "n"` in German `"könnte"`) MUST pass through the blank state between them.
+ */
+export function viterbiCtcAlign(
+  logProbs: readonly Float32Array[],
+  targetTokens: readonly number[],
+  blankId: number,
+  frameDurationSec: number,
+): AlignedCtcToken[] {
+  const nFrames = logProbs.length;
+  const L = targetTokens.length;
+  if (nFrames === 0 || L === 0) {
+    return [];
+  }
+
+  // Verify minimum frames required accounting for mandatory blanks between repeated tokens.
+  let minFrames = L;
+  for (let k = 1; k < L; k++) {
+    if (targetTokens[k] === targetTokens[k - 1]) {
+      minFrames++;
+    }
+  }
+  if (nFrames < minFrames) {
+    throw new RangeError(
+      `Audio too short (${nFrames} frames) for ${L} CTC tokens (minimum required: ${minFrames}).`,
+    );
+  }
+
+  const nStates = 2 * L + 1;
+  const states = new Int32Array(nStates);
+  for (let s = 0; s < nStates; s++) {
+    states[s] = s % 2 === 0 ? blankId : (targetTokens[s >> 1] ?? blankId);
+  }
+
+  // Flat Int32Array backpointer table [t * nStates + s] avoids nested allocations.
+  const backptr = new Int32Array(nFrames * nStates);
+  let prev = new Float64Array(nStates).fill(NEG_INF);
+  let curr = new Float64Array(nStates);
+
+  const row0 = logProbs[0];
+  if (!row0) {
+    return [];
+  }
+  prev[0] = row0[states[0] ?? blankId] ?? NEG_INF;
+  prev[1] = row0[states[1] ?? blankId] ?? NEG_INF;
+
+  for (let t = 1; t < nFrames; t++) {
+    const row = logProbs[t];
+    if (!row) {
+      continue;
+    }
+    curr.fill(NEG_INF);
+    const bpOffset = t * nStates;
+
+    for (let s = 0; s < nStates; s++) {
+      let bestScore = prev[s] ?? NEG_INF;
+      let bestPrev = s;
+
+      if (s >= 1) {
+        const scoreAdv = prev[s - 1] ?? NEG_INF;
+        if (scoreAdv > bestScore) {
+          bestScore = scoreAdv;
+          bestPrev = s - 1;
+        }
+      }
+
+      if (s >= 2 && (s & 1) === 1 && states[s] !== states[s - 2]) {
+        const scoreSkip = prev[s - 2] ?? NEG_INF;
+        if (scoreSkip > bestScore) {
+          bestScore = scoreSkip;
+          bestPrev = s - 2;
+        }
+      }
+
+      if (bestScore > NEG_INF / 2) {
+        const emit = row[states[s] ?? blankId] ?? NEG_INF;
+        curr[s] = bestScore + emit;
+        backptr[bpOffset + s] = bestPrev;
+      }
+    }
+
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+
+  const lastBlankScore = prev[nStates - 1] ?? NEG_INF;
+  const lastTokScore = prev[nStates - 2] ?? NEG_INF;
+  let state = lastBlankScore >= lastTokScore ? nStates - 1 : nStates - 2;
+  if ((prev[state] ?? NEG_INF) <= NEG_INF / 2) {
+    throw new Error('CTC Viterbi failed to find a valid alignment path.');
+  }
+
+  const path = new Int32Array(nFrames);
+  for (let t = nFrames - 1; t >= 0; t--) {
+    path[t] = state;
+    state = backptr[t * nStates + state] ?? 0;
+  }
+
+  // Group frame spans per target token index k (odd state 2k + 1).
+  const firstFrame = new Int32Array(L).fill(-1);
+  const lastFrame = new Int32Array(L).fill(-1);
+  const lpSum = new Float64Array(L);
+  const lpCount = new Int32Array(L);
+
+  for (let t = 0; t < nFrames; t++) {
+    const st = path[t] ?? 0;
+    if ((st & 1) === 1) {
+      const k = st >> 1;
+      if (firstFrame[k] === -1) {
+        firstFrame[k] = t;
+      }
+      lastFrame[k] = t;
+      const tokId = targetTokens[k] ?? blankId;
+      lpSum[k] = (lpSum[k] ?? 0) + (logProbs[t]?.[tokId] ?? NEG_INF);
+      lpCount[k] = (lpCount[k] ?? 0) + 1;
+    }
+  }
+
+  const results: AlignedCtcToken[] = [];
+  for (let k = 0; k < L; k++) {
+    const fStart = firstFrame[k] ?? -1;
+    const fEnd = (lastFrame[k] ?? -1) + 1;
+    const count = lpCount[k] ?? 0;
+    if (fStart < 0 || count === 0) {
+      continue;
+    }
+    const meanLp = (lpSum[k] ?? 0) / count;
+    const confidence = Math.max(0, Math.min(1, Math.exp(meanLp)));
+    results.push({
+      tokenId: targetTokens[k] ?? blankId,
+      startFrame: fStart,
+      endFrame: fEnd,
+      startSec: Math.round(fStart * frameDurationSec * 10000) / 10000,
+      endSec: Math.round(fEnd * frameDurationSec * 10000) / 10000,
+      confidence: Math.round(confidence * 10000) / 10000,
+    });
+  }
+  return results;
+}
+
+/**
+ * Convenience helper aligning multilingual display words (`words`) against a CTC emission matrix
+ * using `romanizeForCtc` + `viterbiCtcAlign`, returning karaoke-ready `LyricWord[]`.
+ */
+export function alignWordsWithCtc(
+  logProbs: readonly Float32Array[],
+  words: readonly string[],
+  vocab: Readonly<Record<string, number>>,
+  frameDurationSec: number,
+  blankId = 0,
+  wordDelimiter?: string,
+  timeOffsetSec = 0,
+): LyricWord[] {
+  const delimId = wordDelimiter !== undefined ? vocab[wordDelimiter] : undefined;
+  const tokens: number[] = [];
+  const wordSpans: Array<{ word: string; romanized: string; startIdx: number; endIdx: number }> =
+    [];
+
+  for (const displayWord of words) {
+    const rom = romanizeForCtc(displayWord);
+    const chars = Array.from(rom).filter((ch) => vocab[ch] !== undefined);
+    if (chars.length === 0) {
+      continue;
+    }
+    if (tokens.length > 0 && delimId !== undefined) {
+      tokens.push(delimId);
+    }
+    const startIdx = tokens.length;
+    for (const ch of chars) {
+      const id = vocab[ch];
+      if (id !== undefined) {
+        tokens.push(id);
+      }
+    }
+    wordSpans.push({ word: displayWord, romanized: rom, startIdx, endIdx: tokens.length });
+  }
+
+  if (tokens.length === 0) {
+    return [];
+  }
+
+  const alignedTokens = viterbiCtcAlign(logProbs, tokens, blankId, frameDurationSec);
+  const alignedWords: LyricWord[] = [];
+
+  for (const span of wordSpans) {
+    const slice = alignedTokens.slice(span.startIdx, span.endIdx);
+    const first = slice[0];
+    const last = slice[slice.length - 1];
+    if (!first || !last) {
+      continue;
+    }
+    const avgConf = slice.reduce((sum, tok) => sum + tok.confidence, 0) / slice.length;
+    alignedWords.push({
+      word: span.word,
+      start: Math.round((timeOffsetSec + first.startSec) * 10000) / 10000,
+      end: Math.round((timeOffsetSec + last.endSec) * 10000) / 10000,
+      confidence: Math.round(avgConf * 10000) / 10000,
+      ...(span.romanized !== span.word.toLowerCase() ? { romanized: span.romanized } : {}),
+    });
+  }
+  return alignedWords;
+}

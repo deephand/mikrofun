@@ -1,0 +1,98 @@
+/**
+ * Live microphone lifecycle, Speaker Mode (AEC), Bluetooth headset warning,
+ * and `±200 ms` manual latency nudge controller.
+ */
+
+import { LiveMicTracker } from '../pitch';
+import type { MicPitchSample } from '../types/karaoke';
+import { setSignedMsText, setTogglePillState, showStageToast, type StageDomRefs } from './stageView';
+
+const MIC_LATENCY_LIMIT_MS = 200;
+
+/** Owns the dedicated microphone `AudioContext`, `LiveMicTracker`, and mic control states. */
+export class MicSessionController {
+  private readonly refs: StageDomRefs;
+  private readonly getSongTimeSec: () => number;
+  private readonly onSample: (sample: MicPitchSample) => void;
+
+  private audioCtx: AudioContext | null = null;
+  private tracker: LiveMicTracker | null = null;
+  private speakerEchoCancellation = false;
+  private manualOffsetMs = 0;
+
+  public constructor(
+    refs: StageDomRefs,
+    getSongTimeSec: () => number,
+    onSample: (sample: MicPitchSample) => void,
+  ) {
+    this.refs = refs;
+    this.getSongTimeSec = getSongTimeSec;
+    this.onSample = onSample;
+  }
+
+  /** Toggle live microphone pitch tracking on or off. */
+  public async toggle(): Promise<void> {
+    if (this.tracker?.isRunning()) {
+      this.stop();
+      return;
+    }
+
+    try {
+      const ctx = new AudioContext({ latencyHint: 'interactive' });
+      this.audioCtx = ctx;
+      const tracker = new LiveMicTracker(ctx, this.getSongTimeSec, {
+        config: {
+          echoCancellation: this.speakerEchoCancellation,
+          manualOffsetMs: this.manualOffsetMs,
+        },
+        onSample: this.onSample,
+        onHardwareWarning: (warning) => showStageToast(this.refs.toastContainer, warning, 'warning'),
+        onError: (err) => showStageToast(this.refs.toastContainer, err.message, 'error'),
+      });
+      await tracker.start();
+      this.tracker = tracker;
+
+      const label = tracker.getActiveDeviceLabel();
+      this.refs.micDotEl.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
+      this.refs.micLabelEl.textContent = label ? `Mic On · ${label.slice(0, 18)}` : 'Mic On';
+      setTogglePillState(this.refs.micToggleBtn, true, 'emerald');
+    } catch (err) {
+      this.stop();
+      const msg = err instanceof Error ? err.message : 'Unable to start microphone.';
+      showStageToast(this.refs.toastContainer, msg, 'error');
+    }
+  }
+
+  /** Toggle Speaker Mode (`echoCancellation: true`) and restart mic if currently live. */
+  public toggleSpeakerMode(): void {
+    this.speakerEchoCancellation = !this.speakerEchoCancellation;
+    setTogglePillState(this.refs.speakerModeBtn, this.speakerEchoCancellation, 'sky');
+    if (this.tracker?.isRunning()) {
+      this.stop();
+      void this.toggle();
+    }
+  }
+
+  /** Nudge manual microphone latency calibration within `[-200 ms, +200 ms]`. */
+  public nudgeLatencyMs(deltaMs: number): void {
+    this.manualOffsetMs = Math.max(
+      -MIC_LATENCY_LIMIT_MS,
+      Math.min(MIC_LATENCY_LIMIT_MS, this.manualOffsetMs + deltaMs),
+    );
+    this.tracker?.setManualOffsetMs(this.manualOffsetMs);
+    setSignedMsText(this.refs.micLatencyValueEl, this.manualOffsetMs);
+  }
+
+  /** Stop microphone capture and release its `AudioContext` and media tracks. */
+  public stop(): void {
+    this.tracker?.stop();
+    this.tracker = null;
+    if (this.audioCtx) {
+      void this.audioCtx.close().catch(() => undefined);
+      this.audioCtx = null;
+    }
+    this.refs.micDotEl.className = 'w-2 h-2 rounded-full bg-zinc-500';
+    this.refs.micLabelEl.textContent = 'Mic Off';
+    setTogglePillState(this.refs.micToggleBtn, false);
+  }
+}

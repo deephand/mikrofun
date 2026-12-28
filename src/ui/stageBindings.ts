@@ -1,0 +1,97 @@
+/**
+ * Event wiring between `StageDomRefs` controls and `KaraokeAppController` actions.
+ *
+ * Isolates all DOM listener boilerplate so `appController.ts` stays focused on
+ * audio/stage coordination.
+ */
+
+import type { PlaybackMonitorMode } from '../audio';
+import { formatTime } from './formatters';
+import type { StageDomRefs } from './stageView';
+
+export interface StageControlActions {
+  readonly onSubmitYouTubeUrl: (url: string) => void;
+  readonly onTogglePlayPause: () => void;
+  readonly onJumpToVocals: () => void;
+  readonly onScrubStart: () => void;
+  readonly onScrubCommit: (timeSec: number) => void;
+  readonly onGuideVocalChange: (levelRatio: number) => void;
+  readonly onMonitorModeChange: (mode: PlaybackMonitorMode) => void;
+  readonly onToggleMic: () => void;
+  readonly onToggleSimulatedSinging: () => void;
+  readonly onToggleMelody: () => void;
+  readonly onToggleScore: () => void;
+  readonly onToggleSpeakerMode: () => void;
+  readonly onToggleAdvancedSeparation: () => void;
+  readonly onAdvancedModelUrlChange: (url: string) => void;
+  readonly onToggleOctaveInvariant: () => void;
+  readonly onToggleRomanization: () => void;
+  readonly onScrimOpacityChange: (opacity: number) => void;
+  readonly onNudgeMicLatencyMs: (deltaMs: number) => void;
+  readonly onNudgeLyricOffsetMs: (deltaMs: number) => void;
+  readonly onOpenLyricsModal: () => void;
+  readonly onOpenCacheModal: () => void;
+  readonly onToggleSettings: () => void;
+  readonly onCaptureSave: () => void;
+  readonly onCaptureCancel: () => void;
+}
+
+/** Attach all top-bar, settings popover, capture-HUD, and bottom cinema dock event handlers. */
+export function bindStageControls(refs: StageDomRefs, actions: StageControlActions): void {
+  refs.youtubeForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const url = refs.youtubeInput.value.trim();
+    if (url) actions.onSubmitYouTubeUrl(url);
+  });
+
+  refs.playPauseBtn.addEventListener('click', () => actions.onTogglePlayPause());
+  refs.jumpVocalsBtn.addEventListener('click', () => actions.onJumpToVocals());
+
+  refs.scrubSlider.addEventListener('pointerdown', () => actions.onScrubStart());
+  refs.scrubSlider.addEventListener('input', () => {
+    refs.currentTimeEl.textContent = formatTime(Number.parseFloat(refs.scrubSlider.value));
+  });
+  refs.scrubSlider.addEventListener('change', () => {
+    actions.onScrubCommit(Number.parseFloat(refs.scrubSlider.value));
+  });
+
+  refs.guideVocalSlider.addEventListener('input', () => {
+    const pct = Number.parseInt(refs.guideVocalSlider.value, 10) || 0;
+    refs.guideVocalValueEl.textContent = `${pct}%`;
+    actions.onGuideVocalChange(pct / 100);
+  });
+
+  refs.modeKaraokeBtn.addEventListener('click', () => actions.onMonitorModeChange('karaoke'));
+  refs.modeOriginalBtn.addEventListener('click', () => actions.onMonitorModeChange('original'));
+  refs.micToggleBtn.addEventListener('click', () => actions.onToggleMic());
+  refs.simSingingBtn.addEventListener('click', () => actions.onToggleSimulatedSinging());
+  refs.toggleMelodyBtn.addEventListener('click', () => actions.onToggleMelody());
+  refs.toggleScoreBtn.addEventListener('click', () => actions.onToggleScore());
+  refs.speakerModeBtn.addEventListener('click', () => actions.onToggleSpeakerMode());
+  refs.advancedSeparationBtn.addEventListener('click', () => actions.onToggleAdvancedSeparation());
+  refs.advancedModelUrlInput.addEventListener('change', () =>
+    actions.onAdvancedModelUrlChange(refs.advancedModelUrlInput.value.trim()),
+  );
+  refs.octaveBtn.addEventListener('click', () => actions.onToggleOctaveInvariant());
+  refs.romanizationBtn.addEventListener('click', () => actions.onToggleRomanization());
+
+  refs.scrimSlider.addEventListener('input', () => {
+    const pct = Number.parseInt(refs.scrimSlider.value, 10) || 72;
+    refs.scrimValueEl.textContent = `${pct}%`;
+    actions.onScrimOpacityChange(pct / 100);
+  });
+
+  refs.micLatencyDecBtn.addEventListener('click', () => actions.onNudgeMicLatencyMs(-20));
+  refs.micLatencyIncBtn.addEventListener('click', () => actions.onNudgeMicLatencyMs(20));
+  refs.lyricOffsetDecBtn.addEventListener('click', () => actions.onNudgeLyricOffsetMs(-100));
+  refs.lyricOffsetIncBtn.addEventListener('click', () => actions.onNudgeLyricOffsetMs(100));
+
+  refs.openLyricsBtn.addEventListener('click', () => actions.onOpenLyricsModal());
+  refs.openCacheBtn.addEventListener('click', () => actions.onOpenCacheModal());
+  refs.settingsBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    actions.onToggleSettings();
+  });
+  refs.captureSaveBtn.addEventListener('click', () => actions.onCaptureSave());
+  refs.captureCancelBtn.addEventListener('click', () => actions.onCaptureCancel());
+}

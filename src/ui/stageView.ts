@@ -1,0 +1,370 @@
+/**
+ * Strongly-typed DOM mount & stateless view-update helpers for the MikroFun Editorial Hug stage.
+ */
+
+import type { SessionScoreState } from '../types/karaoke';
+import type { CaptureFlowSnapshot } from './captureFlow';
+import { formatSignedMs, rankBadgeClasses, requireElement } from './formatters';
+import { buildFullStageMarkup } from './stageTemplate';
+import {
+  computeSessionAccuracyPercent,
+  deriveCaptureHudViewModel,
+  type LiveStatusPillState,
+  type LiveStatusTone,
+  type PitchCueState,
+} from './statusFormatter';
+
+const ACCURACY_RING_CIRCUMFERENCE = 138.23;
+
+/** Strongly-typed handles to every interactive control and readout on the stage. */
+export interface StageDomRefs {
+  readonly youtubeForm: HTMLFormElement;
+  readonly youtubeInput: HTMLInputElement;
+  readonly openLyricsBtn: HTMLButtonElement;
+  readonly openCacheBtn: HTMLButtonElement;
+  readonly cacheCountBadge: HTMLElement;
+  readonly settingsBtn: HTMLButtonElement;
+  readonly settingsMenu: HTMLElement;
+
+  readonly liveStatusPill: HTMLElement;
+  readonly liveStatusDot: HTMLElement;
+  readonly liveStatusText: HTMLElement;
+
+  readonly ytBackdropLayer: HTMLElement;
+  readonly ytPlayerMount: HTMLElement;
+  readonly scrimLayer: HTMLElement;
+  readonly ambientThumbnail: HTMLImageElement;
+
+  readonly trackTitleEl: HTMLElement;
+  readonly trackArtistEl: HTMLElement;
+  readonly trackSourceBadge: HTMLElement;
+  readonly trackMetaNote: HTMLElement;
+  readonly jumpVocalsBtn: HTMLButtonElement;
+
+  readonly scoreHud: HTMLElement;
+  readonly scoreAccuracyRing: SVGCircleElement;
+  readonly scoreAccuracyText: HTMLElement;
+  readonly scoreTotalEl: HTMLElement;
+  readonly scoreRankEl: HTMLElement;
+  readonly scoreStreakEl: HTMLElement;
+  readonly scoreBreakdownEl: HTMLElement;
+
+  readonly captureHud: HTMLElement;
+  readonly captureDot: HTMLElement;
+  readonly captureMessageEl: HTMLElement;
+  readonly captureStepEls: readonly HTMLElement[];
+  readonly captureProgressFill: HTMLElement;
+  readonly captureStatsEl: HTMLElement;
+  readonly captureModelBadge: HTMLElement;
+  readonly captureSaveBtn: HTMLButtonElement;
+  readonly captureCancelBtn: HTMLButtonElement;
+
+  readonly melodyPanel: HTMLElement;
+  readonly pitchCanvas: HTMLCanvasElement;
+  readonly pitchBarCountBadge: HTMLElement;
+  readonly pitchCueBadge: HTMLElement;
+  readonly lyricsMount: HTMLElement;
+  readonly toastContainer: HTMLElement;
+
+  readonly playPauseBtn: HTMLButtonElement;
+  readonly currentTimeEl: HTMLElement;
+  readonly durationEl: HTMLElement;
+  readonly scrubSlider: HTMLInputElement;
+  readonly vocalEntryMarker: HTMLElement;
+
+  readonly guideVocalSlider: HTMLInputElement;
+  readonly guideVocalValueEl: HTMLElement;
+  readonly modeKaraokeBtn: HTMLButtonElement;
+  readonly modeOriginalBtn: HTMLButtonElement;
+
+  readonly micToggleBtn: HTMLButtonElement;
+  readonly micDotEl: HTMLElement;
+  readonly micLabelEl: HTMLElement;
+  readonly simSingingBtn: HTMLButtonElement;
+  readonly toggleMelodyBtn: HTMLButtonElement;
+  readonly toggleScoreBtn: HTMLButtonElement;
+  readonly speakerModeBtn: HTMLButtonElement;
+  readonly advancedSeparationBtn: HTMLButtonElement;
+  readonly advancedSeparationWarning: HTMLElement;
+  readonly advancedModelUrlInput: HTMLInputElement;
+  readonly octaveBtn: HTMLButtonElement;
+  readonly romanizationBtn: HTMLButtonElement;
+
+  readonly scrimSlider: HTMLInputElement;
+  readonly scrimValueEl: HTMLElement;
+  readonly micLatencyDecBtn: HTMLButtonElement;
+  readonly micLatencyIncBtn: HTMLButtonElement;
+  readonly micLatencyValueEl: HTMLElement;
+  readonly lyricOffsetDecBtn: HTMLButtonElement;
+  readonly lyricOffsetIncBtn: HTMLButtonElement;
+  readonly lyricOffsetValueEl: HTMLElement;
+}
+
+/** Mount the dark-cinema stage markup inside `root` and resolve typed element references. */
+export function mountStageView(root: HTMLElement): StageDomRefs {
+  root.innerHTML = buildFullStageMarkup();
+
+  return {
+    youtubeForm: requireElement<HTMLFormElement>(root, '[data-testid="youtube-form"]'),
+    youtubeInput: requireElement<HTMLInputElement>(root, '[data-testid="youtube-url-input"]'),
+    openLyricsBtn: requireElement<HTMLButtonElement>(root, '[data-testid="open-lyrics-modal"]'),
+    openCacheBtn: requireElement<HTMLButtonElement>(root, '[data-testid="open-cache-modal"]'),
+    cacheCountBadge: requireElement<HTMLElement>(root, '[data-testid="cache-count-badge"]'),
+    settingsBtn: requireElement<HTMLButtonElement>(root, '[data-testid="settings-btn"]'),
+    settingsMenu: requireElement<HTMLElement>(root, '[data-testid="settings-menu"]'),
+
+    liveStatusPill: requireElement<HTMLElement>(root, '[data-testid="live-status-pill"]'),
+    liveStatusDot: requireElement<HTMLElement>(root, '[data-testid="live-status-dot"]'),
+    liveStatusText: requireElement<HTMLElement>(root, '[data-testid="live-status-text"]'),
+
+    ytBackdropLayer: requireElement<HTMLElement>(root, '[data-testid="yt-backdrop-layer"]'),
+    ytPlayerMount: requireElement<HTMLElement>(root, '[data-testid="yt-player-mount"]'),
+    scrimLayer: requireElement<HTMLElement>(root, '[data-testid="stage-scrim"]'),
+    ambientThumbnail: requireElement<HTMLImageElement>(root, '[data-testid="ambient-thumbnail"]'),
+
+    trackTitleEl: requireElement<HTMLElement>(root, '[data-testid="track-title"]'),
+    trackArtistEl: requireElement<HTMLElement>(root, '[data-testid="track-artist"]'),
+    trackSourceBadge: requireElement<HTMLElement>(root, '[data-testid="track-source-badge"]'),
+    trackMetaNote: requireElement<HTMLElement>(root, '[data-testid="track-meta-note"]'),
+    jumpVocalsBtn: requireElement<HTMLButtonElement>(root, '[data-testid="jump-vocals-btn"]'),
+
+    scoreHud: requireElement<HTMLElement>(root, '[data-testid="score-hud"]'),
+    scoreAccuracyRing: requireElement<SVGCircleElement>(root, '[data-testid="score-accuracy-ring"]'),
+    scoreAccuracyText: requireElement<HTMLElement>(root, '[data-testid="score-accuracy-text"]'),
+    scoreTotalEl: requireElement<HTMLElement>(root, '[data-testid="score-total"]'),
+    scoreRankEl: requireElement<HTMLElement>(root, '[data-testid="score-rank"]'),
+    scoreStreakEl: requireElement<HTMLElement>(root, '[data-testid="score-streak"]'),
+    scoreBreakdownEl: requireElement<HTMLElement>(root, '[data-testid="score-breakdown"]'),
+
+    captureHud: requireElement<HTMLElement>(root, '[data-testid="capture-hud"]'),
+    captureDot: requireElement<HTMLElement>(root, '[data-testid="capture-dot"]'),
+    captureMessageEl: requireElement<HTMLElement>(root, '[data-testid="capture-message"]'),
+    captureStepEls: [
+      requireElement<HTMLElement>(root, '[data-testid="capture-step-1"]'),
+      requireElement<HTMLElement>(root, '[data-testid="capture-step-2"]'),
+      requireElement<HTMLElement>(root, '[data-testid="capture-step-3"]'),
+      requireElement<HTMLElement>(root, '[data-testid="capture-step-4"]'),
+      requireElement<HTMLElement>(root, '[data-testid="capture-step-5"]'),
+    ],
+    captureProgressFill: requireElement<HTMLElement>(root, '[data-testid="capture-progress-fill"]'),
+    captureStatsEl: requireElement<HTMLElement>(root, '[data-testid="capture-stats"]'),
+    captureModelBadge: requireElement<HTMLElement>(root, '[data-testid="capture-model-badge"]'),
+    captureSaveBtn: requireElement<HTMLButtonElement>(root, '[data-testid="capture-save-btn"]'),
+    captureCancelBtn: requireElement<HTMLButtonElement>(root, '[data-testid="capture-cancel-btn"]'),
+
+    melodyPanel: requireElement<HTMLElement>(root, '[data-testid="melody-panel"]'),
+    pitchCanvas: requireElement<HTMLCanvasElement>(root, '[data-testid="pitch-canvas"]'),
+    pitchBarCountBadge: requireElement<HTMLElement>(root, '[data-testid="pitch-bar-count"]'),
+    pitchCueBadge: requireElement<HTMLElement>(root, '[data-testid="pitch-cue-badge"]'),
+    lyricsMount: requireElement<HTMLElement>(root, '[data-testid="lyrics-overlay"]'),
+    toastContainer: requireElement<HTMLElement>(root, '[data-testid="toast-container"]'),
+
+    playPauseBtn: requireElement<HTMLButtonElement>(root, '[data-testid="play-pause-btn"]'),
+    currentTimeEl: requireElement<HTMLElement>(root, '[data-testid="current-time"]'),
+    durationEl: requireElement<HTMLElement>(root, '[data-testid="duration-time"]'),
+    scrubSlider: requireElement<HTMLInputElement>(root, '[data-testid="scrub-slider"]'),
+    vocalEntryMarker: requireElement<HTMLElement>(root, '[data-testid="vocal-entry-marker"]'),
+
+    guideVocalSlider: requireElement<HTMLInputElement>(root, '[data-testid="guide-vocal-slider"]'),
+    guideVocalValueEl: requireElement<HTMLElement>(root, '[data-testid="guide-vocal-value"]'),
+    modeKaraokeBtn: requireElement<HTMLButtonElement>(root, '[data-testid="mode-karaoke-btn"]'),
+    modeOriginalBtn: requireElement<HTMLButtonElement>(root, '[data-testid="mode-original-btn"]'),
+
+    micToggleBtn: requireElement<HTMLButtonElement>(root, '[data-testid="mic-toggle-btn"]'),
+    micDotEl: requireElement<HTMLElement>(root, '[data-testid="mic-dot"]'),
+    micLabelEl: requireElement<HTMLElement>(root, '[data-testid="mic-label"]'),
+    simSingingBtn: requireElement<HTMLButtonElement>(root, '[data-testid="simulate-singing-btn"]'),
+    toggleMelodyBtn: requireElement<HTMLButtonElement>(root, '[data-testid="toggle-melody-btn"]'),
+    toggleScoreBtn: requireElement<HTMLButtonElement>(root, '[data-testid="toggle-score-btn"]'),
+    speakerModeBtn: requireElement<HTMLButtonElement>(root, '[data-testid="speaker-mode-btn"]'),
+    advancedSeparationBtn: requireElement<HTMLButtonElement>(root, '[data-testid="advanced-separation-btn"]'),
+    advancedSeparationWarning: requireElement<HTMLElement>(root, '[data-testid="advanced-separation-warning"]'),
+    advancedModelUrlInput: requireElement<HTMLInputElement>(root, '[data-testid="advanced-model-url-input"]'),
+    octaveBtn: requireElement<HTMLButtonElement>(root, '[data-testid="octave-invariant-btn"]'),
+    romanizationBtn: requireElement<HTMLButtonElement>(root, '[data-testid="romanization-btn"]'),
+
+    scrimSlider: requireElement<HTMLInputElement>(root, '[data-testid="scrim-slider"]'),
+    scrimValueEl: requireElement<HTMLElement>(root, '[data-testid="scrim-value"]'),
+    micLatencyDecBtn: requireElement<HTMLButtonElement>(root, '[data-testid="mic-latency-dec"]'),
+    micLatencyIncBtn: requireElement<HTMLButtonElement>(root, '[data-testid="mic-latency-inc"]'),
+    micLatencyValueEl: requireElement<HTMLElement>(root, '[data-testid="mic-latency-value"]'),
+    lyricOffsetDecBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyric-offset-dec"]'),
+    lyricOffsetIncBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyric-offset-inc"]'),
+    lyricOffsetValueEl: requireElement<HTMLElement>(root, '[data-testid="lyric-offset-value"]'),
+  };
+}
+
+/** Update the top-right Live Score (0-10,000), Circular SVG Accuracy Ring, Streak & S/A/B/C/D Rank HUD. */
+export function updateScoreHud(refs: StageDomRefs, score: SessionScoreState): void {
+  refs.scoreTotalEl.textContent = score.totalScore.toLocaleString('en-US');
+  refs.scoreRankEl.textContent = score.rank;
+  refs.scoreRankEl.className = `w-9 h-9 rounded-xl flex items-center justify-center text-base font-black shadow-lg shrink-0 ${rankBadgeClasses(score.rank)}`;
+  refs.scoreStreakEl.textContent = `${score.streak}`;
+  refs.scoreBreakdownEl.textContent = `P ${score.counts.perfect} · G ${score.counts.good} · OK ${score.counts.ok}`;
+
+  const accuracyPct = computeSessionAccuracyPercent(score);
+  if (accuracyPct === null) {
+    refs.scoreAccuracyText.textContent = '—';
+    refs.scoreAccuracyRing.setAttribute('stroke-dashoffset', ACCURACY_RING_CIRCUMFERENCE.toFixed(2));
+    refs.scoreAccuracyRing.setAttribute('stroke', '#94a3b8');
+    return;
+  }
+
+  const offset = ACCURACY_RING_CIRCUMFERENCE * (1 - accuracyPct / 100);
+  const strokeColor =
+    accuracyPct >= 88 ? '#34d399' : accuracyPct >= 72 ? '#38bdf8' : accuracyPct >= 52 ? '#fbbf24' : '#f87171';
+  refs.scoreAccuracyText.textContent = `${accuracyPct}%`;
+  refs.scoreAccuracyRing.setAttribute('stroke-dashoffset', offset.toFixed(2));
+  refs.scoreAccuracyRing.setAttribute('stroke', strokeColor);
+}
+
+/** Update the always-visible compact Live Status Pill in the header bar. */
+export function updateLiveStatusPill(refs: StageDomRefs, state: LiveStatusPillState): void {
+  const toneStyles = pillToneClasses(state.tone);
+  refs.liveStatusPill.className = `inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs font-semibold max-w-full min-w-0 transition-colors duration-200 ${toneStyles.pill}`;
+  refs.liveStatusDot.className = `w-2 h-2 rounded-full shrink-0 ${toneStyles.dot} ${state.pulse ? 'animate-pulse' : ''}`;
+  refs.liveStatusText.textContent = state.label;
+}
+
+/** Update the inline pitch cue badge inside the hugging Editorial Pitch Ribbon card. */
+export function updatePitchCueBadge(refs: StageDomRefs, cue: PitchCueState): void {
+  const toneStyles = pillToneClasses(cue.tone);
+  refs.pitchCueBadge.className = `inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-xs font-semibold tabular-nums transition-colors duration-150 ${toneStyles.pill}`;
+  refs.pitchCueBadge.textContent = cue.label;
+}
+
+/** Update the 5-step rolling tab-capture & model-loading HUD banner. */
+export function updateCaptureHud(refs: StageDomRefs, snap: CaptureFlowSnapshot): void {
+  const vm = deriveCaptureHudViewModel(snap);
+  if (!vm.visible) {
+    refs.captureHud.classList.add('hidden');
+    return;
+  }
+
+  refs.captureHud.classList.remove('hidden');
+  refs.captureMessageEl.textContent = vm.message;
+  refs.captureStatsEl.textContent = vm.statsText;
+
+  const dotClasses = pillToneClasses(vm.indicatorTone).dot;
+  refs.captureDot.className = `w-2.5 h-2.5 rounded-full shrink-0 ${dotClasses} ${vm.indicatorPulse ? 'animate-pulse' : ''}`;
+
+  refs.captureProgressFill.style.width = `${vm.progressPercent}%`;
+  refs.captureProgressFill.className = vm.indeterminate
+    ? 'h-full rounded-full progress-indeterminate transition-all duration-200'
+    : vm.indicatorTone === 'rose'
+      ? 'h-full rounded-full bg-rose-500 transition-all duration-200'
+      : 'h-full rounded-full bg-gradient-to-r from-violet-500 via-fuchsia-400 to-sky-400 transition-all duration-200';
+
+  for (let i = 0; i < vm.steps.length; i++) {
+    const stepVm = vm.steps[i];
+    const stepEl = refs.captureStepEls[i];
+    if (!stepVm || !stepEl) continue;
+
+    stepEl.dataset['stepState'] = stepVm.state;
+    stepEl.textContent = stepVm.state === 'done' ? `✓ ${stepVm.label}` : stepVm.label;
+    if (stepVm.state === 'done') {
+      stepEl.className =
+        'px-2.5 py-0.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 text-emerald-200 font-semibold';
+    } else if (stepVm.state === 'active') {
+      stepEl.className =
+        stepVm.step === 2
+          ? 'px-2.5 py-0.5 rounded-full border border-amber-400/60 bg-amber-500/25 text-amber-100 font-bold'
+          : 'px-2.5 py-0.5 rounded-full border border-violet-400/65 bg-violet-500/25 text-white font-bold';
+    } else {
+      stepEl.className =
+        'px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium';
+    }
+  }
+
+  refs.captureModelBadge.textContent = vm.modelBadgeText;
+  refs.captureModelBadge.className =
+    vm.modelBadgeTone === 'emerald'
+      ? 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-400/35 shrink-0'
+      : vm.modelBadgeTone === 'sky'
+        ? 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-sky-500/20 text-sky-200 border border-sky-400/35 shrink-0'
+        : 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-300 border border-amber-400/35 shrink-0';
+}
+
+/** Apply active/idle visual styling and ARIA pressed state to a studio pill toggle. */
+export function setTogglePillState(button: HTMLButtonElement, active: boolean, activeTone = 'violet'): void {
+  button.setAttribute('aria-pressed', active ? 'true' : 'false');
+  const activeStyle =
+    activeTone === 'emerald'
+      ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-100'
+      : activeTone === 'sky'
+        ? 'bg-sky-500/25 border-sky-400/60 text-sky-100'
+        : activeTone === 'amber'
+          ? 'bg-amber-500/25 border-amber-400/60 text-amber-100'
+          : 'bg-violet-500/25 border-violet-400/60 text-violet-100';
+  const idleStyle = 'bg-zinc-900/80 border-white/10 text-zinc-300 hover:border-white/25 hover:text-white';
+  button.className = `inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition cursor-pointer ${
+    active ? activeStyle : idleStyle
+  }`;
+}
+
+/** Display a non-blocking stage toast (Bluetooth warnings, OPFS confirmations, errors). */
+export function showStageToast(
+  container: HTMLElement,
+  message: string,
+  tone: 'info' | 'warning' | 'error' | 'success' = 'info',
+): void {
+  const toneClasses =
+    tone === 'error'
+      ? 'bg-rose-950/90 border-rose-500/50 text-rose-100'
+      : tone === 'warning'
+        ? 'bg-amber-950/90 border-amber-400/50 text-amber-100'
+        : tone === 'success'
+          ? 'bg-emerald-950/90 border-emerald-400/50 text-emerald-100'
+          : 'bg-zinc-900/95 border-white/15 text-zinc-100';
+
+  const toast = document.createElement('div');
+  toast.dataset['testid'] = 'stage-toast';
+  toast.className = `pointer-events-auto max-w-md px-3.5 py-2.5 rounded-xl border text-xs font-medium shadow-xl backdrop-blur-md transition-opacity duration-300 ${toneClasses}`;
+  toast.textContent = message;
+  container.appendChild(toast);
+
+  window.setTimeout(() => {
+    toast.style.opacity = '0';
+    window.setTimeout(() => toast.remove(), 320);
+  }, tone === 'warning' || tone === 'error' ? 6500 : 3800);
+}
+
+/** Format and display a signed millisecond nudge readout. */
+export function setSignedMsText(el: HTMLElement, ms: number): void {
+  el.textContent = formatSignedMs(ms);
+}
+
+function pillToneClasses(tone: LiveStatusTone): { readonly pill: string; readonly dot: string } {
+  switch (tone) {
+    case 'emerald':
+      return {
+        pill: 'bg-emerald-500/15 border-emerald-400/40 text-emerald-100',
+        dot: 'bg-emerald-400',
+      };
+    case 'amber':
+      return {
+        pill: 'bg-amber-500/15 border-amber-400/45 text-amber-100',
+        dot: 'bg-amber-400',
+      };
+    case 'violet':
+      return {
+        pill: 'bg-violet-500/15 border-violet-400/45 text-violet-100',
+        dot: 'bg-violet-400',
+      };
+    case 'sky':
+      return {
+        pill: 'bg-sky-500/15 border-sky-400/45 text-sky-100',
+        dot: 'bg-sky-400',
+      };
+    case 'rose':
+      return {
+        pill: 'bg-rose-500/15 border-rose-400/45 text-rose-100',
+        dot: 'bg-rose-400',
+      };
+    case 'zinc':
+      return {
+        pill: 'bg-zinc-900/90 border-white/15 text-zinc-300',
+        dot: 'bg-zinc-400',
+      };
+  }
+}

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" width="40" height="40" fill="none">
+  <defs>
+    <clipPath id="fav-mic-head">
+      <circle cx="20" cy="14" r="4.3" />
+    </clipPath>
+  </defs>
+  <rect x="1.25" y="1.25" width="37.5" height="37.5" rx="10" fill="#09090f" stroke="#2e2e3e" stroke-width="1.5" />
+  <!-- Outer M bars -->
+  <rect x="7.8" y="9.5" width="3.8" height="21" rx="1.9" fill="#f4f4f5" />
+  <rect x="28.4" y="9.5" width="3.8" height="21" rx="1.9" fill="#f4f4f5" />
+  <!-- Inner flanking bars -->
+  <rect x="13.1" y="12.5" width="3.6" height="15" rx="1.8" fill="#d4d4d8" fill-opacity="0.82" />
+  <rect x="23.3" y="12.5" width="3.6" height="15" rx="1.8" fill="#d4d4d8" fill-opacity="0.82" />
+  <!-- Center emerald microphone handle -->
+  <rect x="18.3" y="21" width="3.4" height="9.5" rx="1.7" fill="#34d399" />
+  <!-- Collar band -->
+  <rect x="17.4" y="18.3" width="5.2" height="1.6" rx="0.8" fill="#6ee7b7" />
+  <!-- Mic mesh head (2 crisp grille lines for 16x16 sharpness) -->
+  <circle cx="20" cy="14" r="4.3" fill="#34d399" />
+  <g clip-path="url(#fav-mic-head)" stroke="#09090f" stroke-width="1.25" stroke-linecap="round">
+    <line x1="15" y1="12.7" x2="25" y2="12.7" />
+    <line x1="15" y1="15.3" x2="25" y2="15.3" />
+  </g>
+</svg>
