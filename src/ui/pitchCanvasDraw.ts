@@ -179,7 +179,7 @@ export function drawNoteBars(
         : 'rgba(255, 255, 255, 0.28)';
     ctx.stroke();
 
-    if (width >= 44 && bar.noteName) {
+    if (!bar.isRap && width >= 44 && bar.noteName) {
       ctx.fillStyle = 'rgba(248, 250, 252, 0.82)';
       ctx.font = '600 10px Inter, system-ui, sans-serif';
       ctx.textBaseline = 'middle';

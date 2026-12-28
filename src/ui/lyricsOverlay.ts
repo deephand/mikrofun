@@ -20,6 +20,7 @@ import { escapeHtml } from './formatters';
 
 const BREAK_MIN_GAP_SEC = 3.0;
 const LINE_ANTICIPATION_SEC = 0.28;
+const USER_SCROLL_PAUSE_MS = 3500;
 
 /** Visual hierarchy slot for each line inside the Apple Music Sing vertical viewport. */
 export type LineVisualState = 'far' | 'past' | 'active' | 'next' | 'upcoming' | 'distant';
@@ -46,6 +47,7 @@ interface LineDomNode {
   readonly romanizedEl: HTMLDivElement | null;
   readonly wordNodes: readonly WordDomNode[];
   words: readonly LyricWord[];
+  startSec: number;
   lastVisualState: LineVisualState;
 }
 
@@ -153,6 +155,8 @@ export function resolveLyricsWindowState(lines: readonly LyricLine[], t: number)
 /** Manages the persistent Apple Music Sing multi-line scrolling lyrics DOM. */
 export class LyricsOverlayController {
   private readonly container: HTMLElement;
+  private readonly onSeekToTime?: (sec: number) => void;
+  private readonly onProvideLyrics?: () => void;
   private baseTrack: LyricsTrack | null = null;
   private effectiveTrack: LyricsTrack | null = null;
   private userOffsetMs = 0;
@@ -162,12 +166,16 @@ export class LyricsOverlayController {
 
   // Persistent DOM handles for synced Apple Music Sing mode
   private viewportEl: HTMLDivElement | null = null;
-  private trackEl: HTMLDivElement | null = null;
   private breakBadgeEl: HTMLDivElement | null = null;
   private breakCountdownEl: HTMLSpanElement | null = null;
   private breakFillEl: HTMLSpanElement | null = null;
   private standbyRowEl: HTMLDivElement | null = null;
   private lineNodes: LineDomNode[] = [];
+
+  // Manual scroll override tracking (~3.5 s pause before auto-scroll resumes)
+  private userScrollUntilMs = 0;
+  private programmaticScrollUntilMs = 0;
+  private userScrollResumeTimer: number | null = null;
 
   private lastActiveLineIndex = -2;
   private lastFocusLineIndex = -2;
@@ -176,9 +184,19 @@ export class LyricsOverlayController {
   private lastBreakFillPct = -1;
   private lastSongTimeSec = 0;
   private cachedSongCount = 0;
+  private hasActiveSong = false;
+  private captureLoadingMessage: string | null = null;
 
-  public constructor(container: HTMLElement) {
+  public constructor(
+    container: HTMLElement,
+    options?: {
+      readonly onSeekToTime?: (sec: number) => void;
+      readonly onProvideLyrics?: () => void;
+    },
+  ) {
     this.container = container;
+    this.onSeekToTime = options?.onSeekToTime;
+    this.onProvideLyrics = options?.onProvideLyrics;
     this.renderEmpty();
   }
 
@@ -186,6 +204,25 @@ export class LyricsOverlayController {
   public setCachedSongCount(count: number): void {
     if (this.cachedSongCount === count) return;
     this.cachedSongCount = Math.max(0, count);
+    if (this.renderMode === 'empty') {
+      this.renderEmpty();
+    }
+  }
+
+  /** Indicate whether a song is currently loaded/active so the onboarding welcome stage stays hidden. */
+  public setHasActiveSong(active: boolean): void {
+    if (this.hasActiveSong === active) return;
+    this.hasActiveSong = active;
+    if (this.renderMode === 'empty') {
+      this.renderEmpty();
+    }
+  }
+
+  /** Show or clear an animated loading message in the stage while buffering/recording before lyrics arrive. */
+  public setCaptureLoadingState(message: string | null): void {
+    const normalized = message && message.trim() ? message.trim() : null;
+    if (this.captureLoadingMessage === normalized) return;
+    this.captureLoadingMessage = normalized;
     if (this.renderMode === 'empty') {
       this.renderEmpty();
     }
@@ -210,6 +247,7 @@ export class LyricsOverlayController {
         const line = this.effectiveTrack.lines[i];
         if (node && line) {
           node.words = getDisplayWords(line);
+          node.startSec = line.start;
         }
       }
       this.update(this.lastSongTimeSec);
@@ -342,9 +380,36 @@ export class LyricsOverlayController {
 
     topCueRow.append(breakBadge, standbyRow);
 
-    // Scrolling multi-line Apple Music Sing viewport
+    // Scrollable multi-line Apple Music Sing viewport
     const viewport = document.createElement('div');
+    viewport.dataset['testid'] = 'lyrics-viewport';
+    viewport.dataset['userScrolling'] = 'false';
     viewport.className = 'ams-lyrics-viewport w-full min-w-0';
+
+    const markUserScrolling = (): void => {
+      this.userScrollUntilMs = performance.now() + USER_SCROLL_PAUSE_MS;
+      viewport.dataset['userScrolling'] = 'true';
+      if (this.userScrollResumeTimer !== null) {
+        window.clearTimeout(this.userScrollResumeTimer);
+      }
+      this.userScrollResumeTimer = window.setTimeout(() => {
+        this.userScrollResumeTimer = null;
+        if (performance.now() >= this.userScrollUntilMs - 40) {
+          viewport.dataset['userScrolling'] = 'false';
+          if (this.lastFocusLineIndex >= 0) {
+            this.scrollToFocusLine(this.lastFocusLineIndex, false);
+          }
+        }
+      }, USER_SCROLL_PAUSE_MS + 50);
+    };
+
+    viewport.addEventListener('wheel', markUserScrolling, { passive: true });
+    viewport.addEventListener('touchstart', markUserScrolling, { passive: true });
+    viewport.addEventListener('scroll', () => {
+      if (performance.now() > this.programmaticScrollUntilMs) {
+        markUserScrolling();
+      }
+    }, { passive: true });
 
     const trackEl = document.createElement('div');
     trackEl.className = 'ams-lyrics-track w-full min-w-0';
@@ -358,6 +423,15 @@ export class LyricsOverlayController {
       lineEl.className = 'ams-lyric-line';
       lineEl.dataset['lineIndex'] = String(i);
       lineEl.dataset['lineState'] = 'upcoming';
+
+      const lineIndex = i;
+      lineEl.addEventListener('click', () => {
+        const node = this.lineNodes[lineIndex];
+        if (!node || !this.onSeekToTime) return;
+        this.userScrollUntilMs = 0;
+        viewport.dataset['userScrolling'] = 'false';
+        this.onSeekToTime(Math.max(0, node.startSec));
+      });
 
       const wordsEl = document.createElement('div');
       wordsEl.className =
@@ -408,6 +482,7 @@ export class LyricsOverlayController {
         romanizedEl,
         wordNodes,
         words: displayWords,
+        startSec: line.start,
         lastVisualState: 'upcoming',
       });
     }
@@ -419,7 +494,6 @@ export class LyricsOverlayController {
     this.container.appendChild(wrapper);
 
     this.viewportEl = viewport;
-    this.trackEl = trackEl;
     this.breakBadgeEl = breakBadge;
     this.breakCountdownEl = countdownSpan;
     this.breakFillEl = progressFill;
@@ -500,31 +574,30 @@ export class LyricsOverlayController {
       }
     }
 
-    // Glide the vertical track via CSS transform so focusLineIndex sits at ~34% of viewport
+    // Smoothly scroll focusLineIndex into the focal band unless user is actively scrolling
     this.scrollToFocusLine(snap.focusLineIndex, snapImmediately);
   }
 
   private scrollToFocusLine(focusLineIndex: number, snapImmediately: boolean): void {
     const viewport = this.viewportEl;
-    const track = this.trackEl;
     const targetNode = this.lineNodes[focusLineIndex];
-    if (!viewport || !track || !targetNode) return;
+    if (!viewport || !targetNode) return;
+    if (!snapImmediately && performance.now() < this.userScrollUntilMs) {
+      return;
+    }
 
-    const viewportH = viewport.clientHeight || 244;
+    const viewportH = viewport.clientHeight || 256;
     const anchorY = viewportH * 0.34;
     const lineOffsetTop = targetNode.lineEl.offsetTop;
     const lineHeight = targetNode.lineEl.offsetHeight;
     const targetCenterY = lineHeight > 0 ? lineOffsetTop + lineHeight * 0.5 : focusLineIndex * 58 + 90;
-    const translateY = Math.round(anchorY - targetCenterY);
+    const targetScrollTop = Math.max(0, Math.round(targetCenterY - anchorY));
 
-    if (snapImmediately) {
-      track.style.transition = 'none';
-      track.style.transform = `translate3d(0, ${translateY}px, 0)`;
-      // Force style flush once on track mount so subsequent line glides animate smoothly
-      void track.offsetHeight;
-      track.style.transition = '';
+    this.programmaticScrollUntilMs = performance.now() + (snapImmediately ? 120 : 520);
+    if (typeof viewport.scrollTo === 'function') {
+      viewport.scrollTo({ top: targetScrollTop, behavior: snapImmediately ? 'auto' : 'smooth' });
     } else {
-      track.style.transform = `translate3d(0, ${translateY}px, 0)`;
+      viewport.scrollTop = targetScrollTop;
     }
   }
 
@@ -596,14 +669,13 @@ export class LyricsOverlayController {
     const lines = plain
       .split(/\r?\n/)
       .map((l) => l.trim())
-      .filter(Boolean)
-      .slice(0, 10);
+      .filter(Boolean);
     this.container.innerHTML = `
-      <div class="w-full max-w-2xl px-5 py-4 rounded-2xl stage-glass text-left">
+      <div class="w-full max-w-3xl px-5 py-4 rounded-2xl stage-glass text-left">
         <div class="text-xs uppercase tracking-widest text-amber-300/90 font-semibold mb-2">
-          Unsynced Lyrics · Paste LRC for Word-Sync
+          Plain Lyrics · Auto-syncs to vocals once separated
         </div>
-        <div class="space-y-1.5 text-base sm:text-lg text-zinc-200 max-h-48 overflow-y-auto">
+        <div data-testid="lyrics-viewport" class="ams-lyrics-viewport !h-[210px] space-y-1.5 text-base sm:text-lg text-zinc-200 pr-2">
           ${lines.map((line) => `<p>${escapeHtml(line)}</p>`).join('')}
         </div>
       </div>
@@ -613,11 +685,48 @@ export class LyricsOverlayController {
   private renderEmpty(): void {
     this.renderMode = 'empty';
     this.clearSyncedRefs();
+
+    if (this.captureLoadingMessage) {
+      this.container.innerHTML = `
+        <div data-testid="lyrics-loading-state" class="w-full max-w-2xl text-left select-none py-4">
+          <div class="inline-flex items-center gap-3 px-4 py-2 rounded-full stage-glass border-violet-400/35 text-sm font-semibold text-violet-100">
+            <svg class="w-4 h-4 animate-spin text-violet-300 shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.5" stroke-opacity="0.25"></circle>
+              <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"></path>
+            </svg>
+            <span>${escapeHtml(this.captureLoadingMessage)}</span>
+          </div>
+          <p class="mt-3 text-sm text-zinc-400 leading-relaxed max-w-xl">
+            Synced lyrics will appear automatically as soon as they resolve — or click <span class="text-zinc-200 font-medium">2. Lyrics</span> above to paste your own.
+          </p>
+        </div>
+      `;
+      return;
+    }
+
+    if (this.hasActiveSong) {
+      this.container.innerHTML = `
+        <div data-testid="empty-lyrics-hint" class="w-full max-w-xl text-left select-none py-2">
+          <div class="inline-flex items-center gap-2.5 px-3.5 py-2 rounded-full stage-glass border-white/12 text-xs text-zinc-300">
+            <span>No lyrics found for this track —</span>
+            <button
+              type="button"
+              data-testid="empty-provide-lyrics-btn"
+              class="font-semibold text-violet-300 hover:text-white underline underline-offset-2 transition cursor-pointer"
+            >Provide Lyrics</button>
+          </div>
+        </div>
+      `;
+      const btn = this.container.querySelector<HTMLButtonElement>('[data-testid="empty-provide-lyrics-btn"]');
+      btn?.addEventListener('click', () => this.onProvideLyrics?.());
+      return;
+    }
+
     const cacheHintHtml =
       this.cachedSongCount > 0
         ? `<div data-testid="welcome-cache-hint" class="mt-4 inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-violet-500/15 border border-violet-400/35 text-xs font-medium text-violet-200">
              <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
-             <span>${this.cachedSongCount} ${this.cachedSongCount === 1 ? 'song' : 'songs'} saved in Cache for instant &lt;1s replay</span>
+             <span>${this.cachedSongCount} ${this.cachedSongCount === 1 ? 'song' : 'songs'} saved locally for instant replay</span>
            </div>`
         : '';
 
@@ -627,7 +736,7 @@ export class LyricsOverlayController {
           Paste any YouTube link above to start singing
         </h2>
         <p class="mt-3 text-sm sm:text-base text-zinc-300/85 leading-relaxed max-w-xl">
-          Single-tab audio capture &amp; local browser vocal removal — synced lyrics and melody ribbon appear automatically, saved locally in OPFS for instant replay.
+          Single-tab audio capture &amp; local browser vocal removal — synced lyrics and melody ribbon appear automatically, saved locally for instant replay.
         </p>
         ${cacheHintHtml}
       </div>
@@ -635,8 +744,11 @@ export class LyricsOverlayController {
   }
 
   private clearSyncedRefs(): void {
+    if (this.userScrollResumeTimer !== null) {
+      window.clearTimeout(this.userScrollResumeTimer);
+      this.userScrollResumeTimer = null;
+    }
     this.viewportEl = null;
-    this.trackEl = null;
     this.breakBadgeEl = null;
     this.breakCountdownEl = null;
     this.breakFillEl = null;

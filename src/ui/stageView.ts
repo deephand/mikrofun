@@ -21,12 +21,16 @@ export interface StageDomRefs {
   readonly youtubeForm: HTMLFormElement;
   readonly youtubeInput: HTMLInputElement;
   readonly openLyricsBtn: HTMLButtonElement;
+  readonly trackLyricsPillLabel: HTMLElement;
   readonly openCacheBtn: HTMLButtonElement;
   readonly cacheCountBadge: HTMLElement;
+  readonly settingsOpenCacheBtn: HTMLButtonElement;
+  readonly settingsCacheCount: HTMLElement;
   readonly settingsBtn: HTMLButtonElement;
   readonly settingsMenu: HTMLElement;
 
   readonly liveStatusPill: HTMLElement;
+  readonly liveStatusSpinner: SVGSVGElement;
   readonly liveStatusDot: HTMLElement;
   readonly liveStatusText: HTMLElement;
 
@@ -50,9 +54,12 @@ export interface StageDomRefs {
   readonly scoreBreakdownEl: HTMLElement;
 
   readonly captureHud: HTMLElement;
+  readonly captureSpinner: SVGSVGElement;
   readonly captureDot: HTMLElement;
   readonly captureMessageEl: HTMLElement;
   readonly captureStepEls: readonly HTMLElement[];
+  readonly captureStep2Btn: HTMLButtonElement;
+  readonly captureStep2Label: HTMLElement;
   readonly captureProgressFill: HTMLElement;
   readonly captureStatsEl: HTMLElement;
   readonly captureModelBadge: HTMLElement;
@@ -103,17 +110,22 @@ export interface StageDomRefs {
 /** Mount the dark-cinema stage markup inside `root` and resolve typed element references. */
 export function mountStageView(root: HTMLElement): StageDomRefs {
   root.innerHTML = buildFullStageMarkup();
+  const captureStep2Btn = requireElement<HTMLButtonElement>(root, '[data-testid="capture-step-2"]');
 
   return {
     youtubeForm: requireElement<HTMLFormElement>(root, '[data-testid="youtube-form"]'),
     youtubeInput: requireElement<HTMLInputElement>(root, '[data-testid="youtube-url-input"]'),
     openLyricsBtn: requireElement<HTMLButtonElement>(root, '[data-testid="open-lyrics-modal"]'),
+    trackLyricsPillLabel: requireElement<HTMLElement>(root, '[data-testid="track-lyrics-pill-label"]'),
     openCacheBtn: requireElement<HTMLButtonElement>(root, '[data-testid="open-cache-modal"]'),
     cacheCountBadge: requireElement<HTMLElement>(root, '[data-testid="cache-count-badge"]'),
+    settingsOpenCacheBtn: requireElement<HTMLButtonElement>(root, '[data-testid="settings-open-cache-btn"]'),
+    settingsCacheCount: requireElement<HTMLElement>(root, '[data-testid="settings-cache-count"]'),
     settingsBtn: requireElement<HTMLButtonElement>(root, '[data-testid="settings-btn"]'),
     settingsMenu: requireElement<HTMLElement>(root, '[data-testid="settings-menu"]'),
 
     liveStatusPill: requireElement<HTMLElement>(root, '[data-testid="live-status-pill"]'),
+    liveStatusSpinner: requireElement<SVGSVGElement>(root, '[data-testid="live-status-spinner"]'),
     liveStatusDot: requireElement<HTMLElement>(root, '[data-testid="live-status-dot"]'),
     liveStatusText: requireElement<HTMLElement>(root, '[data-testid="live-status-text"]'),
 
@@ -137,15 +149,18 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     scoreBreakdownEl: requireElement<HTMLElement>(root, '[data-testid="score-breakdown"]'),
 
     captureHud: requireElement<HTMLElement>(root, '[data-testid="capture-hud"]'),
+    captureSpinner: requireElement<SVGSVGElement>(root, '[data-testid="capture-spinner"]'),
     captureDot: requireElement<HTMLElement>(root, '[data-testid="capture-dot"]'),
     captureMessageEl: requireElement<HTMLElement>(root, '[data-testid="capture-message"]'),
     captureStepEls: [
       requireElement<HTMLElement>(root, '[data-testid="capture-step-1"]'),
-      requireElement<HTMLElement>(root, '[data-testid="capture-step-2"]'),
+      captureStep2Btn,
       requireElement<HTMLElement>(root, '[data-testid="capture-step-3"]'),
       requireElement<HTMLElement>(root, '[data-testid="capture-step-4"]'),
       requireElement<HTMLElement>(root, '[data-testid="capture-step-5"]'),
     ],
+    captureStep2Btn,
+    captureStep2Label: requireElement<HTMLElement>(root, '[data-testid="capture-step-2-label"]'),
     captureProgressFill: requireElement<HTMLElement>(root, '[data-testid="capture-progress-fill"]'),
     captureStatsEl: requireElement<HTMLElement>(root, '[data-testid="capture-stats"]'),
     captureModelBadge: requireElement<HTMLElement>(root, '[data-testid="capture-model-badge"]'),
@@ -194,6 +209,14 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
   };
 }
 
+/** Update the Track Card's clickable Lyrics pill (`Lyrics` / `Lyrics ✓`, swapping to `Provide Lyrics` on hover). */
+export function updateTrackLyricsPill(refs: StageDomRefs, hasLyrics: boolean): void {
+  refs.trackLyricsPillLabel.textContent = hasLyrics ? 'Lyrics ✓' : 'Lyrics';
+  refs.openLyricsBtn.className = hasLyrics
+    ? 'group inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 hover:bg-violet-500/30 hover:border-violet-300/70 text-xs font-semibold text-emerald-200 hover:text-white transition cursor-pointer'
+    : 'group inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-white/15 bg-white/8 hover:bg-violet-500/30 hover:border-violet-300/70 text-xs font-semibold text-zinc-200 hover:text-white transition cursor-pointer';
+}
+
 /** Update the top-right Live Score (0-10,000), Circular SVG Accuracy Ring, Streak & S/A/B/C/D Rank HUD. */
 export function updateScoreHud(refs: StageDomRefs, score: SessionScoreState): void {
   refs.scoreTotalEl.textContent = score.totalScore.toLocaleString('en-US');
@@ -222,11 +245,17 @@ export function updateScoreHud(refs: StageDomRefs, score: SessionScoreState): vo
 export function updateLiveStatusPill(refs: StageDomRefs, state: LiveStatusPillState): void {
   const toneStyles = pillToneClasses(state.tone);
   refs.liveStatusPill.className = `inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs font-semibold max-w-full min-w-0 transition-colors duration-200 ${toneStyles.pill}`;
-  refs.liveStatusDot.className = `w-2 h-2 rounded-full shrink-0 ${toneStyles.dot} ${state.pulse ? 'animate-pulse' : ''}`;
+  if (state.spinning) {
+    refs.liveStatusSpinner.setAttribute('class', `w-3.5 h-3.5 animate-spin shrink-0 ${toneStyles.spinner}`);
+    refs.liveStatusDot.className = 'hidden';
+  } else {
+    refs.liveStatusSpinner.setAttribute('class', 'hidden');
+    refs.liveStatusDot.className = `w-2 h-2 rounded-full shrink-0 ${toneStyles.dot} ${state.pulse ? 'animate-pulse' : ''}`;
+  }
   refs.liveStatusText.textContent = state.label;
 }
 
-/** Update the inline pitch cue badge inside the hugging Editorial Pitch Ribbon card. */
+/** Update the inline pitch cue badge inside the Melody Ribbon card. */
 export function updatePitchCueBadge(refs: StageDomRefs, cue: PitchCueState): void {
   const toneStyles = pillToneClasses(cue.tone);
   refs.pitchCueBadge.className = `inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-xs font-semibold tabular-nums transition-colors duration-150 ${toneStyles.pill}`;
@@ -245,8 +274,14 @@ export function updateCaptureHud(refs: StageDomRefs, snap: CaptureFlowSnapshot):
   refs.captureMessageEl.textContent = vm.message;
   refs.captureStatsEl.textContent = vm.statsText;
 
-  const dotClasses = pillToneClasses(vm.indicatorTone).dot;
-  refs.captureDot.className = `w-2.5 h-2.5 rounded-full shrink-0 ${dotClasses} ${vm.indicatorPulse ? 'animate-pulse' : ''}`;
+  const toneStyles = pillToneClasses(vm.indicatorTone);
+  if (vm.spinning) {
+    refs.captureSpinner.setAttribute('class', `w-4 h-4 animate-spin shrink-0 ${toneStyles.spinner}`);
+    refs.captureDot.className = 'hidden';
+  } else {
+    refs.captureSpinner.setAttribute('class', 'hidden');
+    refs.captureDot.className = `w-2.5 h-2.5 rounded-full shrink-0 ${toneStyles.dot} ${vm.indicatorPulse ? 'animate-pulse' : ''}`;
+  }
 
   refs.captureProgressFill.style.width = `${vm.progressPercent}%`;
   refs.captureProgressFill.className = vm.indeterminate
@@ -261,13 +296,30 @@ export function updateCaptureHud(refs: StageDomRefs, snap: CaptureFlowSnapshot):
     if (!stepVm || !stepEl) continue;
 
     stepEl.dataset['stepState'] = stepVm.state;
-    stepEl.textContent = stepVm.state === 'done' ? `✓ ${stepVm.label}` : stepVm.label;
+    const labelText = stepVm.state === 'done' ? `✓ ${stepVm.label}` : stepVm.label;
+
+    if (stepVm.step === 2) {
+      // Preserve the hover-swap span ("Provide Lyrics") inside the interactive 2. Lyrics button
+      refs.captureStep2Label.textContent = labelText;
+      const interactiveBase =
+        'group px-2.5 py-0.5 rounded-full border transition cursor-pointer hover:border-violet-300/80 hover:bg-violet-500/35 hover:text-white';
+      if (stepVm.state === 'done') {
+        stepEl.className = `${interactiveBase} border-emerald-400/40 bg-emerald-500/15 text-emerald-200 font-semibold`;
+      } else if (stepVm.state === 'active') {
+        stepEl.className = `${interactiveBase} border-violet-400/65 bg-violet-500/25 text-white font-bold`;
+      } else {
+        stepEl.className = `${interactiveBase} border-white/10 bg-white/5 text-zinc-400 font-medium`;
+      }
+      continue;
+    }
+
+    stepEl.textContent = labelText;
     if (stepVm.state === 'done') {
       stepEl.className =
         'px-2.5 py-0.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 text-emerald-200 font-semibold';
     } else if (stepVm.state === 'active') {
       stepEl.className =
-        stepVm.step === 2
+        stepVm.step === 1
           ? 'px-2.5 py-0.5 rounded-full border border-amber-400/60 bg-amber-500/25 text-amber-100 font-bold'
           : 'px-2.5 py-0.5 rounded-full border border-violet-400/65 bg-violet-500/25 text-white font-bold';
     } else {
@@ -334,37 +386,47 @@ export function setSignedMsText(el: HTMLElement, ms: number): void {
   el.textContent = formatSignedMs(ms);
 }
 
-function pillToneClasses(tone: LiveStatusTone): { readonly pill: string; readonly dot: string } {
+function pillToneClasses(tone: LiveStatusTone): {
+  readonly pill: string;
+  readonly dot: string;
+  readonly spinner: string;
+} {
   switch (tone) {
     case 'emerald':
       return {
         pill: 'bg-emerald-500/15 border-emerald-400/40 text-emerald-100',
         dot: 'bg-emerald-400',
+        spinner: 'text-emerald-300',
       };
     case 'amber':
       return {
         pill: 'bg-amber-500/15 border-amber-400/45 text-amber-100',
         dot: 'bg-amber-400',
+        spinner: 'text-amber-300',
       };
     case 'violet':
       return {
         pill: 'bg-violet-500/15 border-violet-400/45 text-violet-100',
         dot: 'bg-violet-400',
+        spinner: 'text-violet-300',
       };
     case 'sky':
       return {
         pill: 'bg-sky-500/15 border-sky-400/45 text-sky-100',
         dot: 'bg-sky-400',
+        spinner: 'text-sky-300',
       };
     case 'rose':
       return {
         pill: 'bg-rose-500/15 border-rose-400/45 text-rose-100',
         dot: 'bg-rose-400',
+        spinner: 'text-rose-300',
       };
     case 'zinc':
       return {
         pill: 'bg-zinc-900/90 border-white/15 text-zinc-300',
         dot: 'bg-zinc-400',
+        spinner: 'text-zinc-300',
       };
   }
 }

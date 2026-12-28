@@ -17,7 +17,7 @@ import {
   parseLrc,
   parseLyricsfileYaml,
 } from './lrcParser';
-import { cleanYouTubeTitle, stringSimilarity } from './titleCleaner';
+import { cleanYouTubeTitle, foldToAscii, stringSimilarity } from './titleCleaner';
 
 const LRCLIB_BASE_URL = 'https://lrclib.net';
 const SPONSORBLOCK_BASE_URL = 'https://sponsor.ajay.app';
@@ -151,7 +151,13 @@ export function scoreLrclibCandidate(
   const recArtist = record.artistName ?? '';
   const recAlbum = record.albumName ?? '';
 
-  const titleSim = stringSimilarity(title, recTitle);
+  const directTitleSim = stringSimilarity(title, recTitle);
+  const titleSim = artist
+    ? directTitleSim
+    : Math.max(
+        directTitleSim,
+        recArtist ? stringSimilarity(title, `${recArtist} ${recTitle}`) : 0,
+      );
   const artistSim = artist ? stringSimilarity(artist, recArtist) : 0.5;
   let score = 0.5 * titleSim + 0.3 * artistSim;
 
@@ -185,6 +191,66 @@ export function scoreLrclibCandidate(
   }
 
   return Math.round(score * 100000) / 100000;
+}
+
+function normalizeSearchQuery(text: string): string {
+  return text.replace(/[-–—]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+async function searchLrclibCandidates(
+  endpoint: '/api/v2/search' | '/api/search',
+  artist: string,
+  title: string,
+  fetchFn: FetchLike,
+): Promise<{ candidates: LrclibCandidateRecord[]; titleOnlyFallback: boolean }> {
+  const structured =
+    (await lrclibGetJson<LrclibCandidateRecord[]>(
+      endpoint,
+      { track_name: title || undefined, artist_name: artist || undefined },
+      fetchFn,
+    )) ?? [];
+  if (structured.length > 0) {
+    return { candidates: structured, titleOnlyFallback: !artist };
+  }
+
+  const normTitle = normalizeSearchQuery(title);
+  const normCombined = normalizeSearchQuery(`${artist} ${title}`);
+  const foldedCombined = foldToAscii(normCombined);
+  const foldedTitle = foldToAscii(normTitle);
+
+  const attempts: Array<{ q: string; titleOnly: boolean }> = [];
+  const seen = new Set<string>();
+  const addAttempt = (q: string, titleOnly: boolean): void => {
+    const trimmed = q.trim();
+    if (!trimmed || seen.has(trimmed)) {
+      return;
+    }
+    seen.add(trimmed);
+    attempts.push({ q: trimmed, titleOnly });
+  };
+
+  if (artist && title) {
+    addAttempt(normCombined, false);
+  }
+  if (normTitle) {
+    addAttempt(normTitle, true);
+  }
+  if (artist && title && foldedCombined) {
+    addAttempt(foldedCombined, false);
+  }
+  if (foldedTitle) {
+    addAttempt(foldedTitle, true);
+  }
+
+  for (const attempt of attempts) {
+    const hits =
+      (await lrclibGetJson<LrclibCandidateRecord[]>(endpoint, { q: attempt.q }, fetchFn)) ?? [];
+    if (hits.length > 0) {
+      return { candidates: hits, titleOnlyFallback: attempt.titleOnly };
+    }
+  }
+
+  return { candidates: [], titleOnlyFallback: false };
 }
 
 async function lrclibGetJson<T>(
@@ -281,25 +347,18 @@ export async function lookupLyrics(
   // 2. Fallback to lightweight `/api/v2/search` + `/api/get/{id}`
   if (!record && (artist || title)) {
     try {
-      let candidates =
-        (await lrclibGetJson<LrclibCandidateRecord[]>(
-          '/api/v2/search',
-          { track_name: title || undefined, artist_name: artist || undefined },
-          fetchFn,
-        )) ?? [];
-      if (candidates.length === 0) {
-        candidates =
-          (await lrclibGetJson<LrclibCandidateRecord[]>(
-            '/api/v2/search',
-            { q: `${artist} ${title}`.trim() },
-            fetchFn,
-          )) ?? [];
-      }
+      const { candidates, titleOnlyFallback } = await searchLrclibCandidates(
+        '/api/v2/search',
+        artist,
+        title,
+        fetchFn,
+      );
       if (candidates.length > 0) {
+        const scoringArtist = titleOnlyFallback ? '' : artist;
         const ranked = [...candidates].sort(
           (a, b) =>
-            scoreLrclibCandidate(b, artist, title, req.durationSec) -
-            scoreLrclibCandidate(a, artist, title, req.durationSec),
+            scoreLrclibCandidate(b, scoringArtist, title, req.durationSec) -
+            scoreLrclibCandidate(a, scoringArtist, title, req.durationSec),
         );
         const topId = ranked[0]?.id;
         if (topId !== undefined) {
@@ -322,25 +381,18 @@ export async function lookupLyrics(
   // 3. Fallback to `/api/search` (v1)
   if (!record && !exactUnsyncedFallback && (artist || title)) {
     try {
-      let candidates =
-        (await lrclibGetJson<LrclibCandidateRecord[]>(
-          '/api/search',
-          { track_name: title || undefined, artist_name: artist || undefined },
-          fetchFn,
-        )) ?? [];
-      if (candidates.length === 0) {
-        candidates =
-          (await lrclibGetJson<LrclibCandidateRecord[]>(
-            '/api/search',
-            { q: `${artist} ${title}`.trim() },
-            fetchFn,
-          )) ?? [];
-      }
+      const { candidates, titleOnlyFallback } = await searchLrclibCandidates(
+        '/api/search',
+        artist,
+        title,
+        fetchFn,
+      );
       if (candidates.length > 0) {
+        const scoringArtist = titleOnlyFallback ? '' : artist;
         const ranked = [...candidates].sort(
           (a, b) =>
-            scoreLrclibCandidate(b, artist, title, req.durationSec) -
-            scoreLrclibCandidate(a, artist, title, req.durationSec),
+            scoreLrclibCandidate(b, scoringArtist, title, req.durationSec) -
+            scoreLrclibCandidate(a, scoringArtist, title, req.durationSec),
         );
         record = ranked[0] ?? null;
         if (record) {

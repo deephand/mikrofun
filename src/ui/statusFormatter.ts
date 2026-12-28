@@ -2,6 +2,9 @@
  * Pure status formatting and view-model derivation for MikroFun's 5-step Capture/Loading HUD,
  * always-visible Live Status Pill, circular Accuracy Ring, and inline Pitch Cue readout.
  *
+ * Step order reflects true runtime execution:
+ *   1. AI Model -> 2. Lyrics -> 3. Capture -> 4. Separate -> 5. Sync / Live
+ *
  * Kept strictly DOM-free so both runtime views (`stageView.ts`, `captureFlow.ts`,
  * `appController.ts`) and Vitest unit tests share one canonical source of truth.
  */
@@ -22,7 +25,7 @@ export type CaptureStageStep = 1 | 2 | 3 | 4 | 5;
 /** Visual state for each step badge inside the 5-step Capture/Loading HUD pipeline. */
 export type PipelineStepState = 'pending' | 'active' | 'done';
 
-/** Semantic visual tone shared by status pills, dots, pitch cues, and HUD badges. */
+/** Semantic visual tone shared by status pills, dots, spinners, pitch cues, and HUD badges. */
 export type LiveStatusTone = 'amber' | 'emerald' | 'violet' | 'sky' | 'rose' | 'zinc';
 
 /** Minimal snapshot fields needed by pure HUD and status pill formatters. */
@@ -41,6 +44,8 @@ export interface CaptureStatusViewInput {
   readonly stageStep?: CaptureStageStep;
   readonly modelReady?: boolean;
   readonly lyricsReady?: boolean;
+  /** True while single-tab YouTube recording is still actively capturing audio (prevents premature ✓ on 3. Capture). */
+  readonly isRecording?: boolean;
   readonly totalDurationSec?: number;
   readonly ytRecordingStatus?: YouTubePlaybackStatus;
   readonly advancedSeparation?: boolean;
@@ -52,6 +57,7 @@ export interface PipelineStepFlags {
   readonly modelReady?: boolean;
   readonly lyricsReady?: boolean;
   readonly isModelLoading?: boolean;
+  readonly isRecording?: boolean;
 }
 
 /** Single step item rendered inside the 5-step Capture/Loading HUD indicator. */
@@ -74,6 +80,7 @@ export interface CaptureHudViewModel {
   readonly modelBadgeTone: 'amber' | 'emerald' | 'sky';
   readonly indicatorTone: LiveStatusTone;
   readonly indicatorPulse: boolean;
+  readonly spinning: boolean;
 }
 
 /** Background model preload status surfaced quietly before any YouTube URL is entered. */
@@ -90,6 +97,7 @@ export interface LiveStatusPillInput {
   readonly isPlaying: boolean;
   readonly isLoadingTrack: boolean;
   readonly hasStartedPlayback: boolean;
+  readonly hasLoadedTrack?: boolean;
   readonly ytStatus: YouTubePlaybackStatus;
   readonly backgroundModel?: BackgroundModelStatus | null;
 }
@@ -99,17 +107,18 @@ export interface LiveStatusPillState {
   readonly label: string;
   readonly tone: LiveStatusTone;
   readonly pulse: boolean;
+  readonly spinning: boolean;
 }
 
-/** Compact inline pitch cue displayed next to the hugging Editorial pitch ribbon. */
+/** Compact inline pitch cue displayed next to the Melody Ribbon. */
 export interface PitchCueState {
   readonly label: string;
   readonly tone: LiveStatusTone;
 }
 
 const PIPELINE_STEP_LABELS: readonly { readonly step: CaptureStageStep; readonly label: string }[] = [
-  { step: 1, label: '1. Lyrics' },
-  { step: 2, label: '2. AI Model' },
+  { step: 1, label: '1. AI Model' },
+  { step: 2, label: '2. Lyrics' },
   { step: 3, label: '3. Capture' },
   { step: 4, label: '4. Separate' },
   { step: 5, label: '5. Sync / Live' },
@@ -131,7 +140,7 @@ export function formatExecutionProvider(provider: 'webgpu' | 'wasm' | 'dsp'): st
     case 'wasm':
       return 'WASM';
     case 'dsp':
-      return 'Mid/Side DSP';
+      return 'Fast Mode';
   }
 }
 
@@ -146,7 +155,7 @@ export function resolveCaptureStageStep(
   }
   switch (status) {
     case 'loading-model':
-      return 2;
+      return 1;
     case 'requesting-tab':
       return 3;
     case 'buffering-initial':
@@ -162,8 +171,11 @@ export function resolveCaptureStageStep(
 }
 
 /**
- * Compute `done` / `active` / `pending` states for all 5 pipeline steps.
- * Supports background-preloaded Step 2 (`modelReady: true`) and parallel Step 1 + Step 3 execution.
+ * Compute `done` / `active` / `pending` states for all 5 pipeline steps:
+ *   1. AI Model -> 2. Lyrics -> 3. Capture -> 4. Separate -> 5. Sync / Live
+ *
+ * Supports background-preloaded Step 1 (`modelReady: true`), parallel Step 2 + Step 3,
+ * and keeps Step 3 (`3. Capture`) active (never prematurely ✓ done) while `isRecording` is true.
  */
 export function buildPipelineSteps(
   activeStep: CaptureStageStep,
@@ -173,14 +185,16 @@ export function buildPipelineSteps(
     let state: PipelineStepState =
       step < activeStep ? 'done' : step === activeStep ? 'active' : 'pending';
 
-    if (step === 1 && flags?.lyricsReady !== undefined) {
-      state = flags.lyricsReady ? 'done' : 'active';
-    } else if (step === 2) {
+    if (step === 1) {
       if (flags?.modelReady === true) {
         state = 'done';
       } else if (flags?.isModelLoading === true || flags?.modelReady === false) {
         state = 'active';
       }
+    } else if (step === 2 && flags?.lyricsReady !== undefined) {
+      state = flags.lyricsReady ? 'done' : 'active';
+    } else if (step === 3 && flags?.isRecording === true) {
+      state = 'active';
     }
 
     return { step, label, state };
@@ -224,6 +238,7 @@ export function describeCaptureFlowMessage(params: {
   readonly pendingChunks?: number;
   readonly stageStep?: CaptureStageStep;
   readonly modelProgress?: ModelLoadProgress;
+  readonly isRecording?: boolean;
   readonly totalDurationSec?: number;
   readonly ytRecordingStatus?: YouTubePlaybackStatus;
   readonly errorMessage?: string;
@@ -237,7 +252,7 @@ export function describeCaptureFlowMessage(params: {
     case 'loading-model':
       return params.modelProgress?.message || 'Loading vocal-removal AI model…';
     case 'requesting-tab':
-      return step === 1
+      return step === 2
         ? 'Fetching YouTube metadata & synced lyrics…'
         : 'Click Share on this MikroFun tab (keep "Also share tab audio" checked)…';
     case 'buffering-initial': {
@@ -251,16 +266,20 @@ export function describeCaptureFlowMessage(params: {
         const queued = params.pendingChunks ?? 0;
         return `Separating vocals · ${params.separatedSec.toFixed(1)}s separated · ${queued} queued (${params.capturedSec.toFixed(1)}s / ${params.targetInitialBufferSec.toFixed(1)}s)`;
       }
-      return `YouTube playing · Capturing tab audio (${params.capturedSec.toFixed(1)}s / ${params.targetInitialBufferSec.toFixed(1)}s)`;
+      return `Buffering YouTube audio (${params.capturedSec.toFixed(1)}s / ${params.targetInitialBufferSec.toFixed(1)}s)…`;
     }
     case 'streaming':
-      if (params.totalDurationSec !== undefined && params.totalDurationSec > 0 && params.bufferAheadSec <= 0.05) {
+      if (
+        (params.isRecording || params.bufferAheadSec <= 0.05) &&
+        params.totalDurationSec !== undefined &&
+        params.totalDurationSec > 0
+      ) {
         return `Recording YouTube · ${formatTime(params.capturedSec)} / ${formatTime(params.totalDurationSec)} · Separating Vocals…`;
       }
       return `YouTube playing · Live karaoke (${params.separatedSec.toFixed(1)}s separated · ${params.bufferAheadSec.toFixed(1)}s ahead)`;
     case 'paused':
       if (params.ytRecordingStatus === 'buffering' || params.ytRecordingStatus === 'loading') {
-        return 'YouTube buffering — recording paused cleanly (zero silent gaps)…';
+        return 'Buffering YouTube audio — recording starts automatically…';
       }
       if (params.ytRecordingStatus === 'paused') {
         return 'YouTube paused — recording held (zero silent gaps)';
@@ -283,6 +302,7 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
     ...(snap.modelReady !== undefined ? { modelReady: snap.modelReady } : {}),
     ...(snap.lyricsReady !== undefined ? { lyricsReady: snap.lyricsReady } : {}),
     ...(snap.status === 'loading-model' ? { isModelLoading: true } : {}),
+    ...(snap.isRecording !== undefined ? { isRecording: snap.isRecording } : {}),
   });
 
   if (!snap.active) {
@@ -294,10 +314,11 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
       statsText: '',
       progressPercent: 0,
       indeterminate: false,
-      modelBadgeText: 'Preview DSP · Mid/Side',
+      modelBadgeText: 'Fast Mode',
       modelBadgeTone: 'amber',
       indicatorTone: 'zinc',
       indicatorPulse: false,
+      spinning: false,
     };
   }
 
@@ -312,6 +333,7 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
       pendingChunks: snap.pendingChunks,
       stageStep,
       ...(snap.modelProgress ? { modelProgress: snap.modelProgress } : {}),
+      ...(snap.isRecording !== undefined ? { isRecording: snap.isRecording } : {}),
       ...(snap.totalDurationSec !== undefined ? { totalDurationSec: snap.totalDurationSec } : {}),
       ...(snap.ytRecordingStatus !== undefined ? { ytRecordingStatus: snap.ytRecordingStatus } : {}),
       ...(snap.errorMessage ? { errorMessage: snap.errorMessage } : {}),
@@ -321,13 +343,15 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
   let indeterminate = false;
   let statsText =
     snap.totalDurationSec !== undefined && snap.totalDurationSec > 0
-      ? `Recorded ${formatTime(snap.capturedSec)} / ${formatTime(snap.totalDurationSec)} · Separated ${snap.separatedSec.toFixed(1)}s · Queue ${snap.pendingChunks}`
-      : `Captured ${snap.capturedSec.toFixed(1)}s · Separated ${snap.separatedSec.toFixed(1)}s · Ahead ${snap.bufferAheadSec.toFixed(1)}s · Queue ${snap.pendingChunks}`;
+      ? `Recorded ${formatTime(snap.capturedSec)} / ${formatTime(snap.totalDurationSec)} · Separated ${snap.separatedSec.toFixed(1)}s`
+      : `Captured ${snap.capturedSec.toFixed(1)}s · Separated ${snap.separatedSec.toFixed(1)}s`;
   let indicatorTone: LiveStatusTone = 'violet';
   let indicatorPulse = true;
+  let spinning = true;
 
   if (snap.status === 'loading-model') {
     indicatorTone = 'amber';
+    spinning = true;
     const mp = snap.modelProgress;
     if (mp) {
       statsText = formatModelLoadStats(mp);
@@ -336,7 +360,7 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
           progressPercent = Math.max(2, Math.min(100, Math.round(mp.percent)));
           indeterminate = false;
         } else {
-          progressPercent = 45;
+          progressPercent = 100;
           indeterminate = true;
         }
       } else if (mp.phase === 'compiling') {
@@ -345,82 +369,93 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
       } else {
         progressPercent = 100;
         indeterminate = false;
+        spinning = false;
       }
     } else {
-      progressPercent = 20;
+      progressPercent = 100;
       indeterminate = true;
-      statsText = 'Preparing separation engine…';
+      statsText = 'Preparing vocal removal…';
     }
   } else if (snap.status === 'requesting-tab') {
-    indicatorTone = stageStep === 1 ? 'sky' : 'amber';
-    progressPercent = stageStep === 1 ? 25 : 18;
+    indicatorTone = stageStep === 2 ? 'sky' : 'amber';
+    progressPercent = 100;
     indeterminate = true;
+    spinning = true;
     statsText =
-      stageStep === 1
-        ? 'Looking up YouTube title, SponsorBlock intro & synced lyrics…'
+      stageStep === 2
+        ? 'Looking up song title & synced lyrics…'
         : 'Confirm tab audio share on this MikroFun tab (speakers auto-muted during capture)…';
   } else if (snap.status === 'buffering-initial') {
     indicatorTone = stageStep === 4 ? 'sky' : 'violet';
-    const denom =
-      snap.totalDurationSec !== undefined && snap.totalDurationSec > 0
-        ? snap.totalDurationSec
-        : Math.max(1, snap.targetInitialBufferSec);
+    spinning = true;
+    const hasDuration = snap.totalDurationSec !== undefined && snap.totalDurationSec > 0;
+    const denom = hasDuration ? (snap.totalDurationSec ?? 1) : Math.max(1, snap.targetInitialBufferSec);
     const fillSec = Math.max(snap.capturedSec, snap.separatedSec);
-    progressPercent = Math.max(4, Math.min(100, Math.round((fillSec / denom) * 100)));
-    indeterminate = false;
+    if (fillSec < 0.25) {
+      progressPercent = 100;
+      indeterminate = true;
+    } else {
+      progressPercent = Math.max(4, Math.min(100, Math.round((fillSec / denom) * 100)));
+      indeterminate = false;
+    }
   } else if (snap.status === 'streaming') {
-    indicatorTone = 'emerald';
-    if (snap.totalDurationSec !== undefined && snap.totalDurationSec > 0 && snap.bufferAheadSec <= 0.05) {
+    indicatorTone = snap.isRecording ? 'sky' : 'emerald';
+    spinning = Boolean(snap.isRecording || snap.pendingChunks > 0);
+    if (
+      (snap.isRecording || snap.bufferAheadSec <= 0.05) &&
+      snap.totalDurationSec !== undefined &&
+      snap.totalDurationSec > 0
+    ) {
       progressPercent = Math.max(
         4,
         Math.min(100, Math.round((snap.capturedSec / snap.totalDurationSec) * 100)),
       );
+      indeterminate = snap.capturedSec < 0.25;
     } else {
       progressPercent = 100;
+      indeterminate = false;
     }
-    indeterminate = false;
   } else if (snap.status === 'error') {
     indicatorTone = 'rose';
     indicatorPulse = false;
+    spinning = false;
     progressPercent = 100;
     indeterminate = false;
     statsText = snap.errorMessage || 'Capture stopped due to an error.';
   } else if (snap.status === 'paused') {
     const isBuffering =
       snap.ytRecordingStatus === 'buffering' || snap.ytRecordingStatus === 'loading';
-    indicatorTone = isBuffering ? 'amber' : 'amber';
+    indicatorTone = 'amber';
     indicatorPulse = isBuffering;
-    const denom =
-      snap.totalDurationSec !== undefined && snap.totalDurationSec > 0
-        ? snap.totalDurationSec
-        : Math.max(1, snap.targetInitialBufferSec);
-    progressPercent =
-      snap.capturedSec > 0
-        ? Math.max(4, Math.min(100, Math.round((snap.capturedSec / denom) * 100)))
-        : 12;
-    indeterminate = isBuffering && snap.capturedSec === 0;
+    spinning = isBuffering;
+    const hasDuration = snap.totalDurationSec !== undefined && snap.totalDurationSec > 0;
+    const denom = hasDuration ? (snap.totalDurationSec ?? 1) : Math.max(1, snap.targetInitialBufferSec);
+    if (isBuffering && snap.capturedSec < 0.25) {
+      progressPercent = 100;
+      indeterminate = true;
+    } else {
+      progressPercent =
+        snap.capturedSec > 0
+          ? Math.max(4, Math.min(100, Math.round((snap.capturedSec / denom) * 100)))
+          : 100;
+      indeterminate = isBuffering;
+    }
   }
 
   const provider = snap.modelProgress?.executionProvider;
-  const advPrefix = snap.advancedSeparation ? 'Advanced · ' : '';
   let modelBadgeText: string;
   let modelBadgeTone: 'amber' | 'emerald' | 'sky';
   if (snap.isPreviewDsp || provider === 'dsp') {
-    modelBadgeText = snap.advancedSeparation
-      ? 'Advanced Mode · Preview DSP'
-      : 'Preview DSP · Mid/Side';
+    modelBadgeText = 'Fast Mode';
     modelBadgeTone = 'amber';
   } else if (provider === 'wasm') {
-    modelBadgeText = `${advPrefix}${snap.modelId} · WASM`;
+    modelBadgeText = 'Advanced AI';
     modelBadgeTone = 'sky';
-  } else if (provider === 'webgpu') {
-    modelBadgeText = `${advPrefix}${snap.modelId} · WebGPU`;
-    modelBadgeTone = 'emerald';
   } else if (snap.status === 'loading-model') {
-    modelBadgeText = `${advPrefix}${snap.modelId} · Loading`;
+    modelBadgeText = 'Advanced AI · Loading';
     modelBadgeTone = 'amber';
   } else {
-    modelBadgeText = `${advPrefix}${snap.modelId} (WebGPU)`;
+    modelBadgeText = 'Advanced AI';
     modelBadgeTone = 'emerald';
   }
 
@@ -436,6 +471,7 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
     modelBadgeTone,
     indicatorTone,
     indicatorPulse,
+    spinning,
   };
 }
 
@@ -456,11 +492,11 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
             mp.executionProvider === 'webgpu'
               ? 'Compiling WebGPU…'
               : mp.executionProvider === 'wasm'
-                ? 'Compiling WASM…'
+                ? 'Preparing AI Model…'
                 : mp.executionProvider === 'dsp'
-                  ? 'Preparing Preview DSP…'
+                  ? 'Preparing Fast Mode…'
                   : 'Compiling AI Model…';
-          return { label: compileLabel, tone: 'amber', pulse: true };
+          return { label: compileLabel, tone: 'amber', pulse: true, spinning: true };
         }
         if (mp?.phase === 'downloading') {
           if (mp.percent !== undefined) {
@@ -468,6 +504,7 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
               label: `Loading AI Model · ${Math.max(0, Math.min(100, Math.round(mp.percent)))}%`,
               tone: 'amber',
               pulse: true,
+              spinning: true,
             };
           }
           if (mp.loadedBytes > 0) {
@@ -475,19 +512,20 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
               label: `Loading AI Model · ${formatMegabytes(mp.loadedBytes)} MB`,
               tone: 'amber',
               pulse: true,
+              spinning: true,
             };
           }
-          return { label: 'Loading AI Model…', tone: 'amber', pulse: true };
+          return { label: 'Loading AI Model…', tone: 'amber', pulse: true, spinning: true };
         }
         if (mp?.phase === 'ready') {
-          return { label: 'AI Model Ready', tone: 'emerald', pulse: false };
+          return { label: 'AI Model Ready', tone: 'emerald', pulse: false, spinning: false };
         }
-        return { label: 'Loading AI Model…', tone: 'amber', pulse: true };
+        return { label: 'Loading AI Model…', tone: 'amber', pulse: true, spinning: true };
       }
       case 'requesting-tab':
-        return step === 1
-          ? { label: 'Fetching Lyrics & Metadata…', tone: 'sky', pulse: true }
-          : { label: 'Confirm Tab Share…', tone: 'amber', pulse: true };
+        return step === 2
+          ? { label: 'Fetching Lyrics & Metadata…', tone: 'sky', pulse: true, spinning: true }
+          : { label: 'Confirm Tab Share…', tone: 'amber', pulse: true, spinning: true };
       case 'buffering-initial':
         if (capture.totalDurationSec !== undefined && capture.totalDurationSec > 0) {
           const clock = `${formatTime(capture.capturedSec)} / ${formatTime(capture.totalDurationSec)}`;
@@ -498,6 +536,7 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
                 : `Recording YouTube · ${clock}`,
             tone: step === 4 ? 'sky' : 'violet',
             pulse: true,
+            spinning: true,
           };
         }
         if (step === 4) {
@@ -505,20 +544,27 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
             label: `Separating Vocals · ${capture.separatedSec.toFixed(1)}s (${capture.pendingChunks} queued)`,
             tone: 'sky',
             pulse: true,
+            spinning: true,
           };
         }
         return {
           label: `YouTube Playing · Buffering ${capture.capturedSec.toFixed(1)}s / ${Math.round(capture.targetInitialBufferSec)}s`,
           tone: 'violet',
           pulse: true,
+          spinning: true,
         };
       case 'streaming':
-        if (capture.totalDurationSec !== undefined && capture.totalDurationSec > 0 && capture.bufferAheadSec <= 0.05) {
+        if (
+          (capture.isRecording || capture.bufferAheadSec <= 0.05) &&
+          capture.totalDurationSec !== undefined &&
+          capture.totalDurationSec > 0
+        ) {
           const clock = `${formatTime(capture.capturedSec)} / ${formatTime(capture.totalDurationSec)}`;
           return {
             label: `Recording YouTube · ${clock} · Separating Vocals…`,
             tone: 'sky',
             pulse: true,
+            spinning: true,
           };
         }
         if (capture.bufferAheadSec > 0.05) {
@@ -526,48 +572,57 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
             label: `YouTube Playing · AI Live · ${capture.bufferAheadSec.toFixed(1)}s ahead`,
             tone: 'emerald',
             pulse: true,
+            spinning: false,
           };
         }
         return {
           label: `YouTube Playing · Live Separation (${Math.round(capture.separatedSec)}s)`,
           tone: 'emerald',
           pulse: true,
+          spinning: true,
         };
       case 'error':
-        return { label: 'Capture Error', tone: 'rose', pulse: false };
+        return { label: 'Capture Error', tone: 'rose', pulse: false, spinning: false };
       case 'paused':
         if (capture.ytRecordingStatus === 'buffering' || capture.ytRecordingStatus === 'loading') {
-          return { label: 'YouTube Buffering…', tone: 'amber', pulse: true };
+          return { label: 'YouTube Buffering…', tone: 'amber', pulse: true, spinning: true };
         }
         if (capture.ytRecordingStatus === 'paused') {
-          return { label: 'YouTube Paused — Recording Held', tone: 'amber', pulse: false };
+          return { label: 'YouTube Paused — Recording Held', tone: 'amber', pulse: false, spinning: false };
         }
-        return { label: 'Paused', tone: 'zinc', pulse: false };
+        return { label: 'Paused', tone: 'zinc', pulse: false, spinning: false };
       default:
         break;
     }
   }
 
   if (isLoadingTrack) {
-    return { label: 'Loading Track…', tone: 'sky', pulse: true };
+    return { label: 'Loading Track…', tone: 'sky', pulse: true, spinning: true };
   }
 
   if (ytStatus === 'buffering') {
-    return { label: 'YouTube Buffering…', tone: 'amber', pulse: true };
+    return { label: 'YouTube Buffering…', tone: 'amber', pulse: true, spinning: true };
   }
 
   if (isPlaying) {
     if (ytStatus === 'playing') {
-      return { label: 'YouTube Video Playing', tone: 'emerald', pulse: true };
+      return { label: 'YouTube Video Playing', tone: 'emerald', pulse: true, spinning: false };
     }
     if (ytStatus === 'loading') {
-      return { label: 'YouTube Buffering…', tone: 'amber', pulse: true };
+      return { label: 'YouTube Buffering…', tone: 'amber', pulse: true, spinning: true };
     }
-    return { label: 'Playing · Ambient Stage', tone: 'violet', pulse: true };
+    return { label: 'Playing · Ambient Stage', tone: 'violet', pulse: true, spinning: false };
   }
 
   if (hasStartedPlayback || ytStatus === 'paused') {
-    return { label: 'Paused', tone: 'zinc', pulse: false };
+    if (!hasStartedPlayback && input.hasLoadedTrack) {
+      return { label: 'Ready to Sing', tone: 'emerald', pulse: false, spinning: false };
+    }
+    return { label: 'Paused', tone: 'zinc', pulse: false, spinning: false };
+  }
+
+  if (input.hasLoadedTrack) {
+    return { label: 'Ready to Sing', tone: 'emerald', pulse: false, spinning: false };
   }
 
   if (backgroundModel) {
@@ -580,7 +635,7 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
             : mp.executionProvider === 'wasm'
               ? 'Preloading WASM…'
               : 'Preloading AI Model…';
-        return { label: compileLabel, tone: 'amber', pulse: true };
+        return { label: compileLabel, tone: 'amber', pulse: true, spinning: true };
       }
       if (mp.phase === 'downloading') {
         if (mp.percent !== undefined) {
@@ -588,6 +643,7 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
             label: `Preloading AI Model · ${Math.max(0, Math.min(100, Math.round(mp.percent)))}%`,
             tone: 'amber',
             pulse: true,
+            spinning: true,
           };
         }
         if (mp.loadedBytes > 0) {
@@ -595,23 +651,21 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
             label: `Preloading AI Model · ${formatMegabytes(mp.loadedBytes)} MB`,
             tone: 'amber',
             pulse: true,
+            spinning: true,
           };
         }
-        return { label: 'Preloading AI Model…', tone: 'amber', pulse: true };
+        return { label: 'Preloading AI Model…', tone: 'amber', pulse: true, spinning: true };
       }
     }
     if (backgroundModel.ready) {
       if (backgroundModel.isPreviewDsp || backgroundModel.provider === 'dsp') {
-        return { label: 'Preview DSP Ready', tone: 'emerald', pulse: false };
+        return { label: 'Ready', tone: 'emerald', pulse: false, spinning: false };
       }
-      if (backgroundModel.provider === 'webgpu') {
-        return { label: 'AI Ready · WebGPU', tone: 'emerald', pulse: false };
-      }
-      return { label: 'AI Ready · WASM', tone: 'emerald', pulse: false };
+      return { label: 'Advanced AI Ready', tone: 'emerald', pulse: false, spinning: false };
     }
   }
 
-  return { label: 'Ready', tone: 'emerald', pulse: false };
+  return { label: 'Ready', tone: 'emerald', pulse: false, spinning: false };
 }
 
 /** Derive an inline human-readable pitch cue (`On Pitch`, `Slightly Flat`, `Slightly Sharp`, `Rap Hit`). */

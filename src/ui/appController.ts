@@ -49,6 +49,7 @@ import {
   updateLiveStatusPill,
   updatePitchCueBadge,
   updateScoreHud,
+  updateTrackLyricsPill,
   type StageDomRefs,
 } from './stageView';
 import {
@@ -115,13 +116,21 @@ export class KaraokeAppController {
   private ytStatus: YouTubePlaybackStatus = 'idle';
   private isLoadingTrack = false;
   private hasStartedPlayback = false;
+  private hasLoadedTrack = false;
+  private hasLoadedLyrics = false;
   private lastRenderedPillKey = '';
   private lastRenderedCueKey = '';
 
   public constructor(root: HTMLElement) {
     this.refs = mountStageView(root);
     this.pitchCanvas = new PitchStageCanvas(this.refs.pitchCanvas);
-    this.lyricsOverlay = new LyricsOverlayController(this.refs.lyricsMount);
+    this.lyricsOverlay = new LyricsOverlayController(this.refs.lyricsMount, {
+      onSeekToTime: (sec) => this.seekTo(sec),
+      onProvideLyrics: () => {
+        this.setSettingsOpen(false);
+        this.modals.openLyricsModal(this.activeLyricsPlain);
+      },
+    });
     this.micSession = new MicSessionController(
       this.refs,
       () => this.playback.getCurrentTime(),
@@ -155,6 +164,7 @@ export class KaraokeAppController {
       onSnapshot: (snap) => {
         this.captureSnapshot = snap;
         updateCaptureHud(this.refs, snap);
+        this.lyricsOverlay.setCaptureLoadingState(describeStageLoadingMessage(snap));
         this.refreshLiveStatusPill();
       },
       onBackgroundModelStatus: (status) => {
@@ -163,7 +173,13 @@ export class KaraokeAppController {
       },
       onMetadataAndLyrics: (meta, lyrics, note) => this.applyMetadataAndLyrics(meta, lyrics, note),
       onCachedSongLoaded: (meta, buffers, lyrics, bars, modelId) =>
-        this.mountLoadedBuffers(meta, buffers, lyrics, bars, `OPFS · ${modelId}`),
+        this.mountLoadedBuffers(
+          meta,
+          buffers,
+          lyrics,
+          bars,
+          modelId === 'dsp-midside' ? 'Saved · Fast Mode' : 'Saved · Advanced AI',
+        ),
       onStartEmbeddedYouTubeForCapture: async (videoId, startSec) => {
         await this.playback.pause();
         this.refs.playPauseBtn.textContent = '▶';
@@ -198,6 +214,7 @@ export class KaraokeAppController {
   }
 
   private async bootstrap(): Promise<void> {
+    this.refs.advancedModelUrlInput.value = this.modals.getOnnxModelUrl();
     // Non-blocking background model warmup before any YouTube link is pasted
     void this.captureFlow.preloadModel(this.resolveActiveModelUrl(), this.advancedSeparation);
     await this.refreshCacheUi(false);
@@ -209,25 +226,21 @@ export class KaraokeAppController {
   }
 
   private resolveActiveModelUrl(): string | undefined {
-    const advancedUrl = this.refs.advancedModelUrlInput.value.trim();
-    if (this.advancedSeparation && advancedUrl) {
-      return advancedUrl;
+    if (!this.advancedSeparation) {
+      return undefined;
     }
-    return this.modals.getOnnxModelUrl();
+    const advancedUrl = this.refs.advancedModelUrlInput.value.trim();
+    return advancedUrl || this.modals.getOnnxModelUrl() || undefined;
   }
 
   private async startFinalizedSingleTabKaraoke(result: FinalizedSingleTabKaraoke): Promise<void> {
-    const sourceBadge = result.isPreviewDsp
-      ? 'OPFS · Preview DSP'
-      : this.advancedSeparation
-        ? `OPFS · Advanced ${result.modelId}`
-        : `OPFS · ${result.modelId}`;
+    const sourceBadge = result.isPreviewDsp ? 'Saved · Fast Mode' : 'Saved · Advanced AI';
 
     if (result.autoSyncedPlainLyrics) {
       this.pendingPlainLyrics = null;
     }
 
-    // Mount stitched stems + synced lyrics without destroying the already-mounted YouTube iframe
+    // Mount stitched stems + synced lyrics paused cleanly at 0:00 (never auto-play!)
     this.mountLoadedBuffers(
       result.metadata,
       result.buffers,
@@ -238,13 +251,14 @@ export class KaraokeAppController {
       false,
     );
 
-    // Mute & rewind the embedded YouTube backdrop cleanly to 0:00 and begin karaoke playback
+    // Mute, pause, and rewind the embedded YouTube backdrop cleanly to 0:00 ready for Play
     this.ytPlayer.mute();
+    this.ytPlayer.pause();
     this.ytPlayer.seekTo(0);
-    this.hasStartedPlayback = true;
-    await this.playback.play();
-    this.ytPlayer.play();
-    this.refs.playPauseBtn.textContent = '❚❚';
+    this.hasStartedPlayback = false;
+    this.hasLoadedTrack = true;
+    this.refs.playPauseBtn.textContent = '▶';
+    this.lyricsOverlay.update(0);
     this.refreshLiveStatusPill();
 
     if (result.savedEntry) {
@@ -254,19 +268,15 @@ export class KaraokeAppController {
     if (result.autoSyncedPlainLyrics) {
       showStageToast(
         this.refs.toastContainer,
-        'Auto-synced pasted lyrics to vocal stem (0 MB VAD). Fine-tune anytime in Settings → Lyric Offset.',
+        'Auto-synced pasted lyrics to the vocals. Song ready — press Play whenever you\'re ready to sing!',
         'success',
       );
       return;
     }
 
-    const driftSuffix =
-      result.driftOffsetMs !== 0
-        ? ` (auto-synced ${result.driftOffsetMs > 0 ? '+' : ''}${result.driftOffsetMs} ms)`
-        : '';
     showStageToast(
       this.refs.toastContainer,
-      `Ready to sing "${result.metadata.title}"${driftSuffix} — saved to OPFS cache!`,
+      'Song ready — press Play whenever you\'re ready to sing!',
       'success',
     );
   }
@@ -283,14 +293,16 @@ export class KaraokeAppController {
     const duration = this.playback.loadFromBuffers(buffers);
     this.activeDurationSec = duration;
     this.hasStartedPlayback = false;
+    this.hasLoadedTrack = true;
     this.isLoadingTrack = false;
+    this.lyricsOverlay.setHasActiveSong(true);
     this.refs.scrubSlider.max = duration.toFixed(2);
     this.refs.scrubSlider.value = '0';
     this.refs.currentTimeEl.textContent = '0:00';
     this.refs.durationEl.textContent = formatTime(duration);
     this.refs.playPauseBtn.textContent = '▶';
 
-    // Cache 16 kHz mono vocal stem for instant 0 MB VAD plain-lyrics auto-sync
+    // Cache 16 kHz mono vocal stem for instant plain-lyrics auto-sync
     const left = buffers.vocals.getChannelData(0);
     const right = buffers.vocals.numberOfChannels > 1 ? buffers.vocals.getChannelData(1) : left;
     this.activeVocalMono16k = {
@@ -315,12 +327,21 @@ export class KaraokeAppController {
       this.captureFlow.setPendingPlainLyrics(null);
       showStageToast(
         this.refs.toastContainer,
-        'Auto-synced pasted lyrics to vocal stem (0 MB VAD). Fine-tune anytime in Settings → Lyric Offset.',
+        'Auto-synced pasted lyrics to the vocals. Fine-tune anytime in Settings → Lyric Offset.',
         'success',
       );
     }
 
-    if (resetLyrics && effectiveLyrics) this.applyLyricsTrack(effectiveLyrics, metadata.language === 'ko');
+    if (resetLyrics) {
+      if (effectiveLyrics) {
+        this.applyLyricsTrack(effectiveLyrics, metadata.language === 'ko');
+      } else {
+        this.lyricsOverlay.setTrack(null, 0);
+        this.updateLyricsPresenceUi(false);
+      }
+    } else {
+      this.updateLyricsPresenceUi(this.hasLoadedLyrics);
+    }
 
     this.scoring.reset();
     this.simSinger.resetClock();
@@ -343,6 +364,7 @@ export class KaraokeAppController {
 
   private applyMetadataAndLyrics(metadata: SongMetadata, lyrics: LyricsTrack, note?: string): void {
     this.activeVocalEntrySec = 0;
+    this.lyricsOverlay.setHasActiveSong(true);
     this.refs.trackTitleEl.textContent = metadata.title;
     this.refs.trackArtistEl.textContent = metadata.artist;
     this.refs.trackMetaNote.textContent = note ?? '';
@@ -361,6 +383,7 @@ export class KaraokeAppController {
     this.lyricsOverlay.setShowRomanization(autoRomanize);
     setTogglePillState(this.refs.romanizationBtn, autoRomanize, 'sky');
     this.lyricsOverlay.setTrack(track, 0);
+    this.updateLyricsPresenceUi(track.lines.length > 0 || track.plainLyrics.trim().length > 0);
   }
 
   private applyManualLyrics(track: LyricsTrack): void {
@@ -383,9 +406,10 @@ export class KaraokeAppController {
         this.captureFlow.setManualLyricsOverride(autoSynced);
         this.activeLyricsPlain = autoSynced.plainLyrics;
         this.lyricsOverlay.setTrack(autoSynced, 0);
+        this.updateLyricsPresenceUi(autoSynced.lines.length > 0 || autoSynced.plainLyrics.trim().length > 0);
         showStageToast(
           this.refs.toastContainer,
-          'Auto-synced pasted lyrics to vocal stem (0 MB VAD). Fine-tune anytime in Settings → Lyric Offset.',
+          'Auto-synced pasted lyrics to the vocals. Fine-tune anytime in Settings → Lyric Offset.',
           'success',
         );
         return;
@@ -396,6 +420,7 @@ export class KaraokeAppController {
       this.captureFlow.setPendingPlainLyrics(this.pendingPlainLyrics);
       this.activeLyricsPlain = track.plainLyrics;
       this.lyricsOverlay.setTrack(track, 0);
+      this.updateLyricsPresenceUi(true);
       showStageToast(
         this.refs.toastContainer,
         'Plain lyrics saved — will auto-sync to vocals as soon as capture finishes.',
@@ -409,11 +434,23 @@ export class KaraokeAppController {
     this.captureFlow.setManualLyricsOverride(track);
     this.activeLyricsPlain = track.plainLyrics;
     this.lyricsOverlay.setTrack(track, 0);
+    this.updateLyricsPresenceUi(track.lines.length > 0 || track.plainLyrics.trim().length > 0);
     showStageToast(
       this.refs.toastContainer,
       `Applied ${track.lines.length} synced lyric lines.`,
       'success',
     );
+  }
+
+  private updateLyricsPresenceUi(hasLyrics: boolean): void {
+    this.hasLoadedLyrics = hasLyrics;
+    updateTrackLyricsPill(this.refs, hasLyrics);
+    const hideTopCache = hasLyrics || this.hasLoadedTrack;
+    this.refs.openCacheBtn.classList.toggle('hidden', hideTopCache);
+    this.refs.openCacheBtn.classList.toggle('inline-flex', !hideTopCache);
+    if (hideTopCache && this.refs.trackArtistEl.textContent?.includes('open Saved')) {
+      this.refs.trackArtistEl.textContent = '';
+    }
   }
 
   private setNoteBars(bars: readonly NoteBar[], resetVisuals: boolean): void {
@@ -489,11 +526,12 @@ export class KaraokeAppController {
       isPlaying,
       isLoadingTrack: this.isLoadingTrack,
       hasStartedPlayback: this.hasStartedPlayback,
+      hasLoadedTrack: this.hasLoadedTrack,
       ytStatus: effectiveYtStatus,
       backgroundModel: this.backgroundModelStatus,
     });
 
-    const key = `${pillState.tone}|${pillState.pulse ? 1 : 0}|${pillState.label}`;
+    const key = `${pillState.tone}|${pillState.pulse ? 1 : 0}|${pillState.spinning ? 1 : 0}|${pillState.label}`;
     if (key === this.lastRenderedPillKey) {
       return;
     }
@@ -568,7 +606,9 @@ export class KaraokeAppController {
   private async refreshCacheUi(openModalAfter: boolean): Promise<void> {
     const available = await this.cache.isAvailable();
     const entries = available ? await this.cache.listCachedSongs() : [];
-    this.refs.cacheCountBadge.textContent = `${entries.length}`;
+    const countStr = `${entries.length}`;
+    this.refs.cacheCountBadge.textContent = countStr;
+    this.refs.settingsCacheCount.textContent = countStr;
     this.lyricsOverlay.setCachedSongCount(entries.length);
     if (openModalAfter) this.modals.openCacheModal(entries, available);
     else this.modals.renderCacheEntries(entries, available);
@@ -636,6 +676,7 @@ export class KaraokeAppController {
         void this.captureFlow.preloadModel(this.resolveActiveModelUrl(), this.advancedSeparation);
       },
       onAdvancedModelUrlChange: (url) => {
+        this.modals.saveOnnxModelUrl(url);
         if (this.advancedSeparation && url) {
           void this.captureFlow.preloadModel(url, true);
         }
@@ -723,4 +764,29 @@ export class KaraokeAppController {
     };
     this.rafId = requestAnimationFrame(tick);
   }
+}
+
+function describeStageLoadingMessage(snap: CaptureFlowSnapshot): string | null {
+  if (!snap.active || snap.status === 'error') {
+    return null;
+  }
+  if (snap.status === 'loading-model') {
+    return 'Loading vocal removal model…';
+  }
+  if (snap.status === 'requesting-tab') {
+    return 'Confirm tab share to capture YouTube audio…';
+  }
+  if (
+    snap.status === 'paused' &&
+    (snap.ytRecordingStatus === 'buffering' || snap.ytRecordingStatus === 'loading')
+  ) {
+    return 'Buffering YouTube audio…';
+  }
+  if (snap.status === 'paused') {
+    return 'YouTube paused — recording held…';
+  }
+  if (snap.capturedSec < 1.0) {
+    return 'Buffering YouTube audio…';
+  }
+  return 'Recording & separating vocals…';
 }

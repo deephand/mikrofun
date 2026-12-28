@@ -71,6 +71,7 @@ export interface CaptureFlowSnapshot {
   readonly stageStep?: CaptureStageStep;
   readonly modelReady?: boolean;
   readonly lyricsReady?: boolean;
+  readonly isRecording?: boolean;
   readonly totalDurationSec?: number;
   readonly ytRecordingStatus?: YouTubePlaybackStatus;
   readonly advancedSeparation?: boolean;
@@ -299,7 +300,7 @@ export class RollingCaptureController {
         cached.pitchBars ?? [],
         cached.entry.modelId,
       );
-      this.callbacks.onToast(`Instant OPFS replay loaded for "${cached.entry.metadata.title}" (<1s).`, 'success');
+      this.callbacks.onToast(`Instant replay loaded for "${cached.entry.metadata.title}".`, 'success');
       if (!cached.lyrics) {
         void resolveYouTubeMetadataAndLyrics(ref, cached.entry.durationSec).then((resolved) => {
           if (mySession === this.sessionSeq) {
@@ -463,7 +464,7 @@ export class RollingCaptureController {
   public async loadFromCache(videoIdOrKey: string): Promise<void> {
     const cached = await this.cache.loadSong(videoIdOrKey);
     if (!cached) {
-      this.callbacks.onToast('Cached song could not be loaded from OPFS.', 'error');
+      this.callbacks.onToast('Saved song could not be loaded from browser storage.', 'error');
       return;
     }
     await this.abortActiveCapture();
@@ -534,7 +535,7 @@ export class RollingCaptureController {
           phase: 'compiling',
           loadedBytes: 0,
           executionProvider: 'dsp',
-          message: 'Initializing instant Mid/Side preview DSP…',
+          message: 'Preparing fast vocal remover…',
         };
 
     this.lastModelProgress = initialProgress;
@@ -547,7 +548,7 @@ export class RollingCaptureController {
 
     if (reportToCaptureHud && mySession === this.sessionSeq) {
       this.emitStatus('loading-model', initialProgress.message, this.lastCapturedSec, {
-        stageStep: 2,
+        stageStep: 1,
         modelProgress: initialProgress,
       });
     }
@@ -567,7 +568,7 @@ export class RollingCaptureController {
           });
           if (reportToCaptureHud && mySession === this.sessionSeq && this.lastEmittedStatus === 'loading-model') {
             this.emitStatus('loading-model', progress.message, this.lastCapturedSec, {
-              stageStep: 2,
+              stageStep: 1,
               modelProgress: progress,
             });
           }
@@ -695,14 +696,14 @@ export class RollingCaptureController {
         this.lastCapturedSec = state.capturedDurationSec;
         const dur = this.callbacks.getEmbeddedYouTubeDurationSec();
         if (dur > 0) this.targetSongDurationSec = dur;
-        const stageStep = resolveCaptureStageStep(
-          state.status === 'paused' ? 'buffering-initial' : state.status,
-          undefined,
-          {
-            pendingChunks: this.pendingChunks,
-            separatedSec: this.separatedDurationSec,
-          },
-        );
+        const effectiveStatusForStep: CaptureStatus =
+          this.isRecordingSingleTab && (state.status === 'paused' || state.status === 'streaming')
+            ? 'buffering-initial'
+            : state.status;
+        const stageStep = resolveCaptureStageStep(effectiveStatusForStep, undefined, {
+          pendingChunks: this.pendingChunks,
+          separatedSec: this.separatedDurationSec,
+        });
         const bufferAheadSec = this.playbackEngine.getBufferAheadSec();
         this.emitStatus(
           state.status,
@@ -714,6 +715,7 @@ export class RollingCaptureController {
             targetInitialBufferSec: INITIAL_BUFFER_SEC,
             pendingChunks: this.pendingChunks,
             stageStep,
+            isRecording: this.isRecordingSingleTab,
             ...(this.targetSongDurationSec > 0 ? { totalDurationSec: this.targetSongDurationSec } : {}),
             ytRecordingStatus: this.ytRecordingStatus,
             ...(state.errorMessage ? { errorMessage: state.errorMessage } : {}),
@@ -773,7 +775,7 @@ export class RollingCaptureController {
       capture.stop();
       this.tabCapture = null;
       this.callbacks.onToast(msg, 'error');
-      this.emitStatus('error', msg, 0, { stageStep: 2, errorMessage: msg });
+      this.emitStatus('error', msg, 0, { stageStep: 1, errorMessage: msg });
     }
   }
 
@@ -814,7 +816,9 @@ export class RollingCaptureController {
         }
         this.stitcher.appendChunk(separated);
 
-        const melody = extractMelodyFromVocalStem(separated.vocalMono16k, 16000, separated.startSec);
+        const melody = extractMelodyFromVocalStem(separated.vocalMono16k, 16000, separated.startSec, {
+          includeRapBars: !this.isPreviewDsp,
+        });
         this.mergeIncrementalBars(melody.bars, separated.startSec);
 
         this.separatedDurationSec = Math.max(this.separatedDurationSec, separated.startSec + separated.durationSec);
@@ -883,6 +887,7 @@ export class RollingCaptureController {
       modelId: this.activeModelId,
       isPreviewDsp: this.isPreviewDsp,
       ...(isActive ? { modelReady: this.modelReady, lyricsReady: this.lyricsReady } : {}),
+      ...(isActive ? { isRecording: this.isRecordingSingleTab } : {}),
       ...(isActive && this.targetSongDurationSec > 0 ? { totalDurationSec: this.targetSongDurationSec } : {}),
       ...(isActive && this.isRecordingSingleTab ? { ytRecordingStatus: this.ytRecordingStatus } : {}),
       ...(isActive ? { advancedSeparation: this.advancedSeparationEnabled } : {}),

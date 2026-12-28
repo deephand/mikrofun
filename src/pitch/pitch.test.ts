@@ -183,6 +183,37 @@ describe('Offline melody extractor & rap tagger (melodyExtractor.ts)', () => {
     // Rhythmic unpitched burst is automatically tagged as a Rap bar.
     expect(rap.length).toBeGreaterThanOrEqual(1);
     expect(rap[0]?.noteName).toBe('RAP');
+
+    // Passing `{ includeRapBars: false }` (used for Mid/Side preview DSP) emits only melodic bars.
+    const melodicOnly = extractMelodyFromVocalStem(stem, sr, 0, { includeRapBars: false });
+    expect(melodicOnly.bars.filter((b) => b.isRap)).toHaveLength(0);
+    expect(melodicOnly.bars.length).toBe(melodic.length);
+  });
+
+  it('rejects low-frequency rhythmic drum rumble and quiet bleed as rap bars even when includeRapBars is true', () => {
+    const sr = 16000;
+    const durationSec = 1.2;
+    const n = Math.round(durationSec * sr);
+    const drumRumble = new Float32Array(n);
+
+    // Simulate a centered 55 Hz kick/darbuka thump pattern (below singing F0 min 65 Hz, loud at ~-16 dBFS)
+    // plus quiet -32 dBFS broadband bleed (above old -34 dBFS floor, below new -28 dBFS floor).
+    let seed = 0x9e3779b9;
+    for (let i = 0; i < n; i++) {
+      const t = i / sr;
+      const beatPhase = (t * 4) % 1;
+      const thumpEnv = Math.exp(-8 * beatPhase);
+      const thump = 0.28 * thumpEnv * Math.sin(2 * Math.PI * 55 * t);
+
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const white = (seed / 0xffffffff) * 2 - 1;
+      const quietBleed = white * 0.03; // ~ -35 dBFS RMS
+
+      drumRumble[i] = thump + quietBleed;
+    }
+
+    const { bars } = extractMelodyFromVocalStem(drumRumble, sr, 0, { includeRapBars: true });
+    expect(bars.filter((b) => b.isRap)).toHaveLength(0);
   });
 });
 

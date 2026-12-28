@@ -68,24 +68,45 @@
 .ams-lyrics-viewport {
   position: relative;
   height: 256px;
-  overflow: hidden;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
   transition: height 280ms cubic-bezier(0.22, 1, 0.36, 1);
   -webkit-mask-image: linear-gradient(
     to bottom,
     transparent 0%,
-    rgba(0, 0, 0, 0.92) 15%,
-    #000 30%,
-    #000 78%,
+    rgba(0, 0, 0, 0.92) 12%,
+    #000 24%,
+    #000 82%,
     transparent 100%
   );
   mask-image: linear-gradient(
     to bottom,
     transparent 0%,
-    rgba(0, 0, 0, 0.92) 15%,
-    #000 30%,
-    #000 78%,
+    rgba(0, 0, 0, 0.92) 12%,
+    #000 24%,
+    #000 82%,
     transparent 100%
   );
+}
+
+.ams-lyrics-viewport::-webkit-scrollbar {
+  width: 5px;
+}
+
+.ams-lyrics-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ams-lyrics-viewport::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 9999px;
+}
+
+.ams-lyrics-viewport::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.32);
 }
 
 [data-cinema-expanded="true"] .ams-lyrics-viewport {
@@ -97,9 +118,7 @@
   flex-direction: column;
   align-items: flex-start;
   gap: 0.9rem;
-  padding: 5.5rem 0 7.5rem;
-  transition: transform 440ms cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: transform;
+  padding: 5rem 0.5rem 7.5rem 0;
 }
 
 .ams-lyric-line {
@@ -109,23 +128,23 @@
   text-align: left;
   width: 100%;
   transform-origin: left center;
+  cursor: pointer;
   transition:
-    opacity 360ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
-    filter 360ms ease;
+    opacity 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 320ms ease;
 }
 
 .ams-lyric-line[data-line-state="far"] {
-  opacity: 0;
+  opacity: 0.16;
   transform: scale(0.88);
-  filter: blur(2.5px);
-  pointer-events: none;
+  filter: blur(1.8px);
 }
 
 .ams-lyric-line[data-line-state="past"] {
-  opacity: 0.34;
+  opacity: 0.36;
   transform: scale(0.9);
-  filter: blur(0.6px);
+  filter: blur(0.5px);
 }
 
 .ams-lyric-line[data-line-state="active"] {
@@ -135,21 +154,33 @@
 }
 
 .ams-lyric-line[data-line-state="next"] {
-  opacity: 0.56;
+  opacity: 0.58;
   transform: scale(0.92);
-  filter: blur(0.4px);
+  filter: blur(0.35px);
 }
 
 .ams-lyric-line[data-line-state="upcoming"] {
-  opacity: 0.3;
+  opacity: 0.34;
   transform: scale(0.89);
-  filter: blur(1.15px);
+  filter: blur(1px);
 }
 
 .ams-lyric-line[data-line-state="distant"] {
-  opacity: 0.14;
-  transform: scale(0.86);
-  filter: blur(1.8px);
+  opacity: 0.2;
+  transform: scale(0.87);
+  filter: blur(1.5px);
+}
+
+/* Soften blur & lift readability while the user is manually scrolling through lyrics */
+.ams-lyrics-viewport[data-user-scrolling="true"] .ams-lyric-line:not([data-line-state="active"]) {
+  opacity: 0.78;
+  filter: none;
+  transform: scale(0.96);
+}
+
+.ams-lyric-line:hover:not([data-line-state="active"]) {
+  opacity: 0.92;
+  filter: none;
 }
 
 /* 60 fps progressive left-to-right word fill sweep via CSS --fill (0% -> 100%) */

@@ -2,8 +2,9 @@
  * Compact modal controllers for:
  *  1. **Paste Lyrics Modal** — accepts synced LRC (`[mm:ss.xx]`) or plain text and
  *     builds a `LyricsTrack` via `createManualLyricsTrack`.
- *  2. **OPFS Cache & Neural ONNX Settings Modal** — lists cached songs (`CachedSongEntry[]`)
- *     for instant `<1 s` replay or deletion, plus an optional WebGPU ONNX model URL setting.
+ *  2. **Saved Songs Modal** — lists locally saved songs (`CachedSongEntry[]`)
+ *     for instant replay or deletion, plus clean `localStorage` persistence for
+ *     the optional Advanced Audio Separation custom model URL.
  */
 
 import { createManualLyricsTrack } from '../lyrics';
@@ -19,13 +20,12 @@ export interface StageModalsCallbacks {
   readonly onDeleteCachedSong: (cacheKey: string) => Promise<void>;
 }
 
-/** Manages both the Paste Lyrics modal and the Saved OPFS Cache modal. */
+/** Manages both the Paste Lyrics modal and the Saved Songs modal. */
 export class StageModalsController {
   private readonly lyricsBackdrop: HTMLElement;
   private readonly lyricsTextarea: HTMLTextAreaElement;
   private readonly cacheBackdrop: HTMLElement;
   private readonly cacheList: HTMLElement;
-  private readonly onnxUrlInput: HTMLInputElement;
   private readonly callbacks: StageModalsCallbacks;
 
   public constructor(root: HTMLElement, callbacks: StageModalsCallbacks) {
@@ -34,9 +34,7 @@ export class StageModalsController {
     this.lyricsTextarea = requireElement<HTMLTextAreaElement>(root, '[data-testid="lyrics-modal-textarea"]');
     this.cacheBackdrop = requireElement<HTMLElement>(root, '[data-testid="cache-modal"]');
     this.cacheList = requireElement<HTMLElement>(root, '[data-testid="cache-modal-list"]');
-    this.onnxUrlInput = requireElement<HTMLInputElement>(root, '[data-testid="onnx-model-url-input"]');
 
-    this.onnxUrlInput.value = this.getOnnxModelUrl();
     this.bindEvents(root);
   }
 
@@ -54,8 +52,8 @@ export class StageModalsController {
     this.lyricsBackdrop.classList.remove('flex');
   }
 
-  public openCacheModal(entries: readonly CachedSongEntry[], opfsAvailable: boolean): void {
-    this.renderCacheEntries(entries, opfsAvailable);
+  public openCacheModal(entries: readonly CachedSongEntry[], storageAvailable: boolean): void {
+    this.renderCacheEntries(entries, storageAvailable);
     this.cacheBackdrop.classList.remove('hidden');
     this.cacheBackdrop.classList.add('flex');
   }
@@ -65,11 +63,11 @@ export class StageModalsController {
     this.cacheBackdrop.classList.remove('flex');
   }
 
-  public renderCacheEntries(entries: readonly CachedSongEntry[], opfsAvailable: boolean): void {
-    if (!opfsAvailable) {
+  public renderCacheEntries(entries: readonly CachedSongEntry[], storageAvailable: boolean): void {
+    if (!storageAvailable) {
       this.cacheList.innerHTML = `
         <div class="p-4 rounded-xl bg-zinc-900/80 border border-white/10 text-sm text-zinc-400">
-          Browser OPFS storage is unavailable in this browsing context (e.g. private window).
+          Local browser storage is unavailable in this window (for example, Private/Incognito mode).
         </div>`;
       return;
     }
@@ -77,7 +75,7 @@ export class StageModalsController {
     if (entries.length === 0) {
       this.cacheList.innerHTML = `
         <div class="p-5 rounded-xl bg-zinc-900/70 border border-white/10 text-center text-sm text-zinc-400">
-          No captured YouTube songs cached yet. Paste a YouTube URL to capture and save stems for instant &lt;1s replay!
+          No saved songs yet. Paste a YouTube link above—once prepared, it's saved here so you can sing it again anytime.
         </div>`;
       return;
     }
@@ -92,13 +90,13 @@ export class StageModalsController {
                 ${escapeHtml(entry.metadata.artist)} · ${formatTime(entry.durationSec)} · ${formatBytes(entry.totalBytes)}
               </div>
               <div class="mt-1 flex items-center gap-1.5">
-                <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wide ${
+                <span class="px-2 py-0.5 rounded-full text-xs font-semibold ${
                   entry.modelId === 'dsp-midside'
                     ? 'bg-amber-500/20 text-amber-300 border border-amber-400/30'
                     : 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
-                }">${escapeHtml(entry.modelId)}</span>
-                ${entry.hasPitchBars ? '<span class="text-[10px] text-sky-300">Pitch Bars</span>' : ''}
-                ${entry.hasLyrics ? '<span class="text-[10px] text-violet-300">Lyrics</span>' : ''}
+                }">${entry.modelId === 'dsp-midside' ? 'Fast Mode' : 'Advanced AI'}</span>
+                ${entry.hasPitchBars ? '<span class="text-xs text-sky-300">Melody</span>' : ''}
+                ${entry.hasLyrics ? '<span class="text-xs text-violet-300">Lyrics</span>' : ''}
               </div>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
@@ -113,7 +111,7 @@ export class StageModalsController {
                 data-action="delete-cached"
                 data-key="${escapeHtml(entry.cacheKey)}"
                 class="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-rose-600/80 text-xs font-medium text-zinc-300 hover:text-white transition cursor-pointer"
-                aria-label="Delete cached song"
+                aria-label="Delete saved song"
               >Delete</button>
             </div>
           </div>`,
@@ -126,6 +124,19 @@ export class StageModalsController {
       return window.localStorage.getItem(ONNX_URL_STORAGE_KEY) ?? '';
     } catch {
       return '';
+    }
+  }
+
+  public saveOnnxModelUrl(url: string): void {
+    try {
+      const trimmed = url.trim();
+      if (trimmed) {
+        window.localStorage.setItem(ONNX_URL_STORAGE_KEY, trimmed);
+      } else {
+        window.localStorage.removeItem(ONNX_URL_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage quota / privacy mode errors.
     }
   }
 
@@ -152,21 +163,12 @@ export class StageModalsController {
       if (e.target === this.cacheBackdrop) this.closeCacheModal();
     });
 
-    this.onnxUrlInput.addEventListener('change', () => {
-      try {
-        window.localStorage.setItem(ONNX_URL_STORAGE_KEY, this.onnxUrlInput.value.trim());
-      } catch {
-        // Ignore storage quota / privacy mode errors.
-      }
-    });
-
     this.cacheList.addEventListener('click', (event) => {
       const target = event.target;
       if (!(target instanceof HTMLElement)) return;
       const btn = target.closest<HTMLButtonElement>('button[data-action]');
-      if (!btn) return;
-      const key = btn.dataset['key'];
-      const action = btn.dataset['action'];
+      const key = btn?.dataset['key'];
+      const action = btn?.dataset['action'];
       if (!key) return;
       if (action === 'play-cached') {
         this.closeCacheModal();

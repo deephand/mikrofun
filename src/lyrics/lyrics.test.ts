@@ -83,6 +83,44 @@ describe('titleCleaner', () => {
       artist: 'Altın Gün',
       title: 'Goca Dünya',
     });
+
+    // Unspaced / half-spaced Artist-Title dashes (e.g. Turkish YouTube uploads on fan channels)
+    expect(
+      cleanYouTubeTitle('İbrahim Tatlıses-Eşarbını Yan Bağlama', 'Güzel Sesler'),
+    ).toEqual({
+      artist: 'İbrahim Tatlıses',
+      title: 'Eşarbını Yan Bağlama',
+    });
+    expect(cleanYouTubeTitle('Tarkan-Şımarık', 'Fan Channel')).toEqual({
+      artist: 'Tarkan',
+      title: 'Şımarık',
+    });
+    expect(cleanYouTubeTitle('Sezen Aksu -Gülümse', 'Fan Channel')).toEqual({
+      artist: 'Sezen Aksu',
+      title: 'Gülümse',
+    });
+
+    // Common hyphenated words must NOT false-split into Artist / Title
+    expect(cleanYouTubeTitle('Spider-Man', 'Soundtrack Channel')).toEqual({
+      artist: 'Soundtrack Channel',
+      title: 'Spider-Man',
+    });
+    expect(cleanYouTubeTitle('Spider-Man Theme', 'Soundtrack Channel')).toEqual({
+      artist: 'Soundtrack Channel',
+      title: 'Spider-Man Theme',
+    });
+    expect(cleanYouTubeTitle('K-Pop', 'DJ Mix')).toEqual({
+      artist: 'DJ Mix',
+      title: 'K-Pop',
+    });
+    expect(cleanYouTubeTitle('T-Shirt', 'Migos')).toEqual({
+      artist: 'Migos',
+      title: 'T-Shirt',
+    });
+    expect(cleanYouTubeTitle('Anti-Hero', 'Taylor Swift')).toEqual({
+      artist: 'Taylor Swift',
+      title: 'Anti-Hero',
+    });
   });
 
   it('folds Turkish and German diacritics accurately for similarity ranking', () => {
@@ -257,6 +295,106 @@ describe('lrclibClient & SponsorBlock guard', () => {
     expect(plainTrack.isSynced).toBe(false);
     expect(plainTrack.lines).toHaveLength(3);
     expect(plainTrack.lines[0]?.words.length).toBeGreaterThan(0);
+  });
+
+  it('rescues fan-channel queries via dash-normalized title-only and ASCII-folded LRCLIB fallbacks', async () => {
+    const requestedQueries: string[] = [];
+
+    // Case 1: Fan channel poisons "artist + title" (no dash in raw title), title-only q rescues it.
+    const mockFanChannelFetch: FetchLike = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/v2/search') {
+        const q = url.searchParams.get('q') ?? '';
+        if (q) requestedQueries.push(q);
+        if (q === 'İbrahim Tatlıses Eşarbını Yan Bağlama') {
+          return makeMockResponse(200, [
+            {
+              id: 33894114,
+              trackName: 'Eşarbını Yan Bağlama',
+              artistName: 'İbrahim Tatlıses',
+              duration: 265,
+              hasSyncedLyrics: true,
+            },
+            {
+              id: 999999,
+              trackName: 'Unrelated Song',
+              artistName: 'Güzel Sesler',
+              duration: 200,
+              hasSyncedLyrics: false,
+            },
+          ]);
+        }
+        return makeMockResponse(200, []);
+      }
+      if (url.pathname === '/api/get/33894114') {
+        return makeMockResponse(200, {
+          id: 33894114,
+          trackName: 'Eşarbını Yan Bağlama',
+          artistName: 'İbrahim Tatlıses',
+          duration: 265,
+          syncedLyrics: '[00:18.40]Eşarbını yan bağlama\n[00:22.10]Ben gidiyom sen ağlama',
+          plainLyrics: 'Eşarbını yan bağlama\nBen gidiyom sen ağlama',
+        });
+      }
+      return makeMockResponse(404, {});
+    };
+
+    const res1 = await lookupLyrics(
+      {
+        youtubeTitle: 'İbrahim Tatlıses Eşarbını Yan Bağlama',
+        youtubeChannel: 'Güzel Sesler',
+        durationSec: 265,
+      },
+      mockFanChannelFetch,
+    );
+    expect(res1.track.isSynced).toBe(true);
+    expect(res1.track.lrclibId).toBe(33894114);
+    expect(res1.track.lines).toHaveLength(2);
+    expect(requestedQueries).toContain('Güzel Sesler İbrahim Tatlıses Eşarbını Yan Bağlama');
+    expect(requestedQueries).toContain('İbrahim Tatlıses Eşarbını Yan Bağlama');
+
+    // Case 2: Diacritic search returns 0 hits, ASCII-folded title-only q rescues it.
+    const mockAsciiFallbackFetch: FetchLike = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/v2/search') {
+        const q = url.searchParams.get('q') ?? '';
+        if (q === 'ibrahim tatlises esarbini yan baglama') {
+          return makeMockResponse(200, [
+            {
+              id: 33894114,
+              trackName: 'Eşarbını Yan Bağlama',
+              artistName: 'İbrahim Tatlıses',
+              duration: 265,
+              hasSyncedLyrics: true,
+            },
+          ]);
+        }
+        return makeMockResponse(200, []);
+      }
+      if (url.pathname === '/api/get/33894114') {
+        return makeMockResponse(200, {
+          id: 33894114,
+          trackName: 'Eşarbını Yan Bağlama',
+          artistName: 'İbrahim Tatlıses',
+          duration: 265,
+          syncedLyrics: '[00:18.40]Eşarbını yan bağlama',
+          plainLyrics: 'Eşarbını yan bağlama',
+        });
+      }
+      return makeMockResponse(404, {});
+    };
+
+    const res2 = await lookupLyrics(
+      {
+        artist: 'Güzel Sesler',
+        title: 'İbrahim Tatlıses-Eşarbını Yan Bağlama',
+        durationSec: 265,
+      },
+      mockAsciiFallbackFetch,
+    );
+    expect(res2.track.isSynced).toBe(true);
+    expect(res2.track.lrclibId).toBe(33894114);
+    expect(res2.track.lines[0]?.text).toBe('Eşarbını yan bağlama');
   });
 });
 

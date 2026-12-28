@@ -87,7 +87,9 @@ export function bindStageControls(refs: StageDomRefs, actions: StageControlActio
   refs.lyricOffsetIncBtn.addEventListener('click', () => actions.onNudgeLyricOffsetMs(100));
 
   refs.openLyricsBtn.addEventListener('click', () => actions.onOpenLyricsModal());
+  refs.captureStep2Btn.addEventListener('click', () => actions.onOpenLyricsModal());
   refs.openCacheBtn.addEventListener('click', () => actions.onOpenCacheModal());
+  refs.settingsOpenCacheBtn.addEventListener('click', () => actions.onOpenCacheModal());
   refs.settingsBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     actions.onToggleSettings();

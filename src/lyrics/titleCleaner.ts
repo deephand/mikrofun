@@ -65,13 +65,156 @@ export function cleanChannelName(channelName?: string): { name: string; isTopic:
   return { name: normalizeEdges(cleaned), isTopic };
 }
 
+const COMPOUND_HYPHEN_PREFIXES = new Set([
+  'spider',
+  'super',
+  'anti',
+  'self',
+  'non',
+  'pre',
+  'post',
+  're',
+  'co',
+  'ex',
+  'sub',
+  'semi',
+  'multi',
+  'auto',
+  'counter',
+  'inter',
+  'over',
+  'under',
+  'out',
+  'well',
+  'all',
+  'half',
+  'high',
+  'low',
+  'old',
+  'new',
+  'good',
+  'bad',
+  'hip',
+  'pop',
+  'rock',
+  'step',
+  'back',
+  'one',
+  'two',
+  'three',
+  'four',
+  'five',
+  'six',
+  'seven',
+  'eight',
+  'nine',
+  'ten',
+  'twenty',
+  'thirty',
+  'forty',
+  'fifty',
+  'sixty',
+  'seventy',
+  'eighty',
+  'ninety',
+]);
+
+const COMPOUND_HYPHEN_SUFFIXES = new Set([
+  'man',
+  'men',
+  'boy',
+  'girl',
+  'woman',
+  'pop',
+  'hop',
+  'shirt',
+  'ray',
+  'in',
+  'out',
+  'up',
+  'off',
+  'on',
+  'by',
+  'to',
+  'for',
+  'of',
+  'at',
+]);
+
+function lastAsciiWord(text: string): string {
+  const words = foldToAscii(text).split(' ').filter(Boolean);
+  return words[words.length - 1] ?? '';
+}
+
+function firstAsciiWord(text: string): string {
+  const words = foldToAscii(text).split(' ').filter(Boolean);
+  return words[0] ?? '';
+}
+
+function trySplitUnspacedDash(text: string): { artist: string; title: string } | null {
+  // 1. En-dash or em-dash without surrounding spaces (almost never a word hyphen).
+  const wideDash = text.split(/\s*[–—]\s*/);
+  if (wideDash.length >= 2) {
+    const left = (wideDash[0] ?? '').trim();
+    const right = wideDash.slice(1).join(' - ').trim();
+    if (left.length >= 2 && right.length >= 2) {
+      return { artist: left, title: right };
+    }
+  }
+
+  // 2. Half-spaced ASCII hyphen ("Artist -Title" or "Artist- Title") clearly intends a separator.
+  const halfSpaced = /^(.+?)(?:\s+-\s*|\s*-\s+)(.+)$/.exec(text);
+  if (halfSpaced && halfSpaced[1] && halfSpaced[2]) {
+    const left = halfSpaced[1].trim();
+    const right = halfSpaced[2].trim();
+    if (left.length >= 2 && right.length >= 2) {
+      return { artist: left, title: right };
+    }
+  }
+
+  // 3. Strictly unspaced single hyphen ("İbrahim Tatlıses-Eşarbını Yan Bağlama", "Tarkan-Şımarık").
+  const hyphenParts = text.split('-').map((p) => p.trim());
+  if (hyphenParts.length !== 2) {
+    return null;
+  }
+  const left = hyphenParts[0] ?? '';
+  const right = hyphenParts[1] ?? '';
+  if (left.length < 2 || right.length < 2) {
+    return null;
+  }
+
+  const leftLast = lastAsciiWord(left);
+  const rightFirst = firstAsciiWord(right);
+  if (COMPOUND_HYPHEN_PREFIXES.has(leftLast) || COMPOUND_HYPHEN_SUFFIXES.has(rightFirst)) {
+    return null;
+  }
+
+  const hasSpaceOnEitherSide = /\s/.test(left) || /\s/.test(right);
+  if (hasSpaceOnEitherSide) {
+    // Require the side adjacent to the hyphen not to look like a 1-2 char prefix (e.g. "K-Pop Song").
+    if (left.length < 3 || right.length < 3) {
+      return null;
+    }
+    return { artist: left, title: right };
+  }
+
+  // Single-word left & right (e.g. "Tarkan-Şımarık"): require >= 4 chars on both sides to avoid
+  // splitting short hyphenated words/terms like "K-Pop", "T-Shirt", "Hip-Hop", "X-Men".
+  if (left.length >= 4 && right.length >= 4) {
+    return { artist: left, title: right };
+  }
+
+  return null;
+}
+
 /**
  * Clean a noisy YouTube video title and optional channel name into `{ artist, title }`.
  *
  * Handles:
  * - Bracketed tags: `(Official Music Video)`, `[4K Remaster]`, `(Lyrics)`, `(feat. Guest)`
  * - Pipe-separated suffixes: `Artist - Song | Official Video`
- * - Standard `Artist - Title` (hyphen, en-dash, em-dash), `Artist: Title`, and `Artist "Song"`
+ * - Standard `Artist - Title` (spaced, half-spaced, or unspaced hyphen/en-dash/em-dash),
+ *   `Artist: Title`, and `Artist "Song"`
  * - Fallback to cleaned channel name when the title contains only the song name.
  */
 export function cleanYouTubeTitle(
@@ -113,8 +256,14 @@ export function cleanYouTubeTitle(
       artist = colonMatch[1];
       title = colonMatch[2];
     } else {
-      artist = fallbackArtist;
-      title = text;
+      const unspacedDash = trySplitUnspacedDash(text);
+      if (unspacedDash) {
+        artist = unspacedDash.artist;
+        title = unspacedDash.title;
+      } else {
+        artist = fallbackArtist;
+        title = text;
+      }
     }
   }
 

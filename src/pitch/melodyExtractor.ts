@@ -43,7 +43,16 @@ const MIN_NOTE_DURATION_SEC = 0.08;
 const ADJACENT_NOTE_GAP_SEC = 0.045;
 
 /** Minimum energy threshold (dBFS) to consider an unvoiced span as rhythmic speech/rap. */
-const RAP_MIN_DBFS = -34;
+const RAP_MIN_DBFS = -28;
+
+/** Minimum zero-crossing rate for speech/rap articulation (~480 Hz @ 16 kHz, rejects low drum rumble). */
+const RAP_MIN_ZCR = 0.06;
+
+/** Minimum first-difference high-band energy ratio to reject low-frequency percussion/bass rumble. */
+const RAP_MIN_HIGH_BAND_RATIO = 0.12;
+
+/** Minimum syllable energy onset (dB) required for a rap/spoken bar to reject flat instrumental pads. */
+const RAP_MIN_ONSET_DB = 4.0;
 
 /** Minimum duration for a rap/spoken bar (140 ms). */
 const MIN_RAP_DURATION_SEC = 0.14;
@@ -59,6 +68,16 @@ export interface NeuralPitchBackend {
     sampleRate: number,
     startTimeSec: number,
   ): Promise<PitchFrame[]>;
+}
+
+/** Optional configuration flags for offline melody & rap-bar extraction. */
+export interface MelodyExtractionOptions {
+  /**
+   * Whether to detect and emit unpitched rhythmic speech/rap bars (`isRap: true`).
+   * Defaults to `true`; pass `false` for preview Mid/Side DSP stems where centered
+   * drums/instruments remain in the vocal channel.
+   */
+  readonly includeRapBars?: boolean;
 }
 
 /** Combined offline melody analysis output. */
@@ -156,16 +175,38 @@ function computeZeroCrossingRate(samples: Float32Array): number {
 }
 
 /**
+ * Compute normalized first-order difference energy (`sum((x[i]-x[i-1])^2) / sum(x[i]^2)`).
+ * Acts as a zero-overhead high-pass spectral tilt probe: low-frequency kick/darbuka/bass
+ * rumble produces tiny ratios (< 0.05), whereas speech consonants and upper formants are >= 0.12.
+ */
+function computeHighBandEnergyRatio(samples: Float32Array): number {
+  let totalEnergy = 0;
+  let diffEnergy = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const curr = samples[i] ?? 0;
+    totalEnergy += curr * curr;
+    if (i > 0) {
+      const diff = curr - (samples[i - 1] ?? 0);
+      diffEnergy += diff * diff;
+    }
+  }
+  return totalEnergy > 1e-10 ? diffEnergy / totalEnergy : 0;
+}
+
+/**
  * Quantize smoothed `PitchFrame[]` into SingStar/UltraStar-style `NoteBar[]`,
- * preserving ~45 ms visual separation gaps between touching notes and automatically
+ * preserving ~45 ms visual separation gaps between touching notes and optionally
  * tagging unpitched high-energy speech/rap segments (`isRap: true`).
  */
 export function quantizeFramesToBars(
   frames: readonly PitchFrame[],
   zcrPerFrame?: readonly number[],
+  options?: MelodyExtractionOptions,
+  highBandRatioPerFrame?: readonly number[],
 ): NoteBar[] {
   if (frames.length === 0) return [];
 
+  const includeRapBars = options?.includeRapBars ?? true;
   const frameStepSec =
     frames.length >= 2
       ? Math.max(0.005, (frames[1]?.timeSec ?? HOP_SEC) - (frames[0]?.timeSec ?? 0))
@@ -256,65 +297,92 @@ export function quantizeFramesToBars(
       ? Math.round(median(melodicDrafts.map((b) => b.midi)))
       : DEFAULT_RAP_MIDI;
 
-  // Detect unvoiced, high-energy rhythmic speech/rap regions outside melodic bars.
-  const rmsDb = frames.map((f) => rmsToDbfs(f.rms));
-  const localPeakDb = computeLocalPeakDbfs(rmsDb, Math.round(1.0 / frameStepSec));
+  // Detect unvoiced, high-energy rhythmic speech/rap regions outside melodic bars when enabled.
   const rapDrafts: DraftBar[] = [];
-  let rapStartIdx = -1;
-  let rapMaxOnsetDb = 0;
+  if (includeRapBars) {
+    const rmsDb = frames.map((f) => rmsToDbfs(f.rms));
+    const localPeakDb = computeLocalPeakDbfs(rmsDb, Math.round(1.0 / frameStepSec));
+    let rapStartIdx = -1;
+    let rapLastActiveIdx = -1;
+    let rapGapCount = 0;
+    let rapMaxOnsetDb = 0;
 
-  const isInsideMelodic = (timeSec: number): boolean =>
-    melodicDrafts.some((b) => timeSec >= b.startSec - 0.02 && timeSec <= b.endSec + 0.02);
+    const isInsideMelodic = (timeSec: number): boolean =>
+      melodicDrafts.some((b) => timeSec >= b.startSec - 0.02 && timeSec <= b.endSec + 0.02);
 
-  const flushRapSpan = (endIdx: number): void => {
-    if (rapStartIdx < 0) return;
-    const first = frames[rapStartIdx];
-    const last = frames[endIdx];
-    if (first && last) {
-      const startSec = Math.max(0, first.timeSec - frameStepSec * 0.5);
-      const endSec = last.timeSec + frameStepSec * 0.5;
-      // Require genuine speech articulation (duration >= 140 ms + crisp energy onset >= 3 dB).
-      if (endSec - startSec >= MIN_RAP_DURATION_SEC && rapMaxOnsetDb >= 3.0) {
-        rapDrafts.push({
-          startSec,
-          endSec,
-          midi: songMedianMidi,
-          isRap: true,
-        });
+    const flushRapSpan = (): void => {
+      if (rapStartIdx < 0 || rapLastActiveIdx < rapStartIdx) {
+        rapStartIdx = -1;
+        rapLastActiveIdx = -1;
+        rapGapCount = 0;
+        rapMaxOnsetDb = 0;
+        return;
+      }
+      const first = frames[rapStartIdx];
+      const last = frames[rapLastActiveIdx];
+      if (first && last) {
+        const startSec = Math.max(0, first.timeSec - frameStepSec * 0.5);
+        const endSec = last.timeSec + frameStepSec * 0.5;
+        // Require genuine speech articulation (duration >= 140 ms + crisp energy onset >= 4 dB).
+        if (endSec - startSec >= MIN_RAP_DURATION_SEC && rapMaxOnsetDb >= RAP_MIN_ONSET_DB) {
+          rapDrafts.push({
+            startSec,
+            endSec,
+            midi: songMedianMidi,
+            isRap: true,
+          });
+        }
+      }
+      rapStartIdx = -1;
+      rapLastActiveIdx = -1;
+      rapGapCount = 0;
+      rapMaxOnsetDb = 0;
+    };
+
+    const maxRapGapFrames = Math.max(1, Math.round(0.08 / frameStepSec));
+
+    for (let i = 0; i < frames.length; i++) {
+      const f = frames[i];
+      if (!f) continue;
+      const db = rmsDb[i] ?? -100;
+      const prevDb = i >= 2 ? (rmsDb[i - 2] ?? -100) : -100;
+      const peakDb = localPeakDb[i] ?? -100;
+      const zcr = zcrPerFrame ? (zcrPerFrame[i] ?? 0.1) : 0.1;
+      const highBandRatio = highBandRatioPerFrame
+        ? (highBandRatioPerFrame[i] ?? RAP_MIN_HIGH_BAND_RATIO)
+        : RAP_MIN_HIGH_BAND_RATIO;
+
+      // Unvoiced high-energy speech/rap criterion: loud enough (> -28 dBFS), low pitch periodicity,
+      // not already claimed by a melodic note, and speech-like upper-band articulation.
+      const isRapFrame =
+        !f.voiced &&
+        !isInsideMelodic(f.timeSec) &&
+        f.confidence < 0.65 &&
+        db > RAP_MIN_DBFS &&
+        db > peakDb - 20 &&
+        zcr >= RAP_MIN_ZCR &&
+        highBandRatio >= RAP_MIN_HIGH_BAND_RATIO;
+
+      if (isRapFrame) {
+        if (rapStartIdx < 0) rapStartIdx = i;
+        rapLastActiveIdx = i;
+        rapGapCount = 0;
+        const onsetDb = db - prevDb;
+        if (onsetDb > rapMaxOnsetDb) rapMaxOnsetDb = onsetDb;
+      } else if (rapStartIdx >= 0) {
+        if (f.voiced || isInsideMelodic(f.timeSec)) {
+          flushRapSpan();
+        } else {
+          rapGapCount++;
+          if (rapGapCount > maxRapGapFrames) {
+            flushRapSpan();
+          }
+        }
       }
     }
-    rapStartIdx = -1;
-    rapMaxOnsetDb = 0;
-  };
-
-  for (let i = 0; i < frames.length; i++) {
-    const f = frames[i];
-    if (!f) continue;
-    const db = rmsDb[i] ?? -100;
-    const prevDb = i >= 2 ? (rmsDb[i - 2] ?? -100) : -100;
-    const peakDb = localPeakDb[i] ?? -100;
-    const zcr = zcrPerFrame ? (zcrPerFrame[i] ?? 0.1) : 0.1;
-
-    // Unvoiced high-energy speech/rap criterion: loud enough, low pitch periodicity,
-    // not already claimed by a melodic note, and non-DC articulation.
-    const isRapFrame =
-      !f.voiced &&
-      !isInsideMelodic(f.timeSec) &&
-      f.confidence < 0.65 &&
-      db > RAP_MIN_DBFS &&
-      db > peakDb - 24 &&
-      zcr > 0.02;
-
-    if (isRapFrame) {
-      if (rapStartIdx < 0) rapStartIdx = i;
-      const onsetDb = db - prevDb;
-      if (onsetDb > rapMaxOnsetDb) rapMaxOnsetDb = onsetDb;
-    } else if (rapStartIdx >= 0) {
-      flushRapSpan(i - 1);
+    if (rapStartIdx >= 0) {
+      flushRapSpan();
     }
-  }
-  if (rapStartIdx >= 0) {
-    flushRapSpan(frames.length - 1);
   }
 
   // Merge melodic and rap bars chronologically and enforce ~45 ms gap between touching bars.
@@ -356,12 +424,13 @@ export function quantizeFramesToBars(
  *
  * Uses pure-TypeScript MPM with 20 ms hop (~80–150 ms for a 30 s clip), acoustic silence gating
  * (`-48 dBFS` absolute and `-28 dB` relative to local phrase peak), octave-continuity smoothing,
- * ~45 ms visual separation gaps, and automatic `isRap` tagging.
+ * ~45 ms visual separation gaps, and optional `isRap` tagging (`options.includeRapBars`, default `true`).
  */
 export function extractMelodyFromVocalStem(
   mono16k: Float32Array,
   sampleRate: number = 16000,
   startTimeSec: number = 0,
+  options?: MelodyExtractionOptions,
 ): MelodyExtractionResult {
   if (mono16k.length === 0 || sampleRate <= 0) {
     return { frames: [], bars: [] };
@@ -377,6 +446,7 @@ export function extractMelodyFromVocalStem(
   const rawFrames: PitchFrame[] = [];
   const rawRmsDb: number[] = [];
   const zcrPerFrame: number[] = [];
+  const highBandRatioPerFrame: number[] = [];
   const sliceBuf = new Float32Array(windowSamples);
 
   for (let i = 0; i < numFrames; i++) {
@@ -395,6 +465,7 @@ export function extractMelodyFromVocalStem(
     const db = rmsToDbfs(mpm.rms);
     rawRmsDb.push(db);
     zcrPerFrame.push(computeZeroCrossingRate(sliceBuf));
+    highBandRatioPerFrame.push(computeHighBandEnergyRatio(sliceBuf));
 
     const midi = mpm.f0Hz > 0 ? hzToMidi(mpm.f0Hz) : 0;
     rawFrames.push({
@@ -424,7 +495,7 @@ export function extractMelodyFromVocalStem(
   });
 
   const frames = smoothOctaveContinuity(gatedFrames);
-  const bars = quantizeFramesToBars(frames, zcrPerFrame);
+  const bars = quantizeFramesToBars(frames, zcrPerFrame, options, highBandRatioPerFrame);
 
   return { frames, bars };
 }
@@ -438,9 +509,10 @@ export async function extractMelodyWithBackend(
   backend: NeuralPitchBackend,
   sampleRate: number = 16000,
   startTimeSec: number = 0,
+  options?: MelodyExtractionOptions,
 ): Promise<MelodyExtractionResult> {
   const rawFrames = await backend.extractFrames(mono16k, sampleRate, startTimeSec);
   const frames = smoothOctaveContinuity(rawFrames);
-  const bars = quantizeFramesToBars(frames);
+  const bars = quantizeFramesToBars(frames, undefined, options);
   return { frames, bars };
 }

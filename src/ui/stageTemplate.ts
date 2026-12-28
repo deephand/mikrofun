@@ -32,23 +32,26 @@ function buildHeaderMarkup(): string {
             >
               <defs>
                 <clipPath id="mf-mic-mesh">
-                  <circle cx="20" cy="14.2" r="4.1" />
+                  <circle cx="20" cy="14.2" r="3.3" />
                 </clipPath>
               </defs>
-              <rect x="1.25" y="1.25" width="37.5" height="37.5" rx="10" fill="#09090f" stroke="rgba(255,255,255,0.18)" stroke-width="1.5" />
-              <rect x="8.5" y="10" width="3.4" height="20" rx="1.7" fill="#f4f4f5" />
-              <rect x="28.1" y="10" width="3.4" height="20" rx="1.7" fill="#f4f4f5" />
-              <rect x="13.4" y="12.5" width="3.4" height="15" rx="1.7" fill="#d4d4d8" fill-opacity="0.78" />
-              <rect x="23.2" y="12.5" width="3.4" height="15" rx="1.7" fill="#d4d4d8" fill-opacity="0.78" />
-              <rect x="18.5" y="21" width="3" height="9" rx="1.5" fill="#34d399" />
-              <rect x="17.6" y="18.2" width="4.8" height="1.4" rx="0.7" fill="#6ee7b7" />
-              <circle cx="20" cy="14.2" r="4.1" fill="#34d399" />
-              <g clip-path="url(#mf-mic-mesh)" stroke="#09090f" stroke-width="0.95" stroke-linecap="round">
-                <line x1="15.5" y1="12.5" x2="24.5" y2="12.5" />
-                <line x1="15.5" y1="14.2" x2="24.5" y2="14.2" />
-                <line x1="15.5" y1="15.9" x2="24.5" y2="15.9" />
-                <line x1="18.4" y1="10.2" x2="18.4" y2="18.2" stroke-opacity="0.55" />
-                <line x1="21.6" y1="10.2" x2="21.6" y2="18.2" stroke-opacity="0.55" />
+              <rect x="2" y="2" width="36" height="36" rx="10" fill="#0d0e14" stroke="rgba(255,255,255,0.16)" stroke-width="1.5" />
+              <rect x="7.5" y="10" width="3.0" height="20" rx="1.5" fill="#f4f4f5" />
+              <rect x="12.7" y="15" width="3.0" height="15" rx="1.5" fill="#a1a1aa" />
+              <rect x="18.5" y="20.5" width="3.0" height="9.5" rx="1.5" fill="#34d399" />
+              <rect x="24.3" y="15" width="3.0" height="15" rx="1.5" fill="#a1a1aa" />
+              <rect x="29.5" y="10" width="3.0" height="20" rx="1.5" fill="#f4f4f5" />
+              <circle cx="20" cy="14.2" r="3.3" fill="#34d399" />
+              <g clip-path="url(#mf-mic-mesh)">
+                <line x1="16.5" y1="14.2" x2="23.5" y2="14.2" stroke="#0d0e14" stroke-width="1.0" />
+                <circle cx="18.6" cy="12.6" r="0.45" fill="#0d0e14" fill-opacity="0.65" />
+                <circle cx="20.0" cy="12.3" r="0.45" fill="#0d0e14" fill-opacity="0.65" />
+                <circle cx="21.4" cy="12.6" r="0.45" fill="#0d0e14" fill-opacity="0.65" />
+                <circle cx="19.2" cy="11.4" r="0.4" fill="#0d0e14" fill-opacity="0.65" />
+                <circle cx="20.8" cy="11.4" r="0.4" fill="#0d0e14" fill-opacity="0.65" />
+                <circle cx="19.0" cy="15.6" r="0.4" fill="#0d0e14" fill-opacity="0.65" />
+                <circle cx="20.0" cy="15.8" r="0.4" fill="#0d0e14" fill-opacity="0.65" />
+                <circle cx="21.0" cy="15.6" r="0.4" fill="#0d0e14" fill-opacity="0.65" />
               </g>
             </svg>
             <div class="text-base font-extrabold tracking-tight text-white">MikroFun</div>
@@ -75,6 +78,16 @@ function buildHeaderMarkup(): string {
             aria-live="polite"
             class="inline-flex items-center gap-2 px-3 py-1.5 rounded-full border border-emerald-400/35 bg-zinc-900/90 text-xs font-semibold text-emerald-100 max-w-full min-w-0"
           >
+            <svg
+              data-testid="live-status-spinner"
+              class="hidden w-3.5 h-3.5 animate-spin text-amber-300 shrink-0"
+              viewBox="0 0 24 24"
+              fill="none"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.5" stroke-opacity="0.25"></circle>
+              <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"></path>
+            </svg>
             <span data-testid="live-status-dot" class="w-2 h-2 rounded-full bg-emerald-400 shrink-0"></span>
             <span data-testid="live-status-text" class="truncate tabular-nums">Ready</span>
           </div>
@@ -82,15 +95,10 @@ function buildHeaderMarkup(): string {
           <div class="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              data-testid="open-lyrics-modal"
-              class="px-3 py-1.5 rounded-lg bg-zinc-900/90 hover:bg-zinc-800 border border-white/10 text-xs font-medium text-zinc-200 transition cursor-pointer"
-            >Paste Lyrics</button>
-            <button
-              type="button"
               data-testid="open-cache-modal"
               class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900/90 hover:bg-zinc-800 border border-white/10 text-xs font-medium text-zinc-200 transition cursor-pointer"
             >
-              <span>Cache</span>
+              <span>Saved</span>
               <span data-testid="cache-count-badge" class="px-1.5 py-0.5 rounded-md bg-violet-500/25 text-violet-200 text-xs font-bold leading-none">0</span>
             </button>
 
@@ -163,7 +171,7 @@ function buildHeaderMarkup(): string {
                   <div class="pt-2 border-t border-white/10 space-y-1.5">
                     <div class="flex items-center justify-between gap-2">
                       <span class="text-zinc-200 font-medium">Advanced Audio Separation</span>
-                      <button type="button" data-testid="advanced-separation-btn" aria-pressed="false" title="Use heavier neural vocal separation model" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium bg-zinc-900/80 border-white/10 text-zinc-300 hover:border-white/25 transition cursor-pointer">Off</button>
+                      <button type="button" data-testid="advanced-separation-btn" aria-pressed="false" title="Use heavier neural vocal separation model" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-zinc-900/80 border-white/10 text-zinc-300 hover:border-white/25 transition cursor-pointer">Off</button>
                     </div>
                     <p data-testid="advanced-separation-warning" class="px-2.5 py-1.5 rounded-lg border border-amber-400/25 bg-amber-500/10 text-xs text-amber-200/90 leading-snug transition-colors">
                       Warning: Uses significantly more RAM/VRAM and takes much longer to download &amp; separate.
@@ -200,6 +208,16 @@ function buildHeaderMarkup(): string {
                       <span data-testid="lyric-offset-value" class="font-mono tabular-nums text-xs w-14 text-center">0 ms</span>
                       <button type="button" data-testid="lyric-offset-inc" class="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 cursor-pointer">+</button>
                     </div>
+                  </div>
+                  <div class="pt-1.5 border-t border-white/10">
+                    <button
+                      type="button"
+                      data-testid="settings-open-cache-btn"
+                      class="w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl bg-zinc-900/80 hover:bg-zinc-800 border border-white/10 text-xs font-medium text-zinc-200 transition cursor-pointer"
+                    >
+                      <span>Saved Songs</span>
+                      <span data-testid="settings-cache-count" class="px-1.5 py-0.5 rounded-md bg-violet-500/25 text-violet-200 text-xs font-bold leading-none">0</span>
+                    </button>
                   </div>
                 </div>
               </div>
@@ -241,13 +259,23 @@ function buildStageMarkup(): string {
                 data-testid="track-source-badge"
                 class="px-2.5 py-0.5 rounded-full text-xs font-bold tracking-wide bg-violet-500/20 text-violet-200 border border-violet-400/35"
               >Single-Tab Studio</span>
+              <button
+                type="button"
+                data-testid="open-lyrics-modal"
+                data-action="open-lyrics"
+                title="Provide Lyrics"
+                class="group inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-white/15 bg-white/8 hover:bg-violet-500/30 hover:border-violet-300/70 text-xs font-semibold text-zinc-200 hover:text-white transition cursor-pointer"
+              >
+                <span data-testid="track-lyrics-pill-label" class="group-hover:hidden">Lyrics</span>
+                <span class="hidden group-hover:inline">Provide Lyrics</span>
+              </button>
               <span data-testid="track-meta-note" class="text-xs text-zinc-400 truncate">Local browser vocal removal</span>
             </div>
             <h1 data-testid="track-title" class="mt-1 text-base sm:text-lg font-bold text-white leading-tight truncate">
               Ready to Sing
             </h1>
             <div class="flex flex-wrap items-center gap-2 mt-0.5">
-              <p data-testid="track-artist" class="text-xs text-zinc-300 truncate">Paste a YouTube link above or open Cache</p>
+              <p data-testid="track-artist" class="text-xs text-zinc-300 truncate">Paste a YouTube link above or open Saved</p>
               <button
                 type="button"
                 data-testid="jump-vocals-btn"
@@ -298,22 +326,42 @@ function buildStageMarkup(): string {
         <!-- Honest 5-Step Capture / Model Loading / Separation HUD -->
         <div
           data-testid="capture-hud"
-          class="hidden stage-glass-strong rounded-2xl px-4 py-3 border-violet-400/35 max-w-4xl w-full mx-auto space-y-2.5"
+          class="hidden stage-glass-strong rounded-2xl px-4 py-3 border-violet-400/35 max-w-4xl w-full mx-auto space-y-2.5 overflow-hidden"
         >
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-2 min-w-0">
+          <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">
+            <div class="flex items-center gap-2 flex-1 min-w-0">
+              <svg
+                data-testid="capture-spinner"
+                class="hidden w-4 h-4 animate-spin text-amber-300 shrink-0"
+                viewBox="0 0 24 24"
+                fill="none"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.5" stroke-opacity="0.25"></circle>
+                <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"></path>
+              </svg>
               <span data-testid="capture-dot" class="w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse shrink-0"></span>
-              <span data-testid="capture-message" class="text-xs sm:text-sm font-semibold text-zinc-100">Preparing pipeline…</span>
+              <span data-testid="capture-message" class="text-xs sm:text-sm font-semibold text-zinc-100 leading-snug break-words min-w-0">Preparing pipeline…</span>
             </div>
             <span data-testid="capture-model-badge" class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-300 border border-amber-400/35 shrink-0">
-              Preview DSP · Mid/Side
+              Fast Mode
             </span>
           </div>
 
           <div data-testid="capture-steps" class="flex flex-wrap items-center gap-1.5 text-xs">
-            <span data-testid="capture-step-1" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">1. Lyrics</span>
+            <span data-testid="capture-step-1" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">1. AI Model</span>
             <span class="text-zinc-500" aria-hidden="true">›</span>
-            <span data-testid="capture-step-2" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">2. AI Model</span>
+            <button
+              type="button"
+              data-testid="capture-step-2"
+              data-action="open-lyrics"
+              data-step-state="pending"
+              title="Provide Lyrics"
+              class="group px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 hover:border-violet-300/80 hover:bg-violet-500/35 hover:text-white text-zinc-400 font-medium transition cursor-pointer"
+            >
+              <span data-testid="capture-step-2-label" class="group-hover:hidden">2. Lyrics</span>
+              <span class="hidden group-hover:inline">Provide Lyrics</span>
+            </button>
             <span class="text-zinc-500" aria-hidden="true">›</span>
             <span data-testid="capture-step-3" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">3. Capture</span>
             <span class="text-zinc-500" aria-hidden="true">›</span>
@@ -327,8 +375,8 @@ function buildStageMarkup(): string {
           </div>
 
           <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-300">
-            <span data-testid="capture-stats" class="tabular-nums">Captured 0.0s · Separated 0.0s</span>
-            <div class="flex flex-wrap items-center gap-2">
+            <span data-testid="capture-stats" class="tabular-nums min-w-0 break-words">Captured 0.0s · Separated 0.0s</span>
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
               <button type="button" data-testid="capture-save-btn" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition cursor-pointer">Stop & Sing Now</button>
               <button type="button" data-testid="capture-cancel-btn" class="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs font-medium transition cursor-pointer">Cancel</button>
             </div>
@@ -350,7 +398,6 @@ function buildStageMarkup(): string {
             <div class="px-3.5 py-1.5 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 text-xs">
               <div class="flex items-center gap-2 min-w-0">
                 <span class="font-semibold text-zinc-200">Melody Ribbon</span>
-                <span class="hidden sm:inline text-zinc-400">· 3.8s Lookahead</span>
                 <span data-testid="pitch-bar-count" class="px-1.5 py-0.5 rounded bg-white/10 text-xs font-mono text-zinc-300 tabular-nums">0 bars</span>
               </div>
               <span
@@ -419,17 +466,12 @@ function buildModalsMarkup(): string {
       <div class="stage-glass-strong rounded-2xl max-w-xl w-full p-5 shadow-2xl max-h-[85vh] flex flex-col gap-4">
         <div class="flex items-center justify-between">
           <div>
-            <h2 class="text-base font-bold text-white">OPFS Instant-Replay Cache</h2>
-            <p class="text-xs text-zinc-400">Separated YouTube stems saved locally in browser OPFS.</p>
+            <h2 class="text-base font-bold text-white">Saved Songs</h2>
+            <p class="text-xs text-zinc-400">Songs saved in your browser for instant replay.</p>
           </div>
           <button type="button" data-testid="cache-modal-close" class="px-2 py-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 text-xs cursor-pointer">✕</button>
         </div>
-        <div data-testid="cache-modal-list" class="space-y-2 overflow-y-auto pr-1 max-h-72"></div>
-        <div class="pt-3 border-t border-white/10">
-          <label class="block text-xs font-semibold text-zinc-200 mb-1">Optional WebGPU ONNX Model URL (mdx-voc-ft)</label>
-          <input data-testid="onnx-model-url-input" type="url" placeholder="https://.../mdx-voc-ft.onnx (leave blank for instant Mid/Side DSP preview)" class="w-full px-3 py-2 rounded-xl bg-zinc-950/90 border border-white/15 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-violet-400" />
-          <p class="text-xs text-zinc-400 mt-1">When blank, live YouTube tab capture uses zero-download Mid/Side DSP preview (clearly badged on stage).</p>
-        </div>
+        <div data-testid="cache-modal-list" class="space-y-2 overflow-y-auto pr-1 max-h-80"></div>
       </div>
     </div>
   `;
