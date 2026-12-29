@@ -37,6 +37,12 @@ import {
   roformerStftForward,
   runRoformerSegmented,
 } from './roformerStft';
+import {
+  createWebGpuMdxStft,
+  type WebGpuBufferLike,
+  type WebGpuDeviceLike,
+  type WebGpuMdxStftEngine,
+} from './webgpuMdxStft';
 
 const DOWNLOAD_PROGRESS_THROTTLE_MS = 100;
 const MODEL_CACHE_NAME = 'mikrofun-models-v1';
@@ -73,6 +79,7 @@ export type SeparationWorkerResponse =
       readonly activeModelId: SeparationModelId;
       readonly executionProvider: 'webgpu' | 'wasm' | 'dsp';
       readonly isPreviewDsp: boolean;
+      readonly webgpuStftActive?: boolean;
       readonly note?: string;
     }
   | {
@@ -98,7 +105,17 @@ interface MinimalWorkerScope {
 interface OrtTensorLike {
   readonly data: Float32Array | ArrayLike<number>;
   readonly dims: readonly number[];
+  readonly location?: string;
+  readonly gpuBuffer?: WebGpuBufferLike;
   dispose?(): void;
+}
+
+interface OrtTensorCtorLike {
+  new (type: 'float32', data: Float32Array, dims: readonly number[]): OrtTensorLike;
+  fromGpuBuffer?(
+    buffer: WebGpuBufferLike,
+    options: { readonly dataType: 'float32'; readonly dims: readonly number[] }
+  ): OrtTensorLike;
 }
 
 interface OrtValueMetadataLike {
@@ -122,7 +139,8 @@ const workerScope = globalThis as unknown as MinimalWorkerScope;
 let activeModelId: SeparationModelId = 'dsp-midside';
 let activeOnnxArch: OnnxModelArch = 'waveform-3d';
 let ortSession: OrtSessionLike | null = null;
-let ortTensorCtor: (new (type: 'float32', data: Float32Array, dims: readonly number[]) => OrtTensorLike) | null = null;
+let ortTensorCtor: OrtTensorCtorLike | null = null;
+let webGpuStft: WebGpuMdxStftEngine | null = null;
 
 function formatMegabytes(bytes: number): string {
   return (bytes / (1024 * 1024)).toFixed(1);
@@ -421,6 +439,10 @@ function runMidSideDsp(chunk: AudioChunk, modelId: SeparationModelId): Separated
 }
 
 async function releaseSession(): Promise<void> {
+  if (webGpuStft) {
+    webGpuStft.dispose();
+    webGpuStft = null;
+  }
   if (!ortSession) {
     return;
   }
@@ -456,6 +478,7 @@ async function handleInit(
       activeModelId,
       executionProvider: 'dsp',
       isPreviewDsp: true,
+      webgpuStftActive: false,
       note: modelUrl
         ? undefined
         : 'Preview-only Mid/Side DSP active (attach an ONNX model URL for neural WebGPU separation).',
@@ -463,11 +486,17 @@ async function handleInit(
     return;
   }
 
-  const modelBytes = await loadModelBytesWithCacheAndMirrors(requestId, modelUrl);
+  let modelBytes: Uint8Array | null = await loadModelBytesWithCacheAndMirrors(requestId, modelUrl);
+  const modelByteLength = modelBytes.byteLength;
   const ort = await import('onnxruntime-web');
   // Single-threaded WASM avoids SharedArrayBuffer errors on static hosts without COOP/COEP headers (e.g. GitHub Pages).
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.simd = true;
+  try {
+    ort.env.webgpu.powerPreference = 'high-performance';
+  } catch {
+    // Ignore read-only or unavailable webgpu flags.
+  }
 
   const providers: ('webgpu' | 'wasm')[] = preferWebGpu ? ['webgpu', 'wasm'] : ['wasm'];
   let chosenProvider: 'webgpu' | 'wasm' = 'wasm';
@@ -475,8 +504,8 @@ async function handleInit(
   for (const provider of providers) {
     postInitProgress(requestId, {
       phase: 'compiling',
-      loadedBytes: modelBytes.byteLength,
-      totalBytes: modelBytes.byteLength,
+      loadedBytes: modelByteLength,
+      totalBytes: modelByteLength,
       percent: 100,
       executionProvider: provider,
       message:
@@ -485,32 +514,78 @@ async function handleInit(
           : 'Initializing WASM vocal-removal model…',
     });
 
+    if (provider === 'webgpu') {
+      const webgpuEp = [{ name: 'webgpu' as const, powerPreference: 'high-performance' as const }];
+      try {
+        // First try zero-copy WebGPU IO Binding (`preferredOutputLocation: 'gpu-buffer'`).
+        const session = await ort.InferenceSession.create(modelBytes, {
+          executionProviders: webgpuEp,
+          graphOptimizationLevel: 'extended',
+          preferredOutputLocation: 'gpu-buffer',
+        });
+        ortSession = session as unknown as OrtSessionLike;
+        ortTensorCtor = ort.Tensor as unknown as OrtTensorCtorLike;
+        activeModelId = modelId;
+        activeOnnxArch = detectOnnxArchitecture(ortSession, modelId);
+        chosenProvider = 'webgpu';
+        break;
+      } catch (ioErr) {
+        console.warn(
+          '[MikroFun] WebGPU session with preferredOutputLocation="gpu-buffer" failed, retrying standard WebGPU:',
+          ioErr
+        );
+      }
+
+      try {
+        const session = await ort.InferenceSession.create(modelBytes, {
+          executionProviders: webgpuEp,
+          graphOptimizationLevel: 'extended',
+        });
+        ortSession = session as unknown as OrtSessionLike;
+        ortTensorCtor = ort.Tensor as unknown as OrtTensorCtorLike;
+        activeModelId = modelId;
+        activeOnnxArch = detectOnnxArchitecture(ortSession, modelId);
+        chosenProvider = 'webgpu';
+        break;
+      } catch (webgpuErr) {
+        console.warn('[MikroFun] WebGPU session failed, falling back to WASM:', webgpuErr);
+      }
+      continue;
+    }
+
     try {
-      const executionProviders =
-        provider === 'webgpu'
-          ? [{ name: 'webgpu' as const, powerPreference: 'high-performance' as const }]
-          : ['wasm' as const];
       const session = await ort.InferenceSession.create(modelBytes, {
-        executionProviders,
-        graphOptimizationLevel: 'all',
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'extended',
       });
       ortSession = session as unknown as OrtSessionLike;
-      ortTensorCtor = ort.Tensor as unknown as typeof ortTensorCtor;
+      ortTensorCtor = ort.Tensor as unknown as OrtTensorCtorLike;
       activeModelId = modelId;
       activeOnnxArch = detectOnnxArchitecture(ortSession, modelId);
-      chosenProvider = provider;
+      chosenProvider = 'wasm';
       break;
-    } catch {
-      if (provider === 'wasm') {
-        throw new Error(`Failed to initialize ONNX model '${modelId}' from ${modelUrl}.`);
-      }
+    } catch (wasmErr) {
+      console.warn('[MikroFun] WASM session initialization failed:', wasmErr);
+      throw new Error(`Failed to initialize ONNX model '${modelId}' from ${modelUrl}.`);
+    }
+  }
+
+  // Release the ~67 MB model byte buffer immediately after session creation so mobile browsers can reclaim RAM.
+  modelBytes = null;
+
+  // Initialize custom WebGPU WGSL MDX STFT/iSTFT on ORT's WebGPU device (created with full adapter limits).
+  if (chosenProvider === 'webgpu' && activeOnnxArch === 'mdx-4d') {
+    const gpuDevice = (ort.env.webgpu as { readonly device?: unknown } | undefined)
+      ?.device as WebGpuDeviceLike | undefined;
+    if (gpuDevice && typeof gpuDevice.createShaderModule === 'function') {
+      webGpuStft = await createWebGpuMdxStft(gpuDevice);
     }
   }
 
   postInitProgress(requestId, {
     phase: 'ready',
-    loadedBytes: modelBytes.byteLength,
-    totalBytes: modelBytes.byteLength,
+    loadedBytes: modelByteLength,
+    totalBytes: modelByteLength,
     percent: 100,
     executionProvider: chosenProvider,
     message:
@@ -525,12 +600,13 @@ async function handleInit(
     activeModelId,
     executionProvider: chosenProvider,
     isPreviewDsp: false,
+    webgpuStftActive: webGpuStft !== null,
   });
 }
 
 async function runMdxChunk(
   session: OrtSessionLike,
-  TensorCtor: new (type: 'float32', data: Float32Array, dims: readonly number[]) => OrtTensorLike,
+  TensorCtor: OrtTensorCtorLike,
   chunk: AudioChunk,
   n: number,
   inputName: string,
@@ -547,6 +623,38 @@ async function runMdxChunk(
     stereo44k.left,
     stereo44k.right,
     async (segLeft, segRight) => {
+      // Fast path: custom WebGPU WGSL STFT/iSTFT + zero-copy GPU IO Binding
+      if (webGpuStft && typeof TensorCtor.fromGpuBuffer === 'function') {
+        let inputTensor: OrtTensorLike | undefined;
+        let rawOut: OrtTensorLike | undefined;
+        try {
+          const specGpuBuf = webGpuStft.encodeForward(segLeft, segRight);
+          inputTensor = TensorCtor.fromGpuBuffer(specGpuBuf, {
+            dataType: 'float32',
+            dims: [1, 4, MDX_DIM_F, MDX_DIM_T],
+          });
+          const outputs = await session.run({ [inputName]: inputTensor });
+          rawOut = outputs[firstOutputName];
+          if (!rawOut) {
+            throw new Error('MDX ONNX separation model returned an empty output map.');
+          }
+          if (rawOut.location === 'gpu-buffer' && rawOut.gpuBuffer) {
+            return await webGpuStft.decodeInverseFromGpuBuffer(rawOut.gpuBuffer, 1.0);
+          }
+          const outFloat =
+            rawOut.data instanceof Float32Array ? rawOut.data : Float32Array.from(rawOut.data);
+          return await webGpuStft.decodeInverseFromCpu(outFloat, 1.0);
+        } catch (gpuErr) {
+          console.warn('[MikroFun] WebGPU MDX STFT runtime error — falling back to CPU STFT:', gpuErr);
+          webGpuStft.dispose();
+          webGpuStft = null;
+        } finally {
+          inputTensor?.dispose?.();
+          rawOut?.dispose?.();
+        }
+      }
+
+      // Standard CPU stereo-packed STFT/iSTFT fallback
       const specIn = mdxStftForward(segLeft, segRight, true);
       const inputTensor = new TensorCtor('float32', specIn, [1, 4, MDX_DIM_F, MDX_DIM_T]);
       let rawOut: OrtTensorLike | undefined;

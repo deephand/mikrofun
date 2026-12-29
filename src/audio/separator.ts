@@ -105,6 +105,8 @@ export interface SeparatorStatus {
   /** True whenever the zero-download Mid/Side preview fallback is active instead of neural ONNX. */
   readonly isPreviewDsp: boolean;
   readonly webgpuAvailable: boolean;
+  /** True when the custom WebGPU WGSL MDX STFT/iSTFT + IO-binding engine is active. */
+  readonly webgpuStftActive: boolean;
   readonly note?: string;
 }
 
@@ -127,6 +129,7 @@ export class ChunkSeparator {
     executionProvider: 'dsp',
     isPreviewDsp: true,
     webgpuAvailable: false,
+    webgpuStftActive: false,
   };
 
   getStatus(): SeparatorStatus {
@@ -159,6 +162,7 @@ export class ChunkSeparator {
         executionProvider: 'dsp',
         isPreviewDsp: true,
         webgpuAvailable: false,
+        webgpuStftActive: false,
         note: 'Preview-only Mid/Side DSP active (inline non-Worker environment).',
       };
       return this.status;
@@ -198,6 +202,7 @@ export class ChunkSeparator {
       executionProvider: response.executionProvider,
       isPreviewDsp: response.isPreviewDsp,
       webgpuAvailable,
+      webgpuStftActive: Boolean(response.webgpuStftActive),
       ...(response.note !== undefined ? { note: response.note } : {}),
     };
     return this.status;
@@ -262,6 +267,7 @@ export class ChunkSeparator {
       executionProvider: 'dsp',
       isPreviewDsp: true,
       webgpuAvailable: this.status.webgpuAvailable,
+      webgpuStftActive: false,
     };
   }
 

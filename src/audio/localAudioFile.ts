@@ -68,6 +68,7 @@ export interface LocalChunkRange {
 export interface LocalChunkPlan {
   readonly chunkDurationSec: number;
   readonly overlapSec: number;
+  readonly targetSampleRate: number;
   readonly ranges: readonly LocalChunkRange[];
   readonly totalChunks: number;
 }
@@ -517,9 +518,13 @@ export async function computeLocalAudioSongId(bytes: Uint8Array): Promise<string
   const subtle = globalThis.crypto?.subtle;
   if (subtle) {
     try {
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      const digest = await subtle.digest('SHA-256', copy.buffer);
+      const bufferForHash =
+        bytes.buffer instanceof ArrayBuffer &&
+        bytes.byteOffset === 0 &&
+        bytes.byteLength === bytes.buffer.byteLength
+          ? bytes.buffer
+          : bytes.slice().buffer;
+      const digest = await subtle.digest('SHA-256', bufferForHash);
       const hashBytes = new Uint8Array(digest);
       let hex = '';
       for (let i = 0; i < 6; i++) {
@@ -555,7 +560,12 @@ export function isSupportedLocalAudioFile(file: File): boolean {
  * Decode a local audio `File` (MP3, WAV, M4A, AAC, OGG, FLAC, OPUS, WebM) into stereo
  * `Float32Array` PCM alongside parsed ID3 tags and a deterministic `local-<12hex>` song ID.
  *
- * Duplicates mono tracks to stereo and throws a clean consumer-friendly error if decoding fails.
+ * Mobile-memory safe (zero whole-song copies):
+ *  - Parses ID3 tags and SHA-256 songId BEFORE passing `arrayBuffer` directly to `decodeAudioData`.
+ *  - Uses the browser's default `AudioContext()` (no forced sampleRate option on iOS Safari).
+ *  - Retains `audioBuffer.getChannelData()` views directly (sharing channel 0 for mono) without
+ *    whole-song `.slice()` or whole-song resampling; per-chunk resampling to 44.1 kHz happens
+ *    lazily inside `extractAudioChunkAt()`.
  */
 export async function decodeLocalAudioFile(file: File): Promise<DecodedLocalAudio> {
   if (file.size <= 0) {
@@ -583,40 +593,24 @@ export async function decodeLocalAudioFile(file: File): Promise<DecodedLocalAudi
     throw new Error('Your browser does not support Web Audio decoding for local audio files.');
   }
 
-  let ctx: AudioContext;
+  const ctx = new AudioCtxCtor();
   try {
-    ctx = new AudioCtxCtor({ sampleRate: MDX_SAMPLE_RATE });
-  } catch {
-    ctx = new AudioCtxCtor();
-  }
-  try {
-    // Pass a detached-safe copy so `bytes` stays valid if any consumer inspects it concurrently.
-    const audioBuffer = await ctx.decodeAudioData(arrayBuffer.slice(0));
+    // Pass `arrayBuffer` directly without `.slice(0)` — ID3 and songId are already computed.
+    const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
     if (audioBuffer.length <= 0 || audioBuffer.duration <= 0 || audioBuffer.numberOfChannels <= 0) {
       throw new Error('This audio file contains no playable audio.');
     }
 
-    const rawLeft = audioBuffer.getChannelData(0).slice();
-    const rawRight =
-      audioBuffer.numberOfChannels >= 2 ? audioBuffer.getChannelData(1).slice() : rawLeft.slice();
-
-    let sampleRate = audioBuffer.sampleRate;
-    let left: Float32Array = rawLeft;
-    let right: Float32Array = rawRight;
-    // Normalize to 44.1 kHz once up front if the browser ignored `{ sampleRate: 44100 }`
-    // so MDX/RoFormer separation performs zero per-chunk resampling and uses ~8.8% less RAM.
-    if (sampleRate > 0 && sampleRate !== MDX_SAMPLE_RATE) {
-      const resampled = resampleStereo(rawLeft, rawRight, sampleRate, MDX_SAMPLE_RATE);
-      left = resampled.left;
-      right = resampled.right;
-      sampleRate = MDX_SAMPLE_RATE;
-    }
+    // Keep AudioBuffer channel views directly (zero whole-song copy; mono shares left reference).
+    const left: Float32Array = audioBuffer.getChannelData(0);
+    const right: Float32Array =
+      audioBuffer.numberOfChannels >= 2 ? audioBuffer.getChannelData(1) : left;
 
     return {
       songId,
       fileName: file.name,
-      sampleRate,
-      durationSec: sampleRate > 0 ? left.length / sampleRate : audioBuffer.duration,
+      sampleRate: audioBuffer.sampleRate,
+      durationSec: audioBuffer.duration,
       left,
       right,
       id3,
@@ -686,10 +680,10 @@ function buildChunkRanges(
  * Compute a model-aware lazy chunking plan for a decoded local audio file.
  *
  * - For MDX-Voc-FT / MDX-Karaoke: uses MDX-native single-pass chunks (`253,440` samples = `5.747 s`
- *   at `44.1 kHz` with `0.50 s` COLA overlap) so each chunk runs **1** ONNX pass (instead of 2)
- *   with full `MDX_TRIM` zero-padding on both edges.
- * - For BS-RoFormer: uses `8.0 s` (`352,800`-sample single-pass) chunks with `1.0 s` overlap.
- * - For DSP / other models: uses `8.0 s` chunks with `1.5 s` overlap.
+ *   at `44.1 kHz` with `0.50 s` COLA overlap) and sets `targetSampleRate = 44100` (for real audio
+ *   `>= 8 kHz`) so `extractAudioChunkAt` resamples 1 chunk (~1 MB) at a time instead of the whole song.
+ * - For BS-RoFormer: uses `8.0 s` (`352,800`-sample single-pass) chunks with `1.0 s` overlap and `44100 Hz`.
+ * - For DSP / other models: uses `8.0 s` chunks with `1.5 s` overlap at native `sampleRate`.
  */
 export function getLocalChunkPlan(
   totalSamples: number,
@@ -698,27 +692,39 @@ export function getLocalChunkPlan(
 ): LocalChunkPlan {
   let chunkDurationSec = 8.0;
   let overlapSec = 1.5;
+  let targetSampleRate = sampleRate;
 
   if (modelId === 'mdx-voc-ft-webgpu' || modelId === 'mdx-karaoke-webgpu') {
     chunkDurationSec = MDX_SINGLE_PASS_CHUNK_SEC;
     overlapSec = MDX_SINGLE_PASS_OVERLAP_SEC;
+    if (sampleRate >= 8000) {
+      targetSampleRate = MDX_SAMPLE_RATE;
+    }
   } else if (modelId === 'roformer-webgpu') {
     chunkDurationSec = 8.0;
     overlapSec = 1.0;
+    if (sampleRate >= 8000) {
+      targetSampleRate = MDX_SAMPLE_RATE;
+    }
   }
 
   const ranges = buildChunkRanges(totalSamples, sampleRate, chunkDurationSec, overlapSec);
   return {
     chunkDurationSec,
     overlapSec,
+    targetSampleRate,
     ranges,
     totalChunks: ranges.length,
   };
 }
 
 /**
- * Lazily slice a single `AudioChunk` from a decoded stereo buffer using a `LocalChunkPlan`,
+ * Lazily extract a single `AudioChunk` from a decoded stereo buffer using a `LocalChunkPlan`,
  * avoiding upfront multi-chunk Float32Array duplication (~115+ MB RAM saved on mobile Safari).
+ *
+ * When `plan.targetSampleRate` differs from `sampleRate` (e.g. `48000 -> 44100 Hz` on iPhone),
+ * resamples only this single chunk (~1 MB temp buffer) to exact target-rate sample alignment so
+ * MDX/RoFormer run single-pass with zero whole-song resampling overhead.
  */
 export function extractAudioChunkAt(
   left: Float32Array,
@@ -737,6 +743,31 @@ export function extractAudioChunkAt(
   if (len <= 0) {
     return null;
   }
+
+  const outRate =
+    plan.targetSampleRate && plan.targetSampleRate > 0 ? plan.targetSampleRate : sampleRate;
+
+  if (outRate !== sampleRate) {
+    const targetStart = Math.round((clampedStart * outRate) / sampleRate);
+    const targetEnd = Math.round((clampedEnd * outRate) / sampleRate);
+    const targetLen = Math.max(1, targetEnd - targetStart);
+    const resampled = resampleStereo(
+      left.subarray(clampedStart, clampedEnd),
+      right.subarray(clampedStart, clampedEnd),
+      sampleRate,
+      outRate,
+      targetLen
+    );
+    return {
+      index: range.index,
+      startSec: targetStart / outRate,
+      durationSec: targetLen / outRate,
+      sampleRate: outRate,
+      left: resampled.left,
+      right: resampled.right,
+    };
+  }
+
   return {
     index: range.index,
     startSec: clampedStart / sampleRate,
@@ -768,6 +799,7 @@ export function sliceStereoBufferToChunks(
   const plan: LocalChunkPlan = {
     chunkDurationSec,
     overlapSec,
+    targetSampleRate: sampleRate,
     ranges,
     totalChunks: ranges.length,
   };

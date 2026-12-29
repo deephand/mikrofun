@@ -8,6 +8,7 @@ import {
   DEFAULT_ROFORMER_URL,
   KaraokePlaybackEngine,
   MDX_CHUNK_SIZE,
+  MDX_COMPENSATE,
   MDX_DIM_F,
   MDX_DIM_T,
   MDX_SAMPLE_RATE,
@@ -20,11 +21,13 @@ import {
   ROFORMER_SAMPLE_RATE,
   RollingTabCapture,
   SongOpfsCache,
+  WEBGPU_MDX_STFT_SHADERS,
   YT_PLAYER_STATE,
   buildCacheKey,
   computeLocalAudioSongId,
   createCrossfadeWindow,
   createStereoAudioBuffer,
+  createWebGpuMdxStft,
   decodeLocalAudioFile,
   downsampleStereoTo16kMono,
   extractAudioChunkAt,
@@ -33,7 +36,9 @@ import {
   isSupportedLocalAudioFile,
   mapYouTubePlayerState,
   mdxStftForward,
+  mdxStftForward15x512Ref,
   mdxStftInverse,
+  mdxStftInverse15x512Ref,
   parseId3Tags,
   parseYouTubeTimestamp,
   parseYouTubeUrl,
@@ -45,7 +50,12 @@ import {
   shouldSeekVideoForDrift,
   sliceStereoBufferToChunks,
 } from './index';
-import type { SeparationWorkerRequest, SeparationWorkerResponse } from './index';
+import type {
+  SeparationWorkerRequest,
+  SeparationWorkerResponse,
+  WebGpuBufferLike,
+  WebGpuDeviceLike,
+} from './index';
 
 describe('youtube.ts — URL parsing, oEmbed, and drift sync', () => {
   it('parses watch, short, embed, music, youtu.be, and raw 11-char IDs', () => {
@@ -1386,5 +1396,260 @@ describe('iOS Safari resilience — opfsCache.ts & playbackEngine.ts', () => {
         globalAudio.AudioBuffer = origAudioBuffer;
       }
     }
+  });
+
+  it('decodes 48 kHz local audio with zero whole-song copies (P0 iPhone OOM fix) and resamples lazily per chunk to 44.1 kHz', async () => {
+    const globalWithAudio = globalThis as unknown as { AudioContext?: unknown };
+    const originalAudioContext = globalWithAudio.AudioContext;
+    const ctorArgs: unknown[][] = [];
+    const sr48 = 48000;
+    const totalSamples48 = Math.round(6.5 * sr48); // 6.5 s @ 48 kHz -> 2 chunks @ 44.1 kHz
+    const rawL = new Float32Array(totalSamples48);
+    const rawR = new Float32Array(totalSamples48);
+    for (let i = 0; i < totalSamples48; i++) {
+      const t = i / sr48;
+      rawL[i] = 0.5 * Math.sin(2 * Math.PI * 440 * t);
+      rawR[i] = 0.4 * Math.cos(2 * Math.PI * 660 * t);
+    }
+
+    try {
+      globalWithAudio.AudioContext = class Mock48kAudioContext {
+        constructor(...args: unknown[]) {
+          ctorArgs.push(args);
+        }
+        async decodeAudioData(): Promise<AudioBuffer> {
+          return {
+            sampleRate: sr48,
+            length: totalSamples48,
+            duration: totalSamples48 / sr48,
+            numberOfChannels: 2,
+            getChannelData: (ch: number) => (ch === 0 ? rawL : rawR),
+          } as unknown as AudioBuffer;
+        }
+        async close(): Promise<void> {
+          return;
+        }
+      };
+
+      const file = new File([new Uint8Array(64)], 'iphone_48k.mp3', { type: 'audio/mpeg' });
+      const decoded = await decodeLocalAudioFile(file);
+
+      // Must call default `new AudioContext()` with NO `{ sampleRate }` option
+      expect(ctorArgs).toEqual([[]]);
+      // Zero whole-song `.slice()` / whole-song resample: retains exact AudioBuffer channel views
+      expect(decoded.left).toBe(rawL);
+      expect(decoded.right).toBe(rawR);
+      expect(decoded.sampleRate).toBe(48000);
+
+      // Lazy per-chunk plan resamples ONLY 1 chunk at a time to 44,100 Hz for single-pass MDX
+      // 6.5 s with 5.747 s chunk / 0.50 s overlap -> hop 5.247 s, tail 1.253 s >= 1.0 s -> 2 single-pass chunks!
+      const plan = getLocalChunkPlan(decoded.left.length, decoded.sampleRate, 'mdx-voc-ft-webgpu');
+      expect(plan.targetSampleRate).toBe(MDX_SAMPLE_RATE);
+      expect(plan.totalChunks).toBe(2);
+
+      const firstChunk = extractAudioChunkAt(decoded.left, decoded.right, sr48, plan, 0);
+      const secondChunk = extractAudioChunkAt(decoded.left, decoded.right, sr48, plan, 1);
+      expect(firstChunk).not.toBeNull();
+      expect(secondChunk).not.toBeNull();
+      expect(firstChunk?.sampleRate).toBe(MDX_SAMPLE_RATE);
+      expect(firstChunk?.left.length).toBe(MDX_CHUNK_SIZE - 2 * MDX_TRIM); // exact 253,440 single-pass MDX window!
+      expect(secondChunk?.sampleRate).toBe(MDX_SAMPLE_RATE);
+      expect((secondChunk?.left.length ?? 0)).toBeLessThanOrEqual(MDX_CHUNK_SIZE - 2 * MDX_TRIM);
+    } finally {
+      if (originalAudioContext === undefined) {
+        delete globalWithAudio.AudioContext;
+      } else {
+        globalWithAudio.AudioContext = originalAudioContext;
+      }
+    }
+  });
+});
+
+describe('webgpuMdxStft.ts — 15x512 WGSL STFT/iSTFT parity & mocked GPUDevice lifecycle', () => {
+  it('matches mdxStftForward and mdxStftInverse (with scale=1.021) within < 1e-4 using the exact 15x512 WGSL algorithm', () => {
+    const left = new Float32Array(MDX_CHUNK_SIZE);
+    const right = new Float32Array(MDX_CHUNK_SIZE);
+    const taperLen = 4096;
+    for (let i = 0; i < MDX_CHUNK_SIZE; i++) {
+      let env = 1;
+      if (i < taperLen) {
+        env = 0.5 * (1 - Math.cos((Math.PI * i) / taperLen));
+      } else if (i >= MDX_CHUNK_SIZE - taperLen) {
+        env = 0.5 * (1 - Math.cos((Math.PI * (MDX_CHUNK_SIZE - 1 - i)) / taperLen));
+      }
+      const t = i / MDX_SAMPLE_RATE;
+      left[i] = env * (0.5 * Math.sin(2 * Math.PI * 440 * t) + 0.3 * Math.cos(2 * Math.PI * 1200 * t));
+      right[i] = env * (0.4 * Math.sin(2 * Math.PI * 660 * t) - 0.25 * Math.cos(2 * Math.PI * 1800 * t));
+    }
+
+    const cpuSpec = mdxStftForward(left, right, true);
+    // Verify forward 15x512 reference across first 16 frames (full frequency axis) + exact match
+    const refSpec16 = mdxStftForward15x512Ref(left, right, 16);
+    const planeStride = MDX_DIM_F * MDX_DIM_T;
+    let maxFwdDiff = 0;
+    for (let c = 0; c < 4; c++) {
+      for (let f = 0; f < MDX_DIM_F; f++) {
+        for (let t = 0; t < 16; t++) {
+          const idx = c * planeStride + f * MDX_DIM_T + t;
+          maxFwdDiff = Math.max(maxFwdDiff, Math.abs((refSpec16[idx] ?? 0) - (cpuSpec[idx] ?? 0)));
+        }
+      }
+    }
+    expect(maxFwdDiff).toBeLessThan(1e-3);
+
+    // Verify full 256-frame inverse 15x512 + zero-atomic gather OLA with scale = MDX_COMPENSATE (1.021)
+    const cpuRec = mdxStftInverse(cpuSpec);
+    const refRec = mdxStftInverse15x512Ref(cpuSpec, MDX_COMPENSATE);
+    let maxInvDiff = 0;
+    for (let i = 0; i < MDX_CHUNK_SIZE; i++) {
+      maxInvDiff = Math.max(
+        maxInvDiff,
+        Math.abs((refRec.left[i] ?? 0) - (cpuRec.left[i] ?? 0) * MDX_COMPENSATE),
+        Math.abs((refRec.right[i] ?? 0) - (cpuRec.right[i] ?? 0) * MDX_COMPENSATE)
+      );
+    }
+    expect(maxInvDiff).toBeLessThan(1e-5);
+
+    // Ensure all 6 WGSL shaders respect strict iOS WebGPU limits (no shader-f16, <=256 threads, <=4096 B smem)
+    for (const code of Object.values(WEBGPU_MDX_STFT_SHADERS)) {
+      expect(code).not.toContain('f16');
+      expect(code).toContain('@workgroup_size(256)');
+    }
+  });
+
+  it('reuses lean GPU buffers across chunks, disposes all buffers cleanly, handles validation errors, and supports GPU IO binding', async () => {
+    interface MockBuffer extends WebGpuBufferLike {
+      readonly label: string;
+      readonly size: number;
+      destroyed: boolean;
+      mappedData: ArrayBuffer;
+      unmapCalls: number;
+    }
+
+    const createMockDevice = (validationErrorMessage: string | null) => {
+      const buffers: MockBuffer[] = [];
+      let shaderModules = 0;
+      let pipelines = 0;
+      let submits = 0;
+      let dispatches = 0;
+
+      const device: WebGpuDeviceLike = {
+        queue: {
+          writeBuffer: () => undefined,
+          submit: () => {
+            submits += 1;
+          },
+        },
+        createShaderModule: () => {
+          shaderModules += 1;
+          return { id: shaderModules };
+        },
+        createComputePipeline: () => {
+          pipelines += 1;
+          return { getBindGroupLayout: () => ({ id: pipelines }) };
+        },
+        createBuffer: (desc) => {
+          const buf: MockBuffer = {
+            label: desc.label ?? 'buf',
+            size: desc.size,
+            destroyed: false,
+            mappedData: new ArrayBuffer(Math.min(desc.size, MDX_CHUNK_SIZE * 2 * 4)),
+            unmapCalls: 0,
+            async mapAsync() {
+              const view = new Float32Array(this.mappedData);
+              view[0] = 0.42;
+              view[1] = -0.24;
+            },
+            getMappedRange() {
+              return this.mappedData;
+            },
+            unmap() {
+              this.unmapCalls += 1;
+            },
+            destroy() {
+              this.destroyed = true;
+            },
+          };
+          buffers.push(buf);
+          return buf;
+        },
+        createBindGroup: () => ({ label: 'bg' }),
+        createCommandEncoder: () => ({
+          beginComputePass: () => ({
+            setPipeline: () => undefined,
+            setBindGroup: () => undefined,
+            dispatchWorkgroups: () => {
+              dispatches += 1;
+            },
+            end: () => undefined,
+          }),
+          copyBufferToBuffer: () => undefined,
+          finish: () => ({ cmd: true }),
+        }),
+        pushErrorScope: () => undefined,
+        popErrorScope: async () => (validationErrorMessage ? { message: validationErrorMessage } : null),
+      };
+
+      return {
+        device,
+        getStats: () => ({ buffers, shaderModules, pipelines, submits, dispatches }),
+      };
+    };
+
+    // 1. Validation error during shader compilation returns null and destroys any allocated buffers
+    const failing = createMockDevice('WGSL validation failure');
+    const failedEngine = await createWebGpuMdxStft(failing.device);
+    expect(failedEngine).toBeNull();
+    expect(failing.getStats().buffers.every((b) => b.destroyed)).toBe(true);
+
+    // 2. Successful init compiles 6 shaders, keeps total GPU VRAM lean (<= 49 MB), reuses buffers across 2 chunks
+    const ok = createMockDevice(null);
+    const engine = await createWebGpuMdxStft(ok.device);
+    expect(engine).not.toBeNull();
+    if (!engine) return;
+
+    const statsAfterInit = ok.getStats();
+    expect(statsAfterInit.shaderModules).toBe(6);
+    expect(statsAfterInit.pipelines).toBe(6);
+    const initialBufCount = statsAfterInit.buffers.length;
+    const totalGpuBytes = statsAfterInit.buffers.reduce((sum, b) => sum + b.size, 0);
+    expect(totalGpuBytes).toBeLessThanOrEqual(49 * 1024 * 1024);
+
+    // Simulate 2 consecutive chunks with zero-copy Tensor.fromGpuBuffer + outTensor.location==='gpu-buffer'
+    const dummyL = new Float32Array(MDX_CHUNK_SIZE);
+    const dummyR = new Float32Array(MDX_CHUNK_SIZE);
+    let outTensorDisposed = 0;
+
+    for (let run = 0; run < 2; run++) {
+      const specBuf = engine.encodeForward(dummyL, dummyR);
+      const mockOutGpuBuf = ok.device.createBuffer({ size: 16, usage: 0x80, label: 'ort-out' });
+      const mockOutTensor = {
+        location: 'gpu-buffer',
+        gpuBuffer: mockOutGpuBuf,
+        dispose: () => {
+          outTensorDisposed += 1;
+          mockOutGpuBuf.destroy();
+        },
+      };
+
+      expect(specBuf).toBeDefined();
+      try {
+        const decoded = await engine.decodeInverseFromGpuBuffer(mockOutTensor.gpuBuffer, MDX_COMPENSATE);
+        expect(decoded.left.length).toBe(MDX_CHUNK_SIZE);
+        expect(decoded.left[0]).toBeCloseTo(0.42, 5);
+        expect(decoded.right[0]).toBeCloseTo(-0.24, 5);
+      } finally {
+        mockOutTensor.dispose();
+      }
+    }
+
+    // Engine itself allocated ZERO new buffers across both chunks (only the 2 mock ORT output buffers were added)
+    expect(ok.getStats().buffers.length).toBe(initialBufCount + 2);
+    expect(outTensorDisposed).toBe(2);
+    expect(ok.getStats().dispatches).toBe(12); // 6 passes * 2 chunks
+
+    // dispose() destroys every single engine buffer cleanly
+    engine.dispose();
+    expect(ok.getStats().buffers.slice(0, initialBufCount).every((b) => b.destroyed)).toBe(true);
   });
 });

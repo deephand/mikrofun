@@ -57,6 +57,18 @@ export {
 } from './mdxStft';
 
 export {
+  WEBGPU_MDX_STFT_SHADERS,
+  createWebGpuMdxStft,
+  mdxStftForward15x512Ref,
+  mdxStftInverse15x512Ref,
+} from './webgpuMdxStft';
+export type {
+  WebGpuBufferLike,
+  WebGpuDeviceLike,
+  WebGpuMdxStftEngine,
+} from './webgpuMdxStft';
+
+export {
   DEFAULT_ROFORMER_URL,
   ROFORMER_CHUNK_SIZE,
   ROFORMER_DEFAULT_OVERLAP,
