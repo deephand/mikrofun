@@ -3,12 +3,59 @@
  * and `±200 ms` Mic Sync calibration controller (persisted locally).
  */
 
+import { isIosDevice, setMicrophoneInUse } from '../audio';
 import { LiveMicTracker } from '../pitch';
 import type { MicPitchSample } from '../types/karaoke';
 import { setSignedMsText, setTogglePillState, showStageToast, type StageDomRefs } from './stageView';
 
 const MIC_LATENCY_LIMIT_MS = 200;
 const MIC_LATENCY_STORAGE_KEY = 'mikrofun:micLatencyMs:v1';
+
+/**
+ * Map raw browser / iOS Safari microphone errors to clean, jargon-free user guidance.
+ */
+export function formatMicErrorMessage(err: unknown, ios = isIosDevice()): string {
+  const name =
+    err instanceof DOMException || err instanceof Error
+      ? err.name
+      : typeof err === 'object' && err !== null && 'name' in err
+        ? String((err as { name: unknown }).name)
+        : '';
+  const rawMessage =
+    typeof err === 'string'
+      ? err
+      : err instanceof Error
+        ? err.message
+        : typeof err === 'object' && err !== null && 'message' in err
+          ? String((err as { message: unknown }).message)
+          : '';
+
+  if (
+    name === 'NotAllowedError' ||
+    name === 'PermissionDeniedError' ||
+    /denied|blocked|not allowed|permission/i.test(rawMessage)
+  ) {
+    return ios
+      ? 'Microphone access is blocked. In Safari, tap the page menu in the address bar → Website Settings → Microphone → Allow, then try again.'
+      : 'Microphone access is blocked. Allow microphone permission in your browser address bar, then try again.';
+  }
+
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || /no microphone|device not found/i.test(rawMessage)) {
+    return 'No microphone was detected. Connect a microphone or headset and try again.';
+  }
+
+  if (
+    name === 'NotSupportedError' ||
+    name === 'TypeError' ||
+    /getUserMedia|mediaDevices|unavailable|not supported|secure/i.test(rawMessage)
+  ) {
+    return ios
+      ? 'Microphone is unavailable right now. Open this page directly in Safari and allow microphone access.'
+      : 'Microphone is unavailable in this browser. Open MikroFun in Chrome or Safari and try again.';
+  }
+
+  return 'Unable to start the microphone right now. Please check your microphone permissions and try again.';
+}
 
 /** Owns the dedicated microphone `AudioContext`, `LiveMicTracker`, and mic control states. */
 export class MicSessionController {
@@ -47,6 +94,7 @@ export class MicSessionController {
     }
 
     try {
+      setMicrophoneInUse(true);
       const ctx = new AudioContext({ latencyHint: 'interactive' });
       this.audioCtx = ctx;
       const tracker = new LiveMicTracker(ctx, this.getSongTimeSec, {
@@ -56,7 +104,7 @@ export class MicSessionController {
         },
         onSample: this.onSample,
         onHardwareWarning: (warning) => showStageToast(this.refs.toastContainer, warning, 'warning'),
-        onError: (err) => showStageToast(this.refs.toastContainer, err.message, 'error'),
+        onError: (err) => showStageToast(this.refs.toastContainer, formatMicErrorMessage(err), 'error'),
       });
       await tracker.start();
       this.tracker = tracker;
@@ -68,8 +116,7 @@ export class MicSessionController {
       return true;
     } catch (err) {
       this.stop();
-      const msg = err instanceof Error ? err.message : 'Unable to start microphone.';
-      showStageToast(this.refs.toastContainer, msg, 'error');
+      showStageToast(this.refs.toastContainer, formatMicErrorMessage(err), 'error');
       return false;
     }
   }
@@ -111,6 +158,7 @@ export class MicSessionController {
       void this.audioCtx.close().catch(() => undefined);
       this.audioCtx = null;
     }
+    setMicrophoneInUse(false);
     this.refs.micDotEl.className = 'w-2 h-2 rounded-full bg-zinc-500';
     this.refs.micLabelEl.textContent = 'Mic Off';
     setTogglePillState(this.refs.micToggleBtn, false);

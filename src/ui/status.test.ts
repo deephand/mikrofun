@@ -6,7 +6,8 @@
  * 60 fps word fill math.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { IOS_SAFE_MODE_DIAGNOSTIC } from '../audio';
 import type {
   FrameScoreResult,
   LyricLine,
@@ -15,13 +16,18 @@ import type {
   ModelLoadProgress,
   SessionScoreState,
 } from '../types/karaoke';
-import { repairOvershiftedLyricsTrack } from './appController';
+import {
+  IOS_HIGH_MEMORY_GUARDRAIL_MESSAGE,
+  getHighMemoryModeBlockReason,
+  isMobileDevice,
+  repairOvershiftedLyricsTrack,
+} from './appController';
 import {
   classifyLineVisualState,
   computeWordFillPercent,
   resolveLyricsWindowState,
 } from './lyricsOverlay';
-import { isMobileDevice } from './appController';
+import { formatMicErrorMessage } from './micControls';
 import { shouldConnectTrailPoints } from './pitchCanvasDraw';
 import { buildStageScrimBackground } from './stageTemplate';
 import { formatSignedSecText } from './stageView';
@@ -36,6 +42,7 @@ import {
   resolveCaptureStageStep,
   type CaptureStatusViewInput,
 } from './statusFormatter';
+import { acquireScreenWakeLock } from './wakeLock';
 
 function makeSnapshot(overrides: Partial<CaptureStatusViewInput> = {}): CaptureStatusViewInput {
   return {
@@ -776,6 +783,19 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
       formatHardwareAccelerationStatus({
         progress: null,
         ready: true,
+        provider: 'wasm',
+        isPreviewDsp: false,
+        webgpuDiagnostic: IOS_SAFE_MODE_DIAGNOSTIC,
+      }),
+    ).toEqual({
+      label: 'Processing: Standard CPU',
+      tone: 'sky',
+      note: 'iOS safe mode (prevents Safari GPU crash)',
+    });
+    expect(
+      formatHardwareAccelerationStatus({
+        progress: null,
+        ready: true,
         provider: 'dsp',
         isPreviewDsp: true,
       }),
@@ -794,5 +814,116 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     // Desktop Chrome / Safari
     expect(isMobileDevice('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0', 0)).toBe(false);
     expect(isMobileDevice('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0', 0)).toBe(false);
+  });
+
+  it('blocks high-memory RoFormer / AI Precision Sync on iOS with friendly guardrail toast while allowing desktop', () => {
+    expect(
+      getHighMemoryModeBlockReason('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)', 5),
+    ).toBe(IOS_HIGH_MEMORY_GUARDRAIL_MESSAGE);
+    expect(
+      getHighMemoryModeBlockReason('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15', 5),
+    ).toBe(IOS_HIGH_MEMORY_GUARDRAIL_MESSAGE);
+    expect(IOS_HIGH_MEMORY_GUARDRAIL_MESSAGE).toBe('This high-memory mode requires Desktop Chrome.');
+    expect(
+      getHighMemoryModeBlockReason('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0', 0),
+    ).toBeNull();
+    expect(
+      getHighMemoryModeBlockReason('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0', 0),
+    ).toBeNull();
+    expect(
+      getHighMemoryModeBlockReason('Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/131.0.0.0', 5),
+    ).toBeNull();
+  });
+
+  it('formats microphone errors with clean jargon-free iOS Safari guidance', () => {
+    const denied = new DOMException('Permission denied by user', 'NotAllowedError');
+    const iosMsg = formatMicErrorMessage(denied, true);
+    expect(iosMsg).toMatch(/Safari.*Website Settings.*Microphone.*Allow/i);
+    expect(iosMsg).not.toMatch(/NotAllowedError|getUserMedia|DOMException/i);
+
+    const desktopMsg = formatMicErrorMessage(denied, false);
+    expect(desktopMsg).toMatch(/microphone permission/i);
+    expect(desktopMsg).not.toMatch(/NotAllowedError|getUserMedia/i);
+
+    const missing = formatMicErrorMessage(new TypeError('navigator.mediaDevices is undefined'), true);
+    expect(missing).toMatch(/Safari/i);
+    expect(missing).not.toMatch(/mediaDevices|undefined|TypeError/i);
+  });
+
+  it('acquires, re-acquires on visibilitychange, and cleanly releases screen wake lock (no-op when unsupported)', async () => {
+    // 1. Safe no-op when navigator.wakeLock is unavailable
+    const origWakeLock = (globalThis.navigator as { wakeLock?: unknown }).wakeLock;
+    Object.defineProperty(globalThis.navigator, 'wakeLock', {
+      configurable: true,
+      value: undefined,
+    });
+    const noopRelease = await acquireScreenWakeLock();
+    expect(() => noopRelease()).not.toThrow();
+
+    // 2. Full acquire -> visibilitychange re-acquire -> release lifecycle
+    const origDocument = (globalThis as { document?: unknown }).document;
+    const listeners = new Map<string, Set<() => void>>();
+    let visState: 'visible' | 'hidden' = 'visible';
+    (globalThis as { document?: unknown }).document = {
+      get visibilityState() {
+        return visState;
+      },
+      addEventListener: (type: string, fn: () => void) => {
+        const set = listeners.get(type) ?? new Set<() => void>();
+        set.add(fn);
+        listeners.set(type, set);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+
+    const sentinels: Array<{ released: boolean; release: ReturnType<typeof vi.fn> }> = [];
+    const requestMock = vi.fn(async () => {
+      const sentinel = {
+        released: false,
+        release: vi.fn(async () => {
+          sentinel.released = true;
+        }),
+      };
+      sentinels.push(sentinel);
+      return sentinel;
+    });
+    Object.defineProperty(globalThis.navigator, 'wakeLock', {
+      configurable: true,
+      value: { request: requestMock },
+    });
+
+    try {
+      const release = await acquireScreenWakeLock();
+      expect(requestMock).toHaveBeenCalledTimes(1);
+      expect(requestMock).toHaveBeenCalledWith('screen');
+      expect(listeners.get('visibilitychange')?.size).toBe(1);
+
+      // Simulate iOS releasing the sentinel when backgrounded, then returning to foreground
+      if (sentinels[0]) {
+        sentinels[0].released = true;
+      }
+      visState = 'visible';
+      for (const fn of listeners.get('visibilitychange') ?? []) {
+        fn();
+      }
+      await Promise.resolve();
+      expect(requestMock).toHaveBeenCalledTimes(2);
+
+      // Cleanup releases active sentinel and detaches visibilitychange listener
+      release();
+      expect(sentinels[1]?.release).toHaveBeenCalledTimes(1);
+      expect(listeners.get('visibilitychange')?.size ?? 0).toBe(0);
+      // Idempotent second call
+      release();
+      expect(sentinels[1]?.release).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(globalThis.navigator, 'wakeLock', {
+        configurable: true,
+        value: origWakeLock,
+      });
+      (globalThis as { document?: unknown }).document = origDocument;
+    }
   });
 });

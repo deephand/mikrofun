@@ -790,4 +790,190 @@ describe('RollingCaptureController regressions & local audio upload', () => {
       (globalThis as { AudioBuffer?: unknown }).AudioBuffer = originalAudioBuf;
     }
   });
+
+  it('on iOS: holds & releases screen wake lock, uses compact 64-frame chunks, and unloads separator after finalize & abort', async () => {
+    const sampleRate = 44100;
+    const durSec = 10.0;
+    const len = sampleRate * durSec;
+    const pcm = new Int16Array(len);
+    for (let i = 0; i < len; i++) {
+      pcm[i] = Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 8000);
+    }
+
+    const origUaDescriptor = Object.getOwnPropertyDescriptor(globalThis.navigator, 'userAgent');
+    const origWakeLock = (globalThis.navigator as { wakeLock?: unknown }).wakeLock;
+    const origAudioBuf = (globalThis as { AudioBuffer?: unknown }).AudioBuffer;
+
+    class FakeAudioBuffer {
+      readonly numberOfChannels: number;
+      readonly length: number;
+      readonly sampleRate: number;
+      readonly duration: number;
+      private readonly channels: Float32Array[];
+      constructor(opts: { numberOfChannels: number; length: number; sampleRate: number }) {
+        this.numberOfChannels = opts.numberOfChannels;
+        this.length = opts.length;
+        this.sampleRate = opts.sampleRate;
+        this.duration = opts.length / opts.sampleRate;
+        this.channels = Array.from({ length: opts.numberOfChannels }, () => new Float32Array(opts.length));
+      }
+      getChannelData(i: number) {
+        return this.channels[i] ?? new Float32Array(this.length);
+      }
+    }
+    (globalThis as { AudioBuffer?: unknown }).AudioBuffer = FakeAudioBuffer;
+    Object.defineProperty(globalThis.navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1',
+    });
+
+    let activeWakeLocks = 0;
+    const releaseMock = vi.fn(async () => {
+      activeWakeLocks = Math.max(0, activeWakeLocks - 1);
+    });
+    const requestWakeLockMock = vi.fn(async () => {
+      activeWakeLocks += 1;
+      return { released: false, release: releaseMock };
+    });
+    Object.defineProperty(globalThis.navigator, 'wakeLock', {
+      configurable: true,
+      value: { request: requestWakeLockMock },
+    });
+
+    const decodeSpy = vi.spyOn(audioMod, 'decodeLocalAudioFile').mockResolvedValue({
+      songId: 'local-ios-unload1',
+      fileName: 'iPhone Unload Song.mp3',
+      sampleRate,
+      durationSec: durSec,
+      left: pcm,
+      right: pcm,
+      id3: { title: 'iPhone Unload', artist: 'Singer' },
+    });
+    const sepInitSpy = vi.spyOn(audioMod.ChunkSeparator.prototype, 'init').mockResolvedValue({
+      initialized: true,
+      activeModelId: 'mdx-voc-ft-webgpu',
+      executionProvider: 'wasm',
+      isPreviewDsp: false,
+      webgpuAvailable: false,
+      webgpuStftActive: false,
+      webgpuDiagnostic: audioMod.IOS_SAFE_MODE_DIAGNOSTIC,
+    });
+    const sepDisposeSpy = vi.spyOn(audioMod.ChunkSeparator.prototype, 'dispose').mockResolvedValue(undefined);
+    const seenChunkDurations: number[] = [];
+    let wakeHeldDuringSeparation = false;
+    const sepRunSpy = vi.spyOn(audioMod.ChunkSeparator.prototype, 'separate').mockImplementation(async (chunk) => {
+      seenChunkDurations.push(chunk.durationSec);
+      if (activeWakeLocks > 0) {
+        wakeHeldDuringSeparation = true;
+      }
+      return {
+        index: chunk.index,
+        startSec: chunk.startSec,
+        durationSec: chunk.durationSec,
+        sampleRate: chunk.sampleRate,
+        modelId: 'mdx-voc-ft-webgpu',
+        inferenceMs: 4,
+        instrumentalLeft: chunk.left,
+        instrumentalRight: chunk.right,
+        vocalLeft: chunk.left,
+        vocalRight: chunk.right,
+        vocalMono16k: new Float32Array(Math.round(16000 * chunk.durationSec)).fill(0.1),
+      };
+    });
+    const lookupLocalSpy = vi
+      .spyOn(captureLookup, 'resolveLocalAudioMetadataAndLyrics')
+      .mockResolvedValue({
+        metadata: {
+          id: 'local-ios-unload1',
+          title: 'iPhone Unload',
+          artist: 'Singer',
+          durationSec: durSec,
+        },
+        lyrics: {
+          source: 'lrclib',
+          isSynced: true,
+          hasWordSync: false,
+          offsetMs: 0,
+          plainLyrics: 'Line',
+          lines: [{ start: 0.5, end: 2.5, text: 'Line', words: [] }],
+        },
+        lyricConfidence: 'high',
+        lyricCandidates: [],
+      });
+    const pitchMod = await import('../pitch');
+    const melodySpy = vi.spyOn(pitchMod, 'extractMelodyFromVocalStem').mockReturnValue({
+      bars: [],
+      frames: [],
+    });
+
+    try {
+      const dummyFile = new File([new Uint8Array([0x49, 0x44, 0x33, 0x03])], 'iPhone Unload Song.mp3', {
+        type: 'audio/mpeg',
+      });
+      const finalized: Parameters<
+        ConstructorParameters<typeof RollingCaptureController>[2]['onFinalizeSingleTabKaraoke']
+      >[0][] = [];
+      const controller = new RollingCaptureController(
+        makeMockPlayback(),
+        makeMockCache(vi.fn(async () => null)),
+        {
+          onSnapshot: vi.fn(),
+          onMetadataAndLyrics: vi.fn(),
+          onCachedSongLoaded: vi.fn(),
+          onStartEmbeddedYouTubeForCapture: vi.fn(async () => undefined),
+          getEmbeddedYouTubeDurationSec: () => 0,
+          onFinalizeSingleTabKaraoke: (r) => finalized.push(r),
+          onNoteBarsUpdated: vi.fn(),
+          onToast: vi.fn(),
+        },
+      );
+
+      await controller.startFromLocalAudioFile(dummyFile);
+
+      // Wake lock held during separation and released once preparation completed
+      expect(requestWakeLockMock).toHaveBeenCalledTimes(1);
+      expect(wakeHeldDuringSeparation).toBe(true);
+      expect(releaseMock).toHaveBeenCalledTimes(1);
+      expect(activeWakeLocks).toBe(0);
+
+      // iOS safe mode: preferWebGpu omitted so ChunkSeparator.init routes straight to lean WASM
+      expect(sepInitSpy).toHaveBeenCalledTimes(1);
+      expect(sepInitSpy.mock.calls[0]?.[0]?.preferWebGpu).toBeUndefined();
+
+      // Compact 64-frame mobile chunk plan (~4.5 s chunks, strictly < 4.7 s)
+      expect(seenChunkDurations.length).toBeGreaterThanOrEqual(2);
+      expect(seenChunkDurations[0]).toBeLessThan(4.7);
+
+      // Separator unloaded automatically after song finalization on iOS
+      expect(sepDisposeSpy).toHaveBeenCalledTimes(1);
+      expect(finalized).toHaveLength(1);
+
+      // Second upload must re-initialize the separator because modelReady/initializedModelKey were cleared
+      await controller.startFromLocalAudioFile(dummyFile);
+      expect(sepInitSpy).toHaveBeenCalledTimes(2);
+      expect(sepDisposeSpy).toHaveBeenCalledTimes(2);
+      expect(releaseMock).toHaveBeenCalledTimes(2);
+
+      // Explicit abort on iOS also disposes separator cleanly
+      await controller.abortActiveCapture();
+      expect(sepDisposeSpy).toHaveBeenCalledTimes(3);
+
+      await controller.dispose();
+    } finally {
+      decodeSpy.mockRestore();
+      sepInitSpy.mockRestore();
+      sepDisposeSpy.mockRestore();
+      sepRunSpy.mockRestore();
+      lookupLocalSpy.mockRestore();
+      melodySpy.mockRestore();
+      if (origUaDescriptor) {
+        Object.defineProperty(globalThis.navigator, 'userAgent', origUaDescriptor);
+      }
+      Object.defineProperty(globalThis.navigator, 'wakeLock', {
+        configurable: true,
+        value: origWakeLock,
+      });
+      (globalThis as { AudioBuffer?: unknown }).AudioBuffer = origAudioBuf;
+    }
+  });
 });

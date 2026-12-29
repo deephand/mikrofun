@@ -22,6 +22,8 @@ import {
   DEFAULT_MDX_VOC_FT_URL,
   DEFAULT_ROFORMER_URL,
   KaraokePlaybackEngine,
+  MDX_DIM_T,
+  MDX_SHORT_DIM_T,
   OverlapAddStitcher,
   RollingTabCapture,
   SongOpfsCache,
@@ -30,6 +32,8 @@ import {
   downsampleStereoTo16kMono,
   extractAudioChunkAt,
   getLocalChunkPlan,
+  isAndroidDevice,
+  isIosDevice,
   isSupportedLocalAudioFile,
   isWebGpuAvailable,
   parseYouTubeUrl,
@@ -76,6 +80,7 @@ import {
   type BackgroundModelStatus,
   type CaptureStageStep,
 } from './statusFormatter';
+import { acquireScreenWakeLock } from './wakeLock';
 
 const CHUNK_DURATION_SEC = 8.0;
 const CHUNK_OVERLAP_SEC = 1.5;
@@ -276,6 +281,7 @@ export class RollingCaptureController {
   private aiPrecisionSyncEnabled = false;
   private step5AiSyncAbort: AbortController | null = null;
   private stepGenAbort: AbortController | null = null;
+  private releaseWakeLock: (() => void) | null = null;
   private melodyClarityMin = DEFAULT_OFFLINE_CLARITY_MIN;
   private pendingPlainLyrics: string | null = null;
   private manualLyricsOverride: LyricsTrack | null = null;
@@ -494,251 +500,295 @@ export class RollingCaptureController {
 
     this.emitStatus('requesting-tab', 'Reading audio file…', 0, { stageStep: 3 });
 
-    let decoded: Awaited<ReturnType<typeof decodeLocalAudioFile>> | null = null;
-    try {
-      decoded = await decodeLocalAudioFile(file);
-    } catch (err) {
-      if (mySession !== this.sessionSeq) return;
-      this.sessionSeq += 1;
-      const msg =
-        err instanceof Error && err.message.trim()
-          ? err.message
-          : 'Could not decode this audio file. Try another MP3 or WAV file.';
-      this.callbacks.onToast(msg, 'error');
-      this.emitStatus('error', msg, 0, { stageStep: 3, errorMessage: msg });
-      this.isLocalFileSession = false;
-      return;
-    }
-
-    if (mySession !== this.sessionSeq) return;
-
-    // Fast OPFS cache hit if this exact file was already separated with the requested model
-    const cached = await this.cache.loadSong(decoded.songId);
-    if (mySession !== this.sessionSeq) return;
-
-    if (cached && (!advancedSeparation || cached.entry.modelId === requestedModelId)) {
-      const songIdForLyrics = decoded.songId;
-      const fileNameForLyrics = decoded.fileName;
-      const id3ForLyrics = decoded.id3;
-      decoded = null; // Release raw decoded PCM immediately before materializing playback buffers
-      const buffers = await materializeCachedBuffers(cached);
-      if (mySession !== this.sessionSeq) return;
-      this.isLocalFileSession = false;
-      this.emitIdle();
-      this.callbacks.onCachedSongLoaded(
-        cached.entry.metadata,
-        buffers,
-        cached.lyrics ?? null,
-        cached.pitchBars ?? [],
-        cached.entry.modelId,
-      );
-      this.callbacks.onToast(`Instant replay loaded for "${cached.entry.metadata.title}".`, 'success');
-      if (!cached.lyrics) {
-        void resolveLocalAudioMetadataAndLyrics({
-          songId: songIdForLyrics,
-          fileName: fileNameForLyrics,
-          durationSec: cached.entry.durationSec,
-          id3: id3ForLyrics,
-        }).then((resolved) => {
-          if (mySession === this.sessionSeq) {
-            this.callbacks.onMetadataAndLyrics(
-              resolved.metadata,
-              resolved.lyrics,
-              resolved.sponsorBlockNote,
-              resolved.lyricConfidence,
-              resolved.lyricCandidates,
-            );
-          }
-        });
+    let localWakeRelease: (() => void) | null = null;
+    const releaseLocalWake = (): void => {
+      const fn = localWakeRelease;
+      localWakeRelease = null;
+      if (fn) {
+        if (this.releaseWakeLock === fn) {
+          this.releaseWakeLock = null;
+        }
+        fn();
       }
-      return;
-    }
-
-    const cleanedName = cleanAudioFilename(decoded.fileName);
-    const initialTitle =
-      decoded.id3.title?.trim() || cleanedName.title || decoded.fileName.trim() || 'Local Audio';
-    const initialArtist = decoded.id3.artist?.trim() || cleanedName.artist || 'Local Audio';
-    const totalDurationSec = decoded.durationSec;
-    this.activeMetadata = {
-      id: decoded.songId,
-      title: initialTitle,
-      artist: initialArtist,
-      durationSec: totalDurationSec,
-      ...(decoded.id3.artworkDataUrl ? { thumbnailUrl: decoded.id3.artworkDataUrl } : {}),
     };
-    this.targetSongDurationSec = totalDurationSec;
-    this.lastCapturedSec = totalDurationSec;
-    this.separatedDurationSec = 0;
-    this.accumulatedBars = [];
-    this.stitcher = null;
 
-    // 1. Resolve lyrics in parallel (no SponsorBlock for local files)
-    const lyricsPromise = resolveLocalAudioMetadataAndLyrics({
-      songId: decoded.songId,
-      fileName: decoded.fileName,
-      durationSec: totalDurationSec,
-      id3: decoded.id3,
-    })
-      .then((resolved) => {
-        if (mySession !== this.sessionSeq) return;
-        this.activeMetadata = resolved.metadata;
-        const effectiveLyrics = this.manualLyricsOverride ?? resolved.lyrics;
-        if (!this.pendingPlainLyrics) {
-          this.activeLyrics = effectiveLyrics;
-        }
-        this.lyricsReady = true;
-        this.callbacks.onMetadataAndLyrics(
-          resolved.metadata,
-          effectiveLyrics,
-          resolved.sponsorBlockNote,
-          resolved.lyricConfidence,
-          resolved.lyricCandidates,
-        );
-        if (this.lastEmittedStatus !== 'idle') {
-          this.reemitCurrentSnapshot();
-        }
-      })
-      .catch(() => {
-        if (mySession !== this.sessionSeq) return;
-        this.lyricsReady = true;
-        if (this.lastEmittedStatus !== 'idle') {
-          this.reemitCurrentSnapshot();
-        }
-      });
-
-    // 2. Ensure AI separation model is ready (0 ms if already preloaded)
     try {
-      await this.ensureSeparatorInitialized(optionalOnnxModelUrl, !this.modelReady, mySession);
-    } catch (err) {
-      decoded = null;
-      if (mySession !== this.sessionSeq) return;
-      this.sessionSeq += 1;
-      this.isLocalFileSession = false;
-      const msg =
-        err instanceof Error && err.message.trim()
-          ? err.message
-          : 'Unable to initialize vocal separation right now.';
-      this.callbacks.onToast(msg, 'error');
-      this.emitStatus('error', msg, 0, { stageStep: 1, errorMessage: msg });
-      return;
-    }
-
-    if (mySession !== this.sessionSeq) {
-      decoded = null;
-      return;
-    }
-
-    // 3. Plan lazy MDX-native chunks (1 ONNX pass per chunk, low peak RAM on iPhone).
-    // Start OverlapAddStitcher lean (~35 s max initial capacity) so it grows only as needed.
-    const plan = getLocalChunkPlan(decoded.left.length, decoded.sampleRate, this.activeModelId);
-    const initialStitcherSec = Math.max(8, Math.min(35, Math.ceil(totalDurationSec) + 2));
-
-    for (let i = 0; i < plan.totalChunks; i++) {
+      const wakeRelease = await acquireScreenWakeLock();
       if (mySession !== this.sessionSeq) {
-        decoded = null;
+        wakeRelease();
         return;
       }
-      if (this.localStopRequested && this.separatedDurationSec > 0) {
-        this.localStoppedEarly = true;
-        break;
-      }
-      const chunk = extractAudioChunkAt(decoded.left, decoded.right, decoded.sampleRate, plan, i);
-      if (!chunk) continue;
+      localWakeRelease = wakeRelease;
+      this.releaseWakeLock = wakeRelease;
 
-      this.pendingChunks = plan.totalChunks - i;
-      const pctBefore =
-        this.separatedDurationSec > 0
-          ? Math.min(
-              99,
-              Math.max(1, Math.round((this.separatedDurationSec / Math.max(0.1, totalDurationSec)) * 100)),
-            )
-          : 0;
-      if (!this.localStopRequested) {
-        this.emitStatus(
-          'buffering-initial',
-          pctBefore > 0 ? `Separating vocals… ${pctBefore}%` : 'Separating vocals…',
-          totalDurationSec,
-          { stageStep: 4 },
-        );
-      }
-
+      let decoded: Awaited<ReturnType<typeof decodeLocalAudioFile>> | null = null;
       try {
-        const separated = await this.separator.separate(chunk);
-        if (mySession !== this.sessionSeq) {
-          decoded = null;
-          return;
-        }
-
-        if (!this.stitcher) {
-          this.stitcher = new OverlapAddStitcher(
-            separated.sampleRate,
-            plan.overlapSec,
-            initialStitcherSec,
-          );
-        }
-        const isLastChunk = i === plan.totalChunks - 1 || this.localStopRequested;
-        this.stitcher.appendChunk(separated, isLastChunk);
-
-        // Skip redundant per-chunk melody extraction during local file separation:
-        // stopAndSaveToCache() runs one clean full-stem extraction right at the end.
-        this.separatedDurationSec = Math.min(
-          totalDurationSec,
-          Math.max(this.separatedDurationSec, chunk.startSec + chunk.durationSec),
-        );
-        this.pendingChunks = Math.max(0, plan.totalChunks - (i + 1));
-
-        if (!this.localStopRequested) {
-          const pctAfter = Math.min(
-            99,
-            Math.max(1, Math.round((this.separatedDurationSec / Math.max(0.1, totalDurationSec)) * 100)),
-          );
-          this.emitStatus(
-            'buffering-initial',
-            `Separating vocals… ${pctAfter}%`,
-            totalDurationSec,
-            { stageStep: 4 },
-          );
-        } else {
-          this.localStoppedEarly = true;
-          break;
-        }
-
-        // Yield one tick so Cancel / Stop & Sing Now clicks process immediately between chunks
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        decoded = await decodeLocalAudioFile(file);
       } catch (err) {
-        decoded = null;
         if (mySession !== this.sessionSeq) return;
         this.sessionSeq += 1;
-        this.isLocalFileSession = false;
-        this.localStopRequested = false;
-        this.localStoppedEarly = false;
-        this.pendingChunks = 0;
         const msg =
           err instanceof Error && err.message.trim()
             ? err.message
-            : 'Unable to separate vocals from this audio file.';
+            : 'Could not decode this audio file. Try another MP3 or WAV file.';
         this.callbacks.onToast(msg, 'error');
-        this.emitStatus('error', msg, 0, { stageStep: 4, errorMessage: msg });
+        this.emitStatus('error', msg, 0, { stageStep: 3, errorMessage: msg });
+        this.isLocalFileSession = false;
         return;
       }
+
+      if (mySession !== this.sessionSeq) return;
+
+      // Fast OPFS cache hit if this exact file was already separated with the requested model
+      const cached = await this.cache.loadSong(decoded.songId);
+      if (mySession !== this.sessionSeq) return;
+
+      if (cached && (!advancedSeparation || cached.entry.modelId === requestedModelId)) {
+        const songIdForLyrics = decoded.songId;
+        const fileNameForLyrics = decoded.fileName;
+        const id3ForLyrics = decoded.id3;
+        decoded = null; // Release raw decoded PCM immediately before materializing playback buffers
+        const buffers = await materializeCachedBuffers(cached);
+        if (mySession !== this.sessionSeq) return;
+        this.isLocalFileSession = false;
+        this.emitIdle();
+        this.callbacks.onCachedSongLoaded(
+          cached.entry.metadata,
+          buffers,
+          cached.lyrics ?? null,
+          cached.pitchBars ?? [],
+          cached.entry.modelId,
+        );
+        this.callbacks.onToast(`Instant replay loaded for "${cached.entry.metadata.title}".`, 'success');
+        if (!cached.lyrics) {
+          void resolveLocalAudioMetadataAndLyrics({
+            songId: songIdForLyrics,
+            fileName: fileNameForLyrics,
+            durationSec: cached.entry.durationSec,
+            id3: id3ForLyrics,
+          }).then((resolved) => {
+            if (mySession === this.sessionSeq) {
+              this.callbacks.onMetadataAndLyrics(
+                resolved.metadata,
+                resolved.lyrics,
+                resolved.sponsorBlockNote,
+                resolved.lyricConfidence,
+                resolved.lyricCandidates,
+              );
+            }
+          });
+        }
+        return;
+      }
+
+      const cleanedName = cleanAudioFilename(decoded.fileName);
+      const initialTitle =
+        decoded.id3.title?.trim() || cleanedName.title || decoded.fileName.trim() || 'Local Audio';
+      const initialArtist = decoded.id3.artist?.trim() || cleanedName.artist || 'Local Audio';
+      const totalDurationSec = decoded.durationSec;
+      this.activeMetadata = {
+        id: decoded.songId,
+        title: initialTitle,
+        artist: initialArtist,
+        durationSec: totalDurationSec,
+        ...(decoded.id3.artworkDataUrl ? { thumbnailUrl: decoded.id3.artworkDataUrl } : {}),
+      };
+      this.targetSongDurationSec = totalDurationSec;
+      this.lastCapturedSec = totalDurationSec;
+      this.separatedDurationSec = 0;
+      this.accumulatedBars = [];
+      this.stitcher = null;
+
+      // 1. Resolve lyrics in parallel (no SponsorBlock for local files)
+      const lyricsPromise = resolveLocalAudioMetadataAndLyrics({
+        songId: decoded.songId,
+        fileName: decoded.fileName,
+        durationSec: totalDurationSec,
+        id3: decoded.id3,
+      })
+        .then((resolved) => {
+          if (mySession !== this.sessionSeq) return;
+          this.activeMetadata = resolved.metadata;
+          const effectiveLyrics = this.manualLyricsOverride ?? resolved.lyrics;
+          if (!this.pendingPlainLyrics) {
+            this.activeLyrics = effectiveLyrics;
+          }
+          this.lyricsReady = true;
+          this.callbacks.onMetadataAndLyrics(
+            resolved.metadata,
+            effectiveLyrics,
+            resolved.sponsorBlockNote,
+            resolved.lyricConfidence,
+            resolved.lyricCandidates,
+          );
+          if (this.lastEmittedStatus !== 'idle') {
+            this.reemitCurrentSnapshot();
+          }
+        })
+        .catch(() => {
+          if (mySession !== this.sessionSeq) return;
+          this.lyricsReady = true;
+          if (this.lastEmittedStatus !== 'idle') {
+            this.reemitCurrentSnapshot();
+          }
+        });
+
+      // 2. Ensure AI separation model is ready (0 ms if already preloaded)
+      try {
+        await this.ensureSeparatorInitialized(optionalOnnxModelUrl, !this.modelReady, mySession);
+      } catch (err) {
+        decoded = null;
+        await this.unloadSeparatorOnIos();
+        if (mySession !== this.sessionSeq) return;
+        this.sessionSeq += 1;
+        this.isLocalFileSession = false;
+        const msg =
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : 'Unable to initialize vocal separation right now.';
+        this.callbacks.onToast(msg, 'error');
+        this.emitStatus('error', msg, 0, { stageStep: 1, errorMessage: msg });
+        return;
+      }
+
+      if (mySession !== this.sessionSeq) {
+        decoded = null;
+        await this.unloadSeparatorOnIos();
+        return;
+      }
+
+      // 3. Plan lazy MDX-native chunks (64-frame mobile chunks keep peak RAM ultra-low on iPhone).
+      // Keep OverlapAddStitcher initial capacity compact on mobile (<= 20 s) so it grows only as needed.
+      const mobileDevice = isIosDevice() || isAndroidDevice();
+      const mdxFrames = mobileDevice ? MDX_SHORT_DIM_T : MDX_DIM_T;
+      const plan = getLocalChunkPlan(
+        decoded.left.length,
+        decoded.sampleRate,
+        this.activeModelId,
+        mdxFrames,
+      );
+      const initialStitcherSec = mobileDevice
+        ? Math.max(8, Math.min(20, Math.ceil(totalDurationSec) + 2))
+        : Math.max(8, Math.min(24, Math.ceil(totalDurationSec) + 2));
+
+      for (let i = 0; i < plan.totalChunks; i++) {
+        if (mySession !== this.sessionSeq) {
+          decoded = null;
+          await this.unloadSeparatorOnIos();
+          return;
+        }
+        if (this.localStopRequested && this.separatedDurationSec > 0) {
+          this.localStoppedEarly = true;
+          break;
+        }
+        const chunk = extractAudioChunkAt(decoded.left, decoded.right, decoded.sampleRate, plan, i);
+        if (!chunk) continue;
+
+        this.pendingChunks = plan.totalChunks - i;
+        const pctBefore =
+          this.separatedDurationSec > 0
+            ? Math.min(
+                99,
+                Math.max(1, Math.round((this.separatedDurationSec / Math.max(0.1, totalDurationSec)) * 100)),
+              )
+            : 0;
+        if (!this.localStopRequested) {
+          this.emitStatus(
+            'buffering-initial',
+            pctBefore > 0 ? `Separating vocals… ${pctBefore}%` : 'Separating vocals…',
+            totalDurationSec,
+            { stageStep: 4 },
+          );
+        }
+
+        try {
+          const separated = await this.separator.separate(chunk);
+          if (mySession !== this.sessionSeq) {
+            decoded = null;
+            await this.unloadSeparatorOnIos();
+            return;
+          }
+
+          if (!this.stitcher) {
+            this.stitcher = new OverlapAddStitcher(
+              separated.sampleRate,
+              plan.overlapSec,
+              initialStitcherSec,
+            );
+          }
+          const isLastChunk = i === plan.totalChunks - 1 || this.localStopRequested;
+          this.stitcher.appendChunk(separated, isLastChunk);
+
+          // Skip redundant per-chunk melody extraction during local file separation:
+          // stopAndSaveToCache() runs one clean full-stem extraction right at the end.
+          this.separatedDurationSec = Math.min(
+            totalDurationSec,
+            Math.max(this.separatedDurationSec, chunk.startSec + chunk.durationSec),
+          );
+          this.pendingChunks = Math.max(0, plan.totalChunks - (i + 1));
+
+          if (!this.localStopRequested) {
+            const pctAfter = Math.min(
+              99,
+              Math.max(1, Math.round((this.separatedDurationSec / Math.max(0.1, totalDurationSec)) * 100)),
+            );
+            this.emitStatus(
+              'buffering-initial',
+              `Separating vocals… ${pctAfter}%`,
+              totalDurationSec,
+              { stageStep: 4 },
+            );
+          } else {
+            this.localStoppedEarly = true;
+            break;
+          }
+
+          // Yield one tick so Cancel / Stop & Sing Now clicks process immediately between chunks
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        } catch (err) {
+          decoded = null;
+          await this.unloadSeparatorOnIos();
+          if (mySession !== this.sessionSeq) return;
+          this.sessionSeq += 1;
+          this.isLocalFileSession = false;
+          this.localStopRequested = false;
+          this.localStoppedEarly = false;
+          this.pendingChunks = 0;
+          const msg =
+            err instanceof Error && err.message.trim()
+              ? err.message
+              : 'Unable to separate vocals from this audio file.';
+          this.callbacks.onToast(msg, 'error');
+          this.emitStatus('error', msg, 0, { stageStep: 4, errorMessage: msg });
+          return;
+        }
+      }
+
+      // Release raw input PCM for GC BEFORE melody extraction & playback AudioBuffer allocation!
+      decoded = null;
+
+      if (mySession !== this.sessionSeq) {
+        await this.unloadSeparatorOnIos();
+        return;
+      }
+
+      // Allow in-flight lyrics lookup a brief window to settle before finalizing
+      if (!this.lyricsReady) {
+        await Promise.race([
+          lyricsPromise,
+          new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+        ]);
+      }
+      if (mySession !== this.sessionSeq) {
+        await this.unloadSeparatorOnIos();
+        return;
+      }
+
+      this.pendingChunks = 0;
+      await this.stopAndSaveToCache();
+    } finally {
+      releaseLocalWake();
     }
-
-    // Release raw input PCM (~85 MB) for GC BEFORE melody extraction & playback AudioBuffer allocation!
-    decoded = null;
-
-    if (mySession !== this.sessionSeq) return;
-
-    // Allow in-flight lyrics lookup a brief window to settle before finalizing
-    if (!this.lyricsReady) {
-      await Promise.race([
-        lyricsPromise,
-        new Promise<void>((resolve) => setTimeout(resolve, 1500)),
-      ]);
-    }
-    if (mySession !== this.sessionSeq) return;
-
-    this.pendingChunks = 0;
-    await this.stopAndSaveToCache();
   }
 
   /**
@@ -770,8 +820,16 @@ export class RollingCaptureController {
     this.isLocalFileSession = false;
     this.localStopRequested = false;
     this.localStoppedEarly = false;
+    let finalizeWakeRelease: (() => void) | null = null;
+    let unloadedIosModel = false;
 
     try {
+      if (!this.releaseWakeLock) {
+        const wake = await acquireScreenWakeLock();
+        finalizeWakeRelease = wake;
+        this.releaseWakeLock = wake;
+      }
+
       if (this.tabCapture) {
         this.tabCapture.flushFinalChunk();
         this.tabCapture.stop();
@@ -788,6 +846,13 @@ export class RollingCaptureController {
       }
 
       await this.separationQueue.catch(() => undefined);
+
+      // Reclaim ~376 MB WASM model memory on iOS right after separation finishes,
+      // before allocating playback AudioBuffers or running lyric generation!
+      if (isIosDevice()) {
+        unloadedIosModel = true;
+        await this.unloadSeparatorOnIos();
+      }
 
       const stitcher = this.stitcher;
       const metadata = this.activeMetadata;
@@ -1061,9 +1126,41 @@ export class RollingCaptureController {
       this.emitIdle();
       this.callbacks.onToast('Could not finish preparing this song. Please try again.', 'error');
     } finally {
+      if (finalizeWakeRelease) {
+        if (this.releaseWakeLock === finalizeWakeRelease) {
+          this.releaseWakeLock = null;
+        }
+        finalizeWakeRelease();
+        finalizeWakeRelease = null;
+      }
+      if (!unloadedIosModel && isIosDevice()) {
+        await this.unloadSeparatorOnIos();
+      }
       this.isFinalizing = false;
       this.ytRecordingStatus = 'idle';
       this.targetSongDurationSec = 0;
+    }
+  }
+
+  private releaseActiveWakeLock(): void {
+    const release = this.releaseWakeLock;
+    this.releaseWakeLock = null;
+    if (release) {
+      release();
+    }
+  }
+
+  /** On iOS, dispose the WASM separation worker after song prep/abort/error to reclaim ~376 MB RAM. */
+  private async unloadSeparatorOnIos(): Promise<void> {
+    if (!isIosDevice()) return;
+    this.initializedModelKey = null;
+    this.inFlightModelKey = null;
+    this.inFlightModelPromise = null;
+    this.modelReady = false;
+    try {
+      await this.separator.dispose();
+    } catch {
+      // Non-fatal during iOS memory reclamation.
     }
   }
 
@@ -1075,10 +1172,12 @@ export class RollingCaptureController {
       this.tabCapture !== null ||
       this.step5AiSyncAbort !== null ||
       this.stepGenAbort !== null ||
+      this.releaseWakeLock !== null ||
       this.lastEmittedStatus !== 'idle';
     if (!hadActive) return;
 
     this.sessionSeq += 1;
+    this.releaseActiveWakeLock();
     if (this.step5AiSyncAbort) {
       this.step5AiSyncAbort.abort();
       this.step5AiSyncAbort = null;
@@ -1106,6 +1205,7 @@ export class RollingCaptureController {
 
   public async abortActiveCapture(): Promise<void> {
     this.resetActiveCaptureSync();
+    await this.unloadSeparatorOnIos();
   }
 
   public async loadFromCache(videoIdOrKey: string): Promise<void> {
@@ -1130,6 +1230,7 @@ export class RollingCaptureController {
 
   public async dispose(): Promise<void> {
     this.sessionSeq += 1;
+    this.releaseActiveWakeLock();
     if (this.step5AiSyncAbort) {
       this.step5AiSyncAbort.abort();
       this.step5AiSyncAbort = null;
@@ -1213,7 +1314,8 @@ export class RollingCaptureController {
       return this.inFlightModelPromise;
     }
 
-    const webgpu = await isWebGpuAvailable();
+    const iosDevice = isIosDevice();
+    const webgpu = iosDevice ? false : await isWebGpuAvailable();
     this.activeModelId = requestedModelId;
     this.isPreviewDsp = false;
     this.modelReady = false;
@@ -1246,7 +1348,7 @@ export class RollingCaptureController {
       .init({
         modelId: requestedModelId,
         modelUrl,
-        preferWebGpu: webgpu,
+        ...(iosDevice ? {} : { preferWebGpu: webgpu }),
         onProgress: (progress) => {
           this.lastModelProgress = progress;
           this.callbacks.onBackgroundModelStatus?.({

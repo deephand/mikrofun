@@ -14,6 +14,7 @@ import {
   SongOpfsCache,
   YouTubeBackgroundPlayer,
   downsampleStereoTo16kMono,
+  isIosDevice,
   mapYouTubePlayerState,
   parseYouTubeUrl,
   type PlaybackMonitorMode,
@@ -90,6 +91,10 @@ import {
   type BackgroundModelStatus,
 } from './statusFormatter';
 import { TutorialTourController, isTutorialSeen } from './tutorialTour';
+import { acquireScreenWakeLock } from './wakeLock';
+
+/** Friendly guardrail toast shown when iOS users try to enable desktop-only high-memory AI modes. */
+export const IOS_HIGH_MEMORY_GUARDRAIL_MESSAGE = 'This high-memory mode requires Desktop Chrome.';
 
 const YT_SYNC_INTERVAL_MS = 250;
 const YT_AMBIENT_FALLBACK_TIMEOUT_MS = 5000;
@@ -136,7 +141,7 @@ export class KaraokeAppController {
   private showScore = true;
   private videoBackgroundVisible = true;
   private advancedSeparation = false;
-  private aiPrecisionSyncEnabled = loadSavedAiPrecisionSync();
+  private aiPrecisionSyncEnabled = isIosDevice() ? false : loadSavedAiPrecisionSync();
   private aiSyncModelCached = false;
   private melodyClarityMin = loadSavedMelodyClarity();
   private settingsOpen = false;
@@ -157,6 +162,12 @@ export class KaraokeAppController {
     if (this.settingsOpen && event.key === 'Escape') {
       this.setSettingsOpen(false);
       this.refs.settingsBtn.focus();
+    }
+  };
+
+  private readonly handleVisibilityChange = (): void => {
+    if (document.visibilityState === 'visible' && this.playback.getIsPlaying()) {
+      void this.playback.wake();
     }
   };
 
@@ -185,6 +196,7 @@ export class KaraokeAppController {
   private lyricGenAbort: AbortController | null = null;
   private lyricGenStatusText: string | null = null;
   private lyricGenSeq = 0;
+  private releaseLyricGenWakeLock: (() => void) | null = null;
   private offerSmartFallbackGenerate = false;
   private smartFallbackDismissed = false;
   private activeVocalMono16k: { readonly samples: Float32Array; readonly sampleRate: number } | null = null;
@@ -331,6 +343,7 @@ export class KaraokeAppController {
     this.wireControls();
     document.addEventListener('click', this.handleDocumentClick);
     document.addEventListener('keydown', this.handleDocumentKeyDown);
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
     this.refreshLiveStatusPill();
     this.startRenderLoop();
     void this.bootstrap();
@@ -340,6 +353,7 @@ export class KaraokeAppController {
     cancelAnimationFrame(this.rafId);
     document.removeEventListener('click', this.handleDocumentClick);
     document.removeEventListener('keydown', this.handleDocumentKeyDown);
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     this.clearYtFallbackTimer();
     this.cancelAiPrecisionSync(false);
     this.cancelGenerateLyrics(false);
@@ -959,6 +973,11 @@ export class KaraokeAppController {
 
   /** Run opt-in word-by-word AI lyric alignment against the active song's separated vocals. */
   private async startAiPrecisionSync(rawText: string): Promise<void> {
+    const iosBlockReason = getHighMemoryModeBlockReason();
+    if (iosBlockReason) {
+      showStageToast(this.refs.toastContainer, iosBlockReason, 'warning');
+      return;
+    }
     const trimmed = rawText.trim();
     if (!trimmed) return;
 
@@ -1135,7 +1154,16 @@ export class KaraokeAppController {
     updateCaptureHud(this.refs, buildLyricGenHudSnapshot(initialProgress, durationSec));
     this.refreshLiveStatusPill();
 
+    let localWakeRelease: (() => void) | null = null;
     try {
+      const wake = await acquireScreenWakeLock();
+      if (seq !== this.lyricGenSeq || abort.signal.aborted) {
+        wake();
+        return;
+      }
+      localWakeRelease = wake;
+      this.releaseLyricGenWakeLock = wake;
+
       const generated = await generateLyricsFromVocals({
         vocalMono16k: vocal.samples,
         sampleRate: vocal.sampleRate,
@@ -1269,12 +1297,25 @@ export class KaraokeAppController {
           'error',
         );
       }
+    } finally {
+      if (localWakeRelease) {
+        if (this.releaseLyricGenWakeLock === localWakeRelease) {
+          this.releaseLyricGenWakeLock = null;
+        }
+        localWakeRelease();
+        localWakeRelease = null;
+      }
     }
   }
 
   private cancelGenerateLyrics(showToast: boolean): void {
     const hadActive = this.lyricGenAbort !== null || this.lyricGenStatusText !== null;
     this.lyricGenSeq += 1;
+    if (this.releaseLyricGenWakeLock) {
+      const release = this.releaseLyricGenWakeLock;
+      this.releaseLyricGenWakeLock = null;
+      release();
+    }
     if (this.lyricGenAbort) {
       this.lyricGenAbort.abort();
       this.lyricGenAbort = null;
@@ -1595,7 +1636,11 @@ export class KaraokeAppController {
     if (!allowToggleOff && this.micSession.isActive()) {
       return;
     }
-    const micNowActive = await this.micSession.toggle();
+    // Start mic toggle and playback AudioContext wake in parallel inside the same user tap
+    // so iOS Safari preserves user activation for both audio contexts.
+    const micTogglePromise = this.micSession.toggle();
+    void this.playback.wake();
+    const micNowActive = await micTogglePromise;
     if (
       micNowActive &&
       this.hasLoadedTrack &&
@@ -1753,6 +1798,13 @@ export class KaraokeAppController {
       },
       onToggleSpeakerMode: () => this.micSession.toggleSpeakerMode(),
       onToggleAdvancedSeparation: () => {
+        if (!this.advancedSeparation) {
+          const blockReason = getHighMemoryModeBlockReason();
+          if (blockReason) {
+            showStageToast(this.refs.toastContainer, blockReason, 'warning');
+            return;
+          }
+        }
         this.advancedSeparation = !this.advancedSeparation;
         setTogglePillState(this.refs.advancedSeparationBtn, this.advancedSeparation, 'amber');
         this.refs.advancedSeparationBtn.textContent = this.advancedSeparation
@@ -1781,6 +1833,13 @@ export class KaraokeAppController {
         }
       },
       onToggleAiPrecisionSync: () => {
+        if (!this.aiPrecisionSyncEnabled) {
+          const blockReason = getHighMemoryModeBlockReason();
+          if (blockReason) {
+            showStageToast(this.refs.toastContainer, blockReason, 'warning');
+            return;
+          }
+        }
         this.aiPrecisionSyncEnabled = !this.aiPrecisionSyncEnabled;
         saveAiPrecisionSync(this.aiPrecisionSyncEnabled);
         this.captureFlow.setAiPrecisionSyncEnabled(this.aiPrecisionSyncEnabled);
@@ -1795,6 +1854,11 @@ export class KaraokeAppController {
         }
       },
       onResyncCurrentSongNow: () => {
+        const blockReason = getHighMemoryModeBlockReason();
+        if (blockReason) {
+          showStageToast(this.refs.toastContainer, blockReason, 'warning');
+          return;
+        }
         const rawText = this.getActiveLyricsTextForAiSync();
         if (!rawText) return;
         this.setSettingsOpen(false);
@@ -2196,4 +2260,12 @@ export function isMobileDevice(
     return true;
   }
   return maxTouchPoints > 1 && /Macintosh/i.test(userAgent);
+}
+
+/** Return the friendly guardrail toast when iOS blocks desktop-only high-memory AI modes (`null` on desktop). */
+export function getHighMemoryModeBlockReason(
+  userAgent?: string,
+  maxTouchPoints?: number,
+): string | null {
+  return isIosDevice(userAgent, maxTouchPoints) ? IOS_HIGH_MEMORY_GUARDRAIL_MESSAGE : null;
 }

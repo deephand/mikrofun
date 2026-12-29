@@ -902,7 +902,11 @@ export function formatHardwareAccelerationStatus(
     };
   }
   const diag = status.webgpuDiagnostic?.trim();
-  const note = diag ? `GPU fallback: ${diag}` : null;
+  const note = diag
+    ? /^iOS\b/i.test(diag)
+      ? 'iOS safe mode (prevents Safari GPU crash)'
+      : `GPU fallback: ${diag}`
+    : null;
   if (status.provider === 'wasm') {
     return { label: 'Processing: Standard CPU', tone: 'sky', note };
   }
