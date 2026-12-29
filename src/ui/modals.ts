@@ -18,28 +18,14 @@ export interface StageModalsCallbacks {
   readonly getDurationSec: () => number;
   readonly onApplyLyrics: (track: LyricsTrack) => void;
   readonly onSelectCandidate: (candidate: LyricMatchCandidate) => void;
-  readonly onAiPrecisionSync: (rawText: string) => void;
   readonly onPlayCachedSong: (cacheKey: string) => void;
   readonly onDeleteCachedSong: (cacheKey: string) => Promise<void>;
 }
-
-export interface OpenLyricsModalOptions {
-  readonly hasVocalAudio?: boolean;
-  readonly aiSyncBusy?: boolean;
-  readonly modelCached?: boolean;
-}
-
-const AI_SYNC_HINT_UNCACHED =
-  'AI Precision Sync aligns every word to the vocals · one-time ~303 MB download (uses extra RAM)';
-const AI_SYNC_HINT_CACHED =
-  'AI Precision Sync aligns every word to the vocals · ready locally';
 
 /** Manages both the Choose/Paste Lyrics modal and the Saved Songs modal. */
 export class StageModalsController {
   private readonly lyricsBackdrop: HTMLElement;
   private readonly lyricsTextarea: HTMLTextAreaElement;
-  private readonly aiSyncBtn: HTMLButtonElement;
-  private readonly aiSyncHintEl: HTMLElement;
   private readonly candidatesSection: HTMLElement;
   private readonly candidatesList: HTMLElement;
   private readonly cacheBackdrop: HTMLElement;
@@ -47,15 +33,11 @@ export class StageModalsController {
   private readonly callbacks: StageModalsCallbacks;
 
   private currentCandidates: readonly LyricMatchCandidate[] = [];
-  private hasVocalAudio = false;
-  private aiSyncBusy = false;
 
   public constructor(root: HTMLElement, callbacks: StageModalsCallbacks) {
     this.callbacks = callbacks;
     this.lyricsBackdrop = requireElement<HTMLElement>(root, '[data-testid="lyrics-modal"]');
     this.lyricsTextarea = requireElement<HTMLTextAreaElement>(root, '[data-testid="lyrics-modal-textarea"]');
-    this.aiSyncBtn = requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-ai-sync-btn"]');
-    this.aiSyncHintEl = requireElement<HTMLElement>(root, '[data-testid="lyrics-ai-sync-hint"]');
     this.candidatesSection = requireElement<HTMLElement>(root, '[data-testid="lyrics-candidates-section"]');
     this.candidatesList = requireElement<HTMLElement>(root, '[data-testid="lyrics-candidates-list"]');
     this.cacheBackdrop = requireElement<HTMLElement>(root, '[data-testid="cache-modal"]');
@@ -68,20 +50,9 @@ export class StageModalsController {
     initialText = '',
     candidates: readonly LyricMatchCandidate[] = [],
     activeLrclibId?: number,
-    options?: OpenLyricsModalOptions,
   ): void {
     this.currentCandidates = candidates.slice(0, 5);
     this.renderLyricsCandidates(this.currentCandidates, activeLrclibId);
-
-    if (options?.hasVocalAudio !== undefined) {
-      this.hasVocalAudio = options.hasVocalAudio;
-    }
-    if (options?.aiSyncBusy !== undefined) {
-      this.aiSyncBusy = options.aiSyncBusy;
-    }
-    if (options?.modelCached !== undefined) {
-      this.setAiSyncModelCached(options.modelCached);
-    }
 
     if (initialText) {
       this.lyricsTextarea.value = initialText;
@@ -89,34 +60,8 @@ export class StageModalsController {
     this.lyricsBackdrop.classList.remove('hidden');
     this.lyricsBackdrop.classList.add('flex');
     this.autoSizeLyricsTextarea();
-    this.syncAiSyncButtonState();
     if (this.currentCandidates.length === 0) {
       this.lyricsTextarea.focus();
-    }
-  }
-
-  public setAiSyncModelCached(cached: boolean): void {
-    this.aiSyncHintEl.textContent = cached ? AI_SYNC_HINT_CACHED : AI_SYNC_HINT_UNCACHED;
-  }
-
-  public setAiSyncBusy(busy: boolean): void {
-    this.aiSyncBusy = busy;
-    this.syncAiSyncButtonState();
-  }
-
-  private syncAiSyncButtonState(): void {
-    const hasText = this.lyricsTextarea.value.trim().length > 0;
-    const canSync = this.hasVocalAudio && hasText && !this.aiSyncBusy;
-    this.aiSyncBtn.disabled = !canSync;
-    this.aiSyncBtn.setAttribute('aria-disabled', canSync ? 'false' : 'true');
-    if (this.aiSyncBusy) {
-      this.aiSyncBtn.title = 'Lyric sync is already running';
-    } else if (!this.hasVocalAudio) {
-      this.aiSyncBtn.title = 'Load a song first to sync lyrics to its vocals';
-    } else if (!hasText) {
-      this.aiSyncBtn.title = 'Paste lyrics above to align word-by-word';
-    } else {
-      this.aiSyncBtn.title = 'Align every word to the vocals';
     }
   }
 
@@ -285,21 +230,13 @@ export class StageModalsController {
 
   private bindEvents(root: HTMLElement): void {
     const closeLyricsBtn = requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-modal-close"]');
+    const cancelLyricsBtn = requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-modal-cancel"]');
     const applyLyricsBtn = requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-modal-apply"]');
     const closeCacheBtn = requireElement<HTMLButtonElement>(root, '[data-testid="cache-modal-close"]');
 
     closeLyricsBtn.addEventListener('click', () => this.closeLyricsModal());
-    this.lyricsTextarea.addEventListener('input', () => {
-      this.autoSizeLyricsTextarea();
-      this.syncAiSyncButtonState();
-    });
-    this.aiSyncBtn.addEventListener('click', () => {
-      if (this.aiSyncBtn.disabled) return;
-      const raw = this.lyricsTextarea.value.trim();
-      if (!raw) return;
-      this.closeLyricsModal();
-      this.callbacks.onAiPrecisionSync(raw);
-    });
+    cancelLyricsBtn.addEventListener('click', () => this.closeLyricsModal());
+    this.lyricsTextarea.addEventListener('input', () => this.autoSizeLyricsTextarea());
     this.lyricsBackdrop.addEventListener('click', (e) => {
       if (e.target === this.lyricsBackdrop) this.closeLyricsModal();
     });

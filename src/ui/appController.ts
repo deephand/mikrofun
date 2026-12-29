@@ -88,6 +88,7 @@ import { TutorialTourController, isTutorialSeen } from './tutorialTour';
 const YT_SYNC_INTERVAL_MS = 250;
 const YT_AMBIENT_FALLBACK_TIMEOUT_MS = 5000;
 const MELODY_CLARITY_STORAGE_KEY = 'mikrofun:melody-clarity-min';
+const AI_PRECISION_SYNC_STORAGE_KEY = 'mikrofun:aiPrecisionSync:v1';
 
 const TUTORIAL_PREVIEW_CAPTURE_SNAPSHOT: CaptureFlowSnapshot = {
   active: true,
@@ -127,6 +128,8 @@ export class KaraokeAppController {
   private showScore = true;
   private videoBackgroundVisible = true;
   private advancedSeparation = false;
+  private aiPrecisionSyncEnabled = loadSavedAiPrecisionSync();
+  private aiSyncModelCached = false;
   private melodyClarityMin = loadSavedMelodyClarity();
   private settingsOpen = false;
   private lyricUserOffsetMs = 0;
@@ -225,7 +228,6 @@ export class KaraokeAppController {
       getDurationSec: () => this.activeDurationSec || this.playback.getDuration(),
       onApplyLyrics: (track) => this.applyManualLyrics(track),
       onSelectCandidate: (candidate) => this.applySelectedCandidate(candidate),
-      onAiPrecisionSync: (rawText) => void this.startAiPrecisionSync(rawText),
       onPlayCachedSong: (key) => void this.captureFlow.loadFromCache(key),
       onDeleteCachedSong: async (key) => {
         await this.cache.deleteSong(key);
@@ -333,6 +335,13 @@ export class KaraokeAppController {
     this.refs.melodyClaritySlider.value = this.melodyClarityMin.toFixed(2);
     this.refs.melodyClarityValueEl.textContent = this.melodyClarityMin.toFixed(2);
     this.captureFlow.setMelodyClarityMin(this.melodyClarityMin);
+    this.syncAiPrecisionSettingsUi();
+    void isCtcModelCached()
+      .then((cached) => {
+        this.aiSyncModelCached = cached;
+        this.syncAiPrecisionSettingsUi();
+      })
+      .catch(() => undefined);
     if (!isTutorialSeen()) {
       requestAnimationFrame(() => this.tutorialTour.start(0));
     }
@@ -530,20 +539,11 @@ export class KaraokeAppController {
 
   private openLyricsPickerModal(): void {
     this.setSettingsOpen(false);
-    const hasVocalAudio = Boolean(this.getActiveVocalMono16k()?.samples.length);
-    const modalOptions = {
-      hasVocalAudio,
-      aiSyncBusy: this.aiSyncAbort !== null,
-    };
     this.modals.openLyricsModal(
       this.activeLyricsPlain,
       this.activeLyricCandidates,
       this.activeLyricsTrack?.lrclibId,
-      modalOptions,
     );
-    void isCtcModelCached()
-      .then((cached) => this.modals.setAiSyncModelCached(cached))
-      .catch(() => undefined);
 
     const meta = this.activeSongMetadata;
     if (this.activeLyricCandidates.length === 0 && meta) {
@@ -567,10 +567,6 @@ export class KaraokeAppController {
               this.activeLyricsPlain,
               this.activeLyricCandidates,
               this.activeLyricsTrack?.lrclibId,
-              {
-                hasVocalAudio: Boolean(this.getActiveVocalMono16k()?.samples.length),
-                aiSyncBusy: this.aiSyncAbort !== null,
-              },
             );
           }
         })
@@ -716,6 +712,10 @@ export class KaraokeAppController {
         this.applyEffectiveNoteBars(false);
         void this.persistActiveTrackLyrics(autoSynced);
         this.maybeEnrichJapaneseRomaji(autoSynced);
+        if (this.aiPrecisionSyncEnabled) {
+          void this.startAiPrecisionSync(track.plainLyrics);
+          return;
+        }
         showStageToast(
           this.refs.toastContainer,
           'Auto-synced pasted lyrics to the vocals. Fine-tune anytime in Settings → Lyric Offset.',
@@ -836,6 +836,35 @@ export class KaraokeAppController {
       });
   }
 
+  private syncAiPrecisionSettingsUi(): void {
+    const enabled = this.aiPrecisionSyncEnabled;
+    setTogglePillState(this.refs.aiPrecisionSyncBtn, enabled, 'amber');
+    this.refs.aiPrecisionSyncBtn.textContent = enabled ? 'On' : 'Off';
+
+    this.refs.aiPrecisionSyncWarning.textContent = this.aiSyncModelCached
+      ? 'Saved locally. Uses extra RAM & time to align pasted lyrics word-by-word to the vocals.'
+      : 'One-time ~303 MB download. Uses extra RAM & time to align pasted lyrics word-by-word to the vocals.';
+    this.refs.aiPrecisionSyncWarning.className = enabled
+      ? 'px-2.5 py-1.5 rounded-lg border border-amber-400/60 bg-amber-500/20 text-xs font-medium text-amber-100 leading-snug transition-colors'
+      : 'px-2.5 py-1.5 rounded-lg border border-amber-400/25 bg-amber-500/10 text-xs text-amber-200/90 leading-snug transition-colors';
+
+    this.refs.aiSyncCurrentBtn.classList.toggle('hidden', !enabled);
+    const hasVocalAudio = Boolean(this.getActiveVocalMono16k()?.samples.length);
+    const hasLyrics = this.getActiveLyricsTextForAiSync().length > 0;
+    const canResync = enabled && hasVocalAudio && hasLyrics && this.aiSyncAbort === null;
+    this.refs.aiSyncCurrentBtn.disabled = !canResync;
+    this.refs.aiSyncCurrentBtn.setAttribute('aria-disabled', canResync ? 'false' : 'true');
+  }
+
+  private getActiveLyricsTextForAiSync(): string {
+    const plain = this.activeLyricsPlain.trim();
+    if (plain) return plain;
+    if (this.activeLyricsTrack && this.activeLyricsTrack.lines.length > 0) {
+      return this.activeLyricsTrack.lines.map((l) => l.text).join('\n').trim();
+    }
+    return '';
+  }
+
   /** Run opt-in word-by-word AI lyric alignment against the active song's separated vocals. */
   private async startAiPrecisionSync(rawText: string): Promise<void> {
     const trimmed = rawText.trim();
@@ -853,7 +882,7 @@ export class KaraokeAppController {
     const abort = new AbortController();
     this.aiSyncAbort = abort;
     this.aiSyncStatusText = 'Syncing lyrics…';
-    this.modals.setAiSyncBusy(true);
+    this.syncAiPrecisionSettingsUi();
     updateAiSyncBanner(this.refs, {
       visible: true,
       message: 'Preparing lyric sync…',
@@ -891,8 +920,7 @@ export class KaraokeAppController {
 
       this.aiSyncAbort = null;
       this.aiSyncStatusText = null;
-      this.modals.setAiSyncBusy(false);
-      this.modals.setAiSyncModelCached(true);
+      this.aiSyncModelCached = true;
       updateAiSyncBanner(this.refs, { visible: false });
 
       this.lyricsConfirmedByUser = true;
@@ -921,6 +949,7 @@ export class KaraokeAppController {
       this.applyEffectiveNoteBars(false);
       void this.persistActiveTrackLyrics(aligned);
       this.maybeEnrichJapaneseRomaji(aligned);
+      this.syncAiPrecisionSettingsUi();
       this.refreshLiveStatusPill();
       showStageToast(this.refs.toastContainer, 'Word-by-word lyrics synced and saved!', 'success');
     } catch (err) {
@@ -931,7 +960,7 @@ export class KaraokeAppController {
         (err instanceof Error && err.name === 'AbortError');
       this.aiSyncAbort = null;
       this.aiSyncStatusText = null;
-      this.modals.setAiSyncBusy(false);
+      this.syncAiPrecisionSettingsUi();
       updateAiSyncBanner(this.refs, { visible: false });
       this.refreshLiveStatusPill();
       if (!isAbort) {
@@ -952,7 +981,7 @@ export class KaraokeAppController {
       this.aiSyncAbort = null;
     }
     this.aiSyncStatusText = null;
-    this.modals.setAiSyncBusy(false);
+    this.syncAiPrecisionSettingsUi();
     updateAiSyncBanner(this.refs, { visible: false });
     if (hadActive) {
       this.refreshLiveStatusPill();
@@ -1040,6 +1069,7 @@ export class KaraokeAppController {
       !this.lyricsConfirmedByUser &&
       (this.activeLyricConfidence === 'ambiguous' || this.activeLyricDurationMismatchReason !== null);
     updateTrackLyricsPill(this.refs, hasLyrics, needsReview);
+    this.syncAiPrecisionSettingsUi();
     if ((hasLyrics || this.hasLoadedTrack) && this.refs.trackArtistEl.textContent?.includes('open Saved')) {
       this.refs.trackArtistEl.textContent = '';
     }
@@ -1355,6 +1385,25 @@ export class KaraokeAppController {
           void this.captureFlow.preloadModel(url, true);
         }
       },
+      onToggleAiPrecisionSync: () => {
+        this.aiPrecisionSyncEnabled = !this.aiPrecisionSyncEnabled;
+        saveAiPrecisionSync(this.aiPrecisionSyncEnabled);
+        this.syncAiPrecisionSettingsUi();
+        if (this.aiPrecisionSyncEnabled && !this.aiSyncModelCached) {
+          void isCtcModelCached()
+            .then((cached) => {
+              this.aiSyncModelCached = cached;
+              this.syncAiPrecisionSettingsUi();
+            })
+            .catch(() => undefined);
+        }
+      },
+      onResyncCurrentSongNow: () => {
+        const rawText = this.getActiveLyricsTextForAiSync();
+        if (!rawText) return;
+        this.setSettingsOpen(false);
+        void this.startAiPrecisionSync(rawText);
+      },
       onToggleOctaveInvariant: () => {
         this.octaveInvariant = !this.octaveInvariant;
         this.scoring.updateConfig({ octaveInvariant: this.octaveInvariant });
@@ -1521,6 +1570,22 @@ function loadSavedMelodyClarity(): number {
 function saveMelodyClarity(value: number): void {
   try {
     window.localStorage.setItem(MELODY_CLARITY_STORAGE_KEY, value.toFixed(2));
+  } catch {
+    // Ignore storage quota / private browsing errors.
+  }
+}
+
+function loadSavedAiPrecisionSync(): boolean {
+  try {
+    return window.localStorage.getItem(AI_PRECISION_SYNC_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function saveAiPrecisionSync(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(AI_PRECISION_SYNC_STORAGE_KEY, enabled ? '1' : '0');
   } catch {
     // Ignore storage quota / private browsing errors.
   }

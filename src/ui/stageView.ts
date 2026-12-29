@@ -105,6 +105,9 @@ export interface StageDomRefs {
   readonly advancedSeparationWarning: HTMLElement;
   readonly customModelGroup: HTMLElement;
   readonly advancedModelUrlInput: HTMLInputElement;
+  readonly aiPrecisionSyncBtn: HTMLButtonElement;
+  readonly aiPrecisionSyncWarning: HTMLElement;
+  readonly aiSyncCurrentBtn: HTMLButtonElement;
   readonly octaveBtn: HTMLButtonElement;
   readonly romanizationBtn: HTMLButtonElement;
 
@@ -220,6 +223,9 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     advancedSeparationWarning: requireElement<HTMLElement>(root, '[data-testid="advanced-separation-warning"]'),
     customModelGroup: requireElement<HTMLElement>(root, '[data-testid="custom-model-group"]'),
     advancedModelUrlInput: requireElement<HTMLInputElement>(root, '[data-testid="advanced-model-url-input"]'),
+    aiPrecisionSyncBtn: requireElement<HTMLButtonElement>(root, '[data-testid="ai-precision-sync-btn"]'),
+    aiPrecisionSyncWarning: requireElement<HTMLElement>(root, '[data-testid="ai-precision-sync-warning"]'),
+    aiSyncCurrentBtn: requireElement<HTMLButtonElement>(root, '[data-testid="ai-sync-current-btn"]'),
     octaveBtn: requireElement<HTMLButtonElement>(root, '[data-testid="octave-invariant-btn"]'),
     romanizationBtn: requireElement<HTMLButtonElement>(root, '[data-testid="romanization-btn"]'),
 

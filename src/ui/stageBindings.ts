@@ -25,6 +25,8 @@ export interface StageControlActions {
   readonly onToggleSpeakerMode: () => void;
   readonly onToggleAdvancedSeparation: () => void;
   readonly onAdvancedModelUrlChange: (url: string) => void;
+  readonly onToggleAiPrecisionSync: () => void;
+  readonly onResyncCurrentSongNow: () => void;
   readonly onToggleOctaveInvariant: () => void;
   readonly onToggleRomanization: () => void;
   readonly onScrimOpacityChange: (opacity: number) => void;
@@ -81,6 +83,8 @@ export function bindStageControls(refs: StageDomRefs, actions: StageControlActio
   refs.advancedModelUrlInput.addEventListener('change', () =>
     actions.onAdvancedModelUrlChange(refs.advancedModelUrlInput.value.trim()),
   );
+  refs.aiPrecisionSyncBtn.addEventListener('click', () => actions.onToggleAiPrecisionSync());
+  refs.aiSyncCurrentBtn.addEventListener('click', () => actions.onResyncCurrentSongNow());
   refs.octaveBtn.addEventListener('click', () => actions.onToggleOctaveInvariant());
   refs.romanizationBtn.addEventListener('click', () => actions.onToggleRomanization());
 

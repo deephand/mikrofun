@@ -247,6 +247,29 @@ function buildHeaderMarkup(): string {
                           class="w-full px-2.5 py-1.5 rounded-lg bg-zinc-950/90 border border-amber-400/40 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-300"
                         />
                       </div>
+
+                      <div class="pt-2.5 border-t border-white/10 space-y-2">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="text-zinc-200 font-medium">AI Precision Sync</span>
+                          <button
+                            type="button"
+                            data-testid="ai-precision-sync-btn"
+                            aria-pressed="false"
+                            title="Align pasted lyrics word-by-word to the vocals"
+                            class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-zinc-900/80 border-white/10 text-zinc-300 hover:border-white/25 transition cursor-pointer"
+                          >Off</button>
+                        </div>
+                        <p data-testid="ai-precision-sync-warning" class="px-2.5 py-1.5 rounded-lg border border-amber-400/25 bg-amber-500/10 text-xs text-amber-200/90 leading-snug transition-colors">
+                          One-time ~303 MB download. Uses extra RAM &amp; time to align pasted lyrics word-by-word to the vocals.
+                        </p>
+                        <button
+                          type="button"
+                          data-testid="ai-sync-current-btn"
+                          disabled
+                          aria-disabled="true"
+                          class="hidden w-full px-2.5 py-1.5 rounded-lg border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-xs font-semibold text-emerald-100 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-emerald-500/15"
+                        >Re-sync Current Song Now</button>
+                      </div>
                     </div>
                   </details>
                   <div class="pt-1.5 border-t border-white/10">
@@ -592,20 +615,9 @@ function buildModalsMarkup(): string {
           Paste timed <code class="text-violet-300">.lrc</code> lyrics — or plain text (e.g. from a YouTube comment) to auto-sync to the vocals.
         </p>
         <textarea data-testid="lyrics-modal-textarea" rows="5" placeholder="[00:01.00] Paste timed .lrc lyrics — or plain text to auto-sync to the vocals…" class="w-full min-h-[120px] p-3 rounded-xl bg-zinc-950/90 border border-white/15 text-xs sm:text-sm text-zinc-100 font-mono leading-relaxed overflow-y-auto resize-none focus:outline-none focus:border-violet-400"></textarea>
-        <div class="flex flex-col gap-1.5 shrink-0">
-          <div class="flex flex-wrap items-center justify-end gap-2">
-            <button
-              type="button"
-              data-testid="lyrics-ai-sync-btn"
-              disabled
-              aria-disabled="true"
-              class="px-4 py-2 rounded-xl border border-emerald-400/50 bg-emerald-500/15 hover:bg-emerald-500/25 text-xs font-semibold text-emerald-100 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-emerald-500/15"
-            >AI Precision Sync</button>
-            <button type="button" data-testid="lyrics-modal-apply" class="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white transition cursor-pointer">Apply Lyrics</button>
-          </div>
-          <p data-testid="lyrics-ai-sync-hint" class="text-xs text-zinc-400 text-right leading-snug">
-            AI Precision Sync aligns every word to the vocals · one-time ~303 MB download (uses extra RAM)
-          </p>
+        <div class="flex justify-end gap-2 shrink-0">
+          <button type="button" data-testid="lyrics-modal-cancel" class="px-3.5 py-2 rounded-xl bg-zinc-800/90 hover:bg-zinc-700 text-xs font-medium text-zinc-300 transition cursor-pointer">Cancel</button>
+          <button type="button" data-testid="lyrics-modal-apply" class="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white transition cursor-pointer">Apply Lyrics</button>
         </div>
       </div>
     </div>
