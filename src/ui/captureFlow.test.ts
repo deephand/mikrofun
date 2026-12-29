@@ -589,4 +589,203 @@ describe('RollingCaptureController regressions & local audio upload', () => {
       (globalThis as { AudioContext?: unknown }).AudioContext = originalAudioCtx;
     }
   });
+
+  it('iOS Safari resilience: survives OPFS createWritable TypeError on full save, skips OPFS on early stop, and uses MDX single-pass chunks without per-chunk MPM', async () => {
+    const sampleRate = 44100;
+    const durSec = 12.0; // 3 MDX-native 5.747 s chunks
+    const len = sampleRate * durSec;
+    const pcm = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      pcm[i] = Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 0.25;
+    }
+
+    const decodeSpy = vi.spyOn(audioMod, 'decodeLocalAudioFile').mockResolvedValue({
+      songId: 'local-ios-earlystop1',
+      fileName: 'iPhone Test Song.mp3',
+      sampleRate,
+      durationSec: durSec,
+      left: pcm,
+      right: pcm,
+      id3: { title: 'iPhone Test', artist: 'Singer' },
+    });
+    const sepInitSpy = vi
+      .spyOn(audioMod.ChunkSeparator.prototype, 'init')
+      .mockResolvedValue({
+        initialized: true,
+        activeModelId: 'mdx-voc-ft-webgpu',
+        executionProvider: 'wasm',
+        isPreviewDsp: false,
+        webgpuAvailable: false,
+      });
+
+    const pitchMod = await import('../pitch');
+    const melodySpy = vi.spyOn(pitchMod, 'extractMelodyFromVocalStem').mockReturnValue({
+      bars: [],
+      frames: [],
+    });
+
+    const lookupLocalSpy = vi
+      .spyOn(captureLookup, 'resolveLocalAudioMetadataAndLyrics')
+      .mockResolvedValue({
+        metadata: {
+          id: 'local-ios-earlystop1',
+          title: 'iPhone Test',
+          artist: 'Singer',
+          durationSec: durSec,
+        },
+        lyrics: {
+          source: 'lrclib',
+          isSynced: true,
+          hasWordSync: false,
+          offsetMs: 0,
+          plainLyrics: 'Hello',
+          lines: [{ start: 0.5, end: 3.0, text: 'Hello', words: [] }],
+        },
+        lyricConfidence: 'high',
+        lyricCandidates: [],
+      });
+
+    // Stub global AudioBuffer for zero-AudioContext createStereoAudioBuffer in Node/Vitest
+    const originalAudioBuf = (globalThis as { AudioBuffer?: unknown }).AudioBuffer;
+    class FakeAudioBuffer {
+      readonly numberOfChannels: number;
+      readonly length: number;
+      readonly sampleRate: number;
+      readonly duration: number;
+      private readonly channels: Float32Array[];
+      constructor(opts: { numberOfChannels: number; length: number; sampleRate: number }) {
+        this.numberOfChannels = opts.numberOfChannels;
+        this.length = opts.length;
+        this.sampleRate = opts.sampleRate;
+        this.duration = opts.length / opts.sampleRate;
+        this.channels = Array.from({ length: opts.numberOfChannels }, () => new Float32Array(opts.length));
+      }
+      getChannelData(i: number) {
+        return this.channels[i] ?? new Float32Array(this.length);
+      }
+    }
+    (globalThis as { AudioBuffer?: unknown }).AudioBuffer = FakeAudioBuffer;
+
+    try {
+      const dummyFile = new File([new Uint8Array([0x49, 0x44, 0x33, 0x03])], 'iPhone Test Song.mp3', {
+        type: 'audio/mpeg',
+      });
+
+      // 1. Early Stop ("Stop & Sing Now") after chunk 0 on iOS Safari:
+      //    - Uses MDX-native ~5.747 s chunks (not 8.0 s)
+      //    - Skips redundant per-chunk MPM (only 1 full-stem call at finalize)
+      //    - Immediately emits "Finishing current section & preparing playback…"
+      //    - Does NOT poison full-song OPFS cache with partial clip
+      //    - Finalizes valid partial stereo AudioBuffers cleanly!
+      const seenChunkDurations: number[] = [];
+      const snapshotsEarly: CaptureFlowSnapshot[] = [];
+      const finalizedEarly: Parameters<
+        ConstructorParameters<typeof RollingCaptureController>[2]['onFinalizeSingleTabKaraoke']
+      >[0][] = [];
+      const saveSongMock = vi.fn(async () => {
+        throw new TypeError('fileHandle.createWritable is not a function');
+      });
+
+      let earlyCtrl: RollingCaptureController | null = null;
+      const sepRunSpy = vi
+        .spyOn(audioMod.ChunkSeparator.prototype, 'separate')
+        .mockImplementation(async (chunk) => {
+          seenChunkDurations.push(chunk.durationSec);
+          if (chunk.index === 0) {
+            // Simulate user clicking "Stop & Sing Now" while chunk 0 is finishing
+            void earlyCtrl?.stopAndSaveToCache();
+          }
+          return {
+            index: chunk.index,
+            startSec: chunk.startSec,
+            durationSec: chunk.durationSec,
+            sampleRate: chunk.sampleRate,
+            modelId: 'mdx-voc-ft-webgpu',
+            inferenceMs: 5,
+            instrumentalLeft: chunk.left,
+            instrumentalRight: chunk.right,
+            vocalLeft: chunk.left,
+            vocalRight: chunk.right,
+            vocalMono16k: new Float32Array(Math.round(16000 * chunk.durationSec)).fill(0.1),
+          };
+        });
+
+      earlyCtrl = new RollingCaptureController(
+        makeMockPlayback(),
+        { loadSong: vi.fn(async () => null), saveSong: saveSongMock } as unknown as SongOpfsCache,
+        {
+          onSnapshot: (s) => snapshotsEarly.push(s),
+          onMetadataAndLyrics: vi.fn(),
+          onCachedSongLoaded: vi.fn(),
+          onStartEmbeddedYouTubeForCapture: vi.fn(async () => undefined),
+          getEmbeddedYouTubeDurationSec: () => 0,
+          onFinalizeSingleTabKaraoke: (r) => finalizedEarly.push(r),
+          onNoteBarsUpdated: vi.fn(),
+          onToast: vi.fn(),
+        },
+      );
+
+      await earlyCtrl.startFromLocalAudioFile(dummyFile);
+      expect(seenChunkDurations).toHaveLength(1);
+      // MDX-native single-pass chunk size is ~5.747 s (strictly < 6.0 s, NOT 8.0 s)
+      expect(seenChunkDurations[0]).toBeLessThan(6.0);
+      expect(melodySpy).toHaveBeenCalledTimes(1);
+      expect(
+        snapshotsEarly.some((s) => /Finishing current section & preparing playback/i.test(s.message)),
+      ).toBe(true);
+      expect(saveSongMock).not.toHaveBeenCalled();
+      expect(finalizedEarly).toHaveLength(1);
+      expect(finalizedEarly[0]?.buffers.instrumental.duration).toBeGreaterThan(5.0);
+      await earlyCtrl.dispose();
+
+      // 2. Full local separation where OPFS saveSong throws iOS Safari createWritable TypeError:
+      //    playback buffers STILL finalize cleanly with savedEntry === null!
+      sepRunSpy.mockImplementation(async (chunk) => ({
+        index: chunk.index,
+        startSec: chunk.startSec,
+        durationSec: chunk.durationSec,
+        sampleRate: chunk.sampleRate,
+        modelId: 'mdx-voc-ft-webgpu',
+        inferenceMs: 5,
+        instrumentalLeft: chunk.left,
+        instrumentalRight: chunk.right,
+        vocalLeft: chunk.left,
+        vocalRight: chunk.right,
+        vocalMono16k: new Float32Array(Math.round(16000 * chunk.durationSec)).fill(0.1),
+      }));
+      melodySpy.mockClear();
+      saveSongMock.mockClear();
+      const finalizedFull: Parameters<
+        ConstructorParameters<typeof RollingCaptureController>[2]['onFinalizeSingleTabKaraoke']
+      >[0][] = [];
+      const fullCtrl = new RollingCaptureController(
+        makeMockPlayback(),
+        { loadSong: vi.fn(async () => null), saveSong: saveSongMock } as unknown as SongOpfsCache,
+        {
+          onSnapshot: vi.fn(),
+          onMetadataAndLyrics: vi.fn(),
+          onCachedSongLoaded: vi.fn(),
+          onStartEmbeddedYouTubeForCapture: vi.fn(async () => undefined),
+          getEmbeddedYouTubeDurationSec: () => 0,
+          onFinalizeSingleTabKaraoke: (r) => finalizedFull.push(r),
+          onNoteBarsUpdated: vi.fn(),
+          onToast: vi.fn(),
+        },
+      );
+      await fullCtrl.startFromLocalAudioFile(dummyFile);
+      expect(saveSongMock).toHaveBeenCalledTimes(1);
+      expect(melodySpy).toHaveBeenCalledTimes(1);
+      expect(finalizedFull).toHaveLength(1);
+      expect(finalizedFull[0]?.savedEntry).toBeNull();
+      expect(finalizedFull[0]?.buffers.instrumental.duration).toBeCloseTo(durSec, 1);
+      await fullCtrl.dispose();
+      sepRunSpy.mockRestore();
+    } finally {
+      decodeSpy.mockRestore();
+      sepInitSpy.mockRestore();
+      melodySpy.mockRestore();
+      lookupLocalSpy.mockRestore();
+      (globalThis as { AudioBuffer?: unknown }).AudioBuffer = originalAudioBuf;
+    }
+  });
 });

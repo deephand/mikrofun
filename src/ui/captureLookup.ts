@@ -5,6 +5,7 @@
 
 import {
   SongOpfsCache,
+  createStereoAudioBuffer,
   fetchYouTubeOEmbed,
   parseYouTubeUrl,
   type CachedSongData,
@@ -173,18 +174,15 @@ export async function resolveYouTubeTrack(
 
 /** Convert stereo Float32 OPFS PCM arrays into Web Audio `TrackAudioBuffers`. */
 export async function materializeCachedBuffers(cached: CachedSongData): Promise<TrackAudioBuffers> {
-  const ctx = new AudioContext({ latencyHint: 'interactive' });
-  try {
-    const length = Math.max(1, cached.instrumentalLeft.length);
-    const instrumental = ctx.createBuffer(2, length, cached.sampleRate);
-    instrumental.getChannelData(0).set(cached.instrumentalLeft);
-    instrumental.getChannelData(1).set(cached.instrumentalRight);
-
-    const vocals = ctx.createBuffer(2, length, cached.sampleRate);
-    vocals.getChannelData(0).set(cached.vocalLeft);
-    vocals.getChannelData(1).set(cached.vocalRight);
-    return { instrumental, vocals };
-  } finally {
-    await ctx.close().catch(() => undefined);
-  }
+  const instrumental = createStereoAudioBuffer(
+    cached.instrumentalLeft,
+    cached.instrumentalRight,
+    cached.sampleRate,
+  );
+  const vocals = createStereoAudioBuffer(
+    cached.vocalLeft,
+    cached.vocalRight,
+    cached.sampleRate,
+  );
+  return { instrumental, vocals };
 }

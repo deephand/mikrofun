@@ -1680,8 +1680,14 @@ export class KaraokeAppController {
   }
 
   private wireControls(): void {
+    // Synchronously unlock iOS Safari Web Audio & set audioSession='playback' inside tap gestures
+    this.refs.uploadMp3Btn.addEventListener('click', () => {
+      this.playback.unlockFromUserGesture();
+    });
+
     bindStageControls(this.refs, {
       onSubmitYouTubeUrl: (url) => {
+        this.playback.unlockFromUserGesture();
         this.setSettingsOpen(false);
         if (parseYouTubeUrl(url)) {
           this.resetStageForNewSource(false);
@@ -1689,6 +1695,7 @@ export class KaraokeAppController {
         void this.captureFlow.startFromYouTubeUrl(url, this.resolveActiveModelUrl(), this.advancedSeparation);
       },
       onUploadLocalAudioFile: (file) => {
+        this.playback.unlockFromUserGesture();
         this.setSettingsOpen(false);
         this.refs.youtubeInput.value = file.name;
         this.resetStageForNewSource(true);
@@ -1698,7 +1705,10 @@ export class KaraokeAppController {
           this.advancedSeparation,
         );
       },
-      onTogglePlayPause: () => void this.togglePlayPause(),
+      onTogglePlayPause: () => {
+        this.playback.unlockFromUserGesture();
+        void this.togglePlayPause();
+      },
       onJumpToVocals: () => this.seekTo(Math.max(0, this.activeVocalEntrySec - 0.8)),
       onScrubStart: () => {
         this.isScrubbing = true;
@@ -1843,7 +1853,12 @@ export class KaraokeAppController {
         setLyricsConfirmPromptVisible(this.refs, false);
         updateTrackLyricsPill(this.refs, this.hasLoadedLyrics, false);
       },
-      onCaptureSave: () => void this.captureFlow.stopAndSaveToCache(),
+      onCaptureSave: () => {
+        this.playback.unlockFromUserGesture();
+        this.refs.captureSaveBtn.disabled = true;
+        this.refs.captureSaveBtn.setAttribute('aria-disabled', 'true');
+        void this.captureFlow.stopAndSaveToCache();
+      },
       onCaptureCancel: () => {
         if (this.lyricGenAbort !== null) {
           this.cancelGenerateLyrics(true);

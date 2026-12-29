@@ -25,12 +25,14 @@ import {
   OverlapAddStitcher,
   RollingTabCapture,
   SongOpfsCache,
+  createStereoAudioBuffer,
   decodeLocalAudioFile,
   downsampleStereoTo16kMono,
+  extractAudioChunkAt,
+  getLocalChunkPlan,
   isSupportedLocalAudioFile,
   isWebGpuAvailable,
   parseYouTubeUrl,
-  sliceStereoBufferToChunks,
   type SeparatorStatus,
   type TrackAudioBuffers,
 } from '../audio';
@@ -259,6 +261,7 @@ export class RollingCaptureController {
   private isRecordingSingleTab = false;
   private isLocalFileSession = false;
   private localStopRequested = false;
+  private localStoppedEarly = false;
   private isFinalizing = false;
   private separationQueue: Promise<void> = Promise.resolve();
   private sessionSeq = 0;
@@ -477,6 +480,7 @@ export class RollingCaptureController {
     const mySession = ++this.sessionSeq;
     this.isLocalFileSession = true;
     this.localStopRequested = false;
+    this.localStoppedEarly = false;
     this.manualLyricsOverride = null;
     this.pendingPlainLyrics = null;
     this.activeLyrics = null;
@@ -615,25 +619,20 @@ export class RollingCaptureController {
 
     if (mySession !== this.sessionSeq) return;
 
-    // 3. Slice stereo PCM into overlapping chunks and separate sequentially at full speed
-    const chunks = sliceStereoBufferToChunks(
-      decoded.left,
-      decoded.right,
-      decoded.sampleRate,
-      CHUNK_DURATION_SEC,
-      CHUNK_OVERLAP_SEC,
-    );
+    // 3. Plan lazy MDX-native chunks (1 ONNX pass per chunk, low peak RAM on iPhone)
+    const plan = getLocalChunkPlan(decoded.left.length, decoded.sampleRate, this.activeModelId);
     const maxCapacitySec = Math.max(60, Math.ceil(decoded.durationSec) + 30);
 
-    for (let i = 0; i < chunks.length; i++) {
+    for (let i = 0; i < plan.totalChunks; i++) {
       if (mySession !== this.sessionSeq) return;
       if (this.localStopRequested && this.separatedDurationSec > 0) {
+        this.localStoppedEarly = true;
         break;
       }
-      const chunk = chunks[i];
+      const chunk = extractAudioChunkAt(decoded.left, decoded.right, decoded.sampleRate, plan, i);
       if (!chunk) continue;
 
-      this.pendingChunks = chunks.length - i;
+      this.pendingChunks = plan.totalChunks - i;
       const pctBefore =
         this.separatedDurationSec > 0
           ? Math.min(
@@ -641,12 +640,14 @@ export class RollingCaptureController {
               Math.max(1, Math.round((this.separatedDurationSec / Math.max(0.1, decoded.durationSec)) * 100)),
             )
           : 0;
-      this.emitStatus(
-        'buffering-initial',
-        pctBefore > 0 ? `Separating vocals… ${pctBefore}%` : 'Separating vocals…',
-        decoded.durationSec,
-        { stageStep: 4 },
-      );
+      if (!this.localStopRequested) {
+        this.emitStatus(
+          'buffering-initial',
+          pctBefore > 0 ? `Separating vocals… ${pctBefore}%` : 'Separating vocals…',
+          decoded.durationSec,
+          { stageStep: 4 },
+        );
+      }
 
       try {
         const separated = await this.separator.separate(chunk);
@@ -655,38 +656,36 @@ export class RollingCaptureController {
         if (!this.stitcher) {
           this.stitcher = new OverlapAddStitcher(
             separated.sampleRate,
-            CHUNK_OVERLAP_SEC,
+            plan.overlapSec,
             maxCapacitySec,
           );
         }
-        this.stitcher.appendChunk(separated);
+        const isLastChunk = i === plan.totalChunks - 1 || this.localStopRequested;
+        this.stitcher.appendChunk(separated, isLastChunk);
 
-        const activeLyrics = this.getActiveLyricsSnapshot();
-        const melody = extractMelodyFromVocalStem(separated.vocalMono16k, 16000, separated.startSec, {
-          includeRapBars: !this.isPreviewDsp,
-          clarityMin: this.melodyClarityMin,
-          ...(this.isPreviewDsp && activeLyrics?.isSynced && activeLyrics.lines.length > 0
-            ? { activeIntervals: activeLyrics.lines }
-            : {}),
-        });
-        this.mergeIncrementalBars(melody.bars, separated.startSec);
-
+        // Skip redundant per-chunk melody extraction during local file separation:
+        // stopAndSaveToCache() runs one clean full-stem extraction right at the end.
         this.separatedDurationSec = Math.min(
           decoded.durationSec,
           Math.max(this.separatedDurationSec, chunk.startSec + chunk.durationSec),
         );
-        this.pendingChunks = Math.max(0, chunks.length - (i + 1));
+        this.pendingChunks = Math.max(0, plan.totalChunks - (i + 1));
 
-        const pctAfter = Math.min(
-          99,
-          Math.max(1, Math.round((this.separatedDurationSec / Math.max(0.1, decoded.durationSec)) * 100)),
-        );
-        this.emitStatus(
-          'buffering-initial',
-          `Separating vocals… ${pctAfter}%`,
-          decoded.durationSec,
-          { stageStep: 4 },
-        );
+        if (!this.localStopRequested) {
+          const pctAfter = Math.min(
+            99,
+            Math.max(1, Math.round((this.separatedDurationSec / Math.max(0.1, decoded.durationSec)) * 100)),
+          );
+          this.emitStatus(
+            'buffering-initial',
+            `Separating vocals… ${pctAfter}%`,
+            decoded.durationSec,
+            { stageStep: 4 },
+          );
+        } else {
+          this.localStoppedEarly = true;
+          break;
+        }
 
         // Yield one tick so Cancel / Stop & Sing Now clicks process immediately between chunks
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -694,6 +693,8 @@ export class RollingCaptureController {
         if (mySession !== this.sessionSeq) return;
         this.sessionSeq += 1;
         this.isLocalFileSession = false;
+        this.localStopRequested = false;
+        this.localStoppedEarly = false;
         this.pendingChunks = 0;
         const msg =
           err instanceof Error && err.message.trim()
@@ -707,7 +708,7 @@ export class RollingCaptureController {
 
     if (mySession !== this.sessionSeq) return;
 
-    // Allow in-flight lyrics lookup a brief window to settle before saving into OPFS
+    // Allow in-flight lyrics lookup a brief window to settle before finalizing
     if (!this.lyricsReady) {
       await Promise.race([
         lyricsPromise,
@@ -730,13 +731,25 @@ export class RollingCaptureController {
       return;
     }
     if (this.isLocalFileSession && this.pendingChunks > 0) {
+      if (this.localStopRequested) {
+        return;
+      }
       this.localStopRequested = true;
+      this.localStoppedEarly = true;
+      this.emitStatus(
+        'buffering-initial',
+        'Finishing current section & preparing playback…',
+        this.lastCapturedSec,
+        { stageStep: 5 },
+      );
       return;
     }
+    const wasStoppedEarly = this.localStoppedEarly;
     this.isFinalizing = true;
     this.isRecordingSingleTab = false;
     this.isLocalFileSession = false;
     this.localStopRequested = false;
+    this.localStoppedEarly = false;
 
     try {
       if (this.tabCapture) {
@@ -975,38 +988,57 @@ export class RollingCaptureController {
       const finalBars: readonly NoteBar[] = refreshed.bars;
       this.accumulatedBars = [...finalBars];
 
-      const savedEntry = await this.cache.saveSong({
-        metadata: updatedMeta,
-        modelId: this.activeModelId,
-        sampleRate: slice.sampleRate,
-        instrumentalLeft: slice.instrumentalLeft,
-        instrumentalRight: slice.instrumentalRight,
-        vocalLeft: slice.vocalLeft,
-        vocalRight: slice.vocalRight,
-        ...(syncedLyrics ? { lyrics: syncedLyrics } : {}),
-        pitchBars: finalBars,
-      });
-
-      const decodeCtx = new AudioContext({ latencyHint: 'interactive' });
-      try {
-        const buffers = stitcher.toAudioBuffers(decodeCtx);
-        this.emitIdle();
-        this.callbacks.onFinalizeSingleTabKaraoke({
-          metadata: updatedMeta,
-          buffers,
-          lyrics: syncedLyrics,
-          bars: finalBars,
-          modelId: this.activeModelId,
-          isPreviewDsp: this.isPreviewDsp,
-          savedEntry,
-          driftOffsetMs,
-          autoSyncedPlainLyrics,
-          ...(generatedLyricsLrc ? { generatedLyricsLrc } : {}),
-          ...(offerSmartFallbackGenerate ? { offerSmartFallbackGenerate: true } : {}),
-        });
-      } finally {
-        await decodeCtx.close().catch(() => undefined);
+      // Skip saving partial early-stopped local clips under the full-song cache key so
+      // re-uploading the same MP3 later separates the full song; always catch OPFS errors
+      // (e.g. iOS Safari missing createWritable or quota limits) so playback NEVER fails!
+      let savedEntry: CachedSongEntry | null = null;
+      if (!wasStoppedEarly) {
+        try {
+          savedEntry = await this.cache.saveSong({
+            metadata: updatedMeta,
+            modelId: this.activeModelId,
+            sampleRate: slice.sampleRate,
+            instrumentalLeft: slice.instrumentalLeft,
+            instrumentalRight: slice.instrumentalRight,
+            vocalLeft: slice.vocalLeft,
+            vocalRight: slice.vocalRight,
+            ...(syncedLyrics ? { lyrics: syncedLyrics } : {}),
+            pitchBars: finalBars,
+          });
+        } catch {
+          savedEntry = null;
+        }
       }
+
+      const buffers: TrackAudioBuffers = {
+        instrumental: createStereoAudioBuffer(
+          slice.instrumentalLeft,
+          slice.instrumentalRight,
+          slice.sampleRate,
+        ),
+        vocals: createStereoAudioBuffer(
+          slice.vocalLeft,
+          slice.vocalRight,
+          slice.sampleRate,
+        ),
+      };
+      this.emitIdle();
+      this.callbacks.onFinalizeSingleTabKaraoke({
+        metadata: updatedMeta,
+        buffers,
+        lyrics: syncedLyrics,
+        bars: finalBars,
+        modelId: this.activeModelId,
+        isPreviewDsp: this.isPreviewDsp,
+        savedEntry,
+        driftOffsetMs,
+        autoSyncedPlainLyrics,
+        ...(generatedLyricsLrc ? { generatedLyricsLrc } : {}),
+        ...(offerSmartFallbackGenerate ? { offerSmartFallbackGenerate: true } : {}),
+      });
+    } catch {
+      this.emitIdle();
+      this.callbacks.onToast('Could not finish preparing this song. Please try again.', 'error');
     } finally {
       this.isFinalizing = false;
       this.ytRecordingStatus = 'idle';
@@ -1037,6 +1069,7 @@ export class RollingCaptureController {
     this.isRecordingSingleTab = false;
     this.isLocalFileSession = false;
     this.localStopRequested = false;
+    this.localStoppedEarly = false;
     this.isFinalizing = false;
     this.tabCapture?.stop();
     this.tabCapture = null;
@@ -1087,6 +1120,7 @@ export class RollingCaptureController {
     this.isRecordingSingleTab = false;
     this.isLocalFileSession = false;
     this.localStopRequested = false;
+    this.localStoppedEarly = false;
     this.isFinalizing = false;
     this.manualLyricsOverride = null;
     this.pendingPlainLyrics = null;
@@ -1098,10 +1132,6 @@ export class RollingCaptureController {
     this.inFlightModelPromise = null;
     this.modelReady = false;
     await this.separator.dispose();
-  }
-
-  private getActiveLyricsSnapshot(): LyricsTrack | null {
-    return this.activeLyrics;
   }
 
   private resolveModelSelection(
