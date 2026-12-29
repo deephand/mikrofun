@@ -7,6 +7,7 @@
  */
 
 export {
+  cleanAudioFilename,
   cleanChannelName,
   cleanYouTubeTitle,
   foldToAscii,

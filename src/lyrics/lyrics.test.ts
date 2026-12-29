@@ -11,6 +11,7 @@ import {
   applyOffsetToTrack,
   autoSyncPlainLyricsToVocals,
   checkLyricsDurationMatch,
+  cleanAudioFilename,
   cleanYouTubeTitle,
   computeVocalActivityMask,
   containsJapaneseScript,
@@ -152,6 +153,43 @@ describe('titleCleaner', () => {
     expect(stringSimilarity('Altin Gun', 'Altın Gün')).toBe(1);
     expect(stringSimilarity('Goca Dunya', 'Goca Dünya')).toBe(1);
     expect(stringSimilarity('나는 반딧불', '나는 반딧불')).toBe(1);
+  });
+
+  it('cleans local audio filenames across Turkish, Korean, Japanese, and English with track prefixes, underscores, and bitrate tags', () => {
+    expect(cleanAudioFilename('01 - Emel Sayın - Mavi Boncuk [320kbps].mp3')).toEqual({
+      artist: 'Emel Sayın',
+      title: 'Mavi Boncuk',
+    });
+    expect(cleanAudioFilename('02. 황가람 - 나는 반딧불 (128 kbps).flac')).toEqual({
+      artist: '황가람',
+      title: '나는 반딧불',
+    });
+    expect(cleanAudioFilename('03_YOASOBI_-_アイドル_(HQ).m4a')).toEqual({
+      artist: 'YOASOBI',
+      title: 'アイドル',
+    });
+    expect(
+      cleanAudioFilename('The_Weeknd_-_Blinding_Lights_(Official_Audio)_[320kbps].wav'),
+    ).toEqual({
+      artist: 'The Weeknd',
+      title: 'Blinding Lights',
+    });
+    expect(cleanAudioFilename('04 - Mavi_Boncuk.ogg')).toEqual({
+      artist: '',
+      title: 'Mavi Boncuk',
+    });
+    expect(cleanAudioFilename('99_Luftballons.aac')).toEqual({
+      artist: '',
+      title: '99 Luftballons',
+    });
+    expect(cleanAudioFilename('Adele - Hello (Remastered).opus')).toEqual({
+      artist: 'Adele',
+      title: 'Hello',
+    });
+    expect(cleanAudioFilename('Tarkan-Şımarık.webm')).toEqual({
+      artist: 'Tarkan',
+      title: 'Şımarık',
+    });
   });
 });
 

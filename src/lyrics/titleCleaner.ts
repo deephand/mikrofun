@@ -277,6 +277,42 @@ export function cleanYouTubeTitle(
   return { artist, title };
 }
 
+const AUDIO_EXT_RE = /\.(?:mp3|wav|m4a|flac|ogg|aac|opus|webm)$/i;
+const LEADING_TRACK_NUM_RE =
+  /^\s*(?:\d{1,2}[-.]\d{1,2}\s*[-._)]\s*|\d{1,2}\s*[-.)]\s*|(?:0\d|\d{1,2}(?=.*[-–—]))_+\s*)/;
+const BITRATE_QUALITY_BRACKET_RE =
+  /[\(\[\{【（]\s*(?:\d{2,4}\s*k(?:bps)?|flac|lossless|hi-?res|mp3|wav|v0|cbr|vbr|hq|hd)\s*[\)\]\}】）]/gi;
+const BARE_BITRATE_RE = /\b\d{2,4}\s*kbps\b/gi;
+
+/**
+ * Clean a local audio filename (e.g. `"01 - Emel Sayın - Mavi Boncuk [320kbps].mp3"`,
+ * `"03_YOASOBI_-_アイドル_(HQ).m4a"`) into `{ artist, title }` for LRCLIB lyrics lookup.
+ *
+ * Strips audio extensions, leading track numbers, underscores, and bitrate/quality tags,
+ * then delegates to `cleanYouTubeTitle()` for `"Artist - Title"` splitting & noise removal.
+ */
+export function cleanAudioFilename(filename: string): { artist: string; title: string } {
+  const baseName = filename.trim().replace(/^.*[\\/]/, '');
+  const withoutExt = baseName.replace(AUDIO_EXT_RE, '').trim();
+  if (!withoutExt) {
+    return { artist: '', title: '' };
+  }
+
+  const stripped = withoutExt
+    .replace(LEADING_TRACK_NUM_RE, '')
+    .replace(/_/g, ' ')
+    .replace(BITRATE_QUALITY_BRACKET_RE, ' ')
+    .replace(BARE_BITRATE_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const cleaned = cleanYouTubeTitle(stripped);
+  if (!cleaned.artist && !cleaned.title) {
+    return { artist: '', title: withoutExt.replace(/_/g, ' ').replace(/\s+/g, ' ').trim() };
+  }
+  return cleaned;
+}
+
 function normalizeForSimilarity(text: string): string {
   const folded = foldToAscii(text);
   if (folded.length > 0) {
