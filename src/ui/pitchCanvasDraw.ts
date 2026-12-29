@@ -17,6 +17,7 @@ export interface TrailPoint {
   readonly timeSec: number;
   readonly displayMidi: number;
   readonly grade: ScoreGrade;
+  readonly createdAtMs: number;
 }
 
 export interface FloatingPopup {
@@ -56,6 +57,8 @@ export interface PitchDrawViewport {
   readonly songTimeSec: number;
   readonly windowStartSec: number;
   readonly windowEndSec: number;
+  /** Wall-clock `performance.now()` timestamp so trails dissolve smoothly even when playback is paused. */
+  readonly nowMs: number;
   /** Smoothed live microphone RMS energy normalized into `[0, 1]`. */
   readonly liveEnergy: number;
   /** Latest active singing grade for reactive prism tinting. */
@@ -344,7 +347,11 @@ export function drawSingerTrail(
     const curr = trail[i];
     if (!prev || !curr || !shouldConnectTrailPoints(prev, curr)) continue;
 
-    const ageRatio = (vp.songTimeSec - curr.timeSec) / trailMaxAgeSec;
+    const effectiveAgeSec = Math.max(
+      vp.songTimeSec - curr.timeSec,
+      (vp.nowMs - curr.createdAtMs) / 1000,
+    );
+    const ageRatio = effectiveAgeSec / trailMaxAgeSec;
     const life = Math.max(0, Math.min(1, 1 - ageRatio));
     if (life <= 0.02) continue;
 
@@ -393,9 +400,10 @@ export function drawSingerTrail(
   }
   ctx.restore();
 
-  // Luminous double-halo comet head dot at playhead
+  // Luminous double-halo comet head dot at playhead (also fades by wall-clock age on pause)
   const latest = trail[trail.length - 1];
-  if (latest && Math.abs(vp.songTimeSec - latest.timeSec) <= 0.18) {
+  const latestWallAgeSec = latest ? (vp.nowMs - latest.createdAtMs) / 1000 : Infinity;
+  if (latest && Math.abs(vp.songTimeSec - latest.timeSec) <= 0.18 && latestWallAgeSec <= 0.22) {
     const cy = midiToCanvasY(latest.displayMidi, vp.centerMidi, vp.height, vp.verticalSpanSemitones);
     const isInactive = latest.grade === 'inactive';
     const color = isInactive ? '#cbd5e1' : gradeHexColor(latest.grade);

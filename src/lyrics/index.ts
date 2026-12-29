@@ -52,8 +52,11 @@ export {
   alignWordsWithCtc,
   computeVocalActivityMask,
   detectLyricsDrift,
+  findFirstVocalOnsetSec,
+  shouldApplyAutoDriftShift,
   viterbiCtcAlign,
   type AlignedCtcToken,
+  type AutoDriftShiftGuardParams,
   type VocalActivityMaskResult,
 } from './ctcAligner';
 

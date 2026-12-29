@@ -293,6 +293,104 @@ export function detectLyricsDrift(
   };
 }
 
+/** Input parameters for `shouldApplyAutoDriftShift`. */
+export interface AutoDriftShiftGuardParams {
+  readonly drift: DriftAnalysis;
+  readonly lines: readonly LyricLine[];
+  readonly audioDurationSec: number;
+  readonly firstVocalOnsetSec: number | null;
+}
+
+/**
+ * Find the start time (seconds) of the first sustained voiced region (`>= minSustainedSec`)
+ * in a 16 kHz mono vocal stem using `computeVocalActivityMask`.
+ */
+export function findFirstVocalOnsetSec(
+  mono16k: Float32Array,
+  minSustainedSec = 0.5,
+): number | null {
+  if (mono16k.length === 0) {
+    return null;
+  }
+  const vad = computeVocalActivityMask(mono16k);
+  const n = vad.mask.length;
+  if (n === 0 || vad.frameSec <= 0) {
+    return null;
+  }
+  const minFrames = Math.max(1, Math.round(minSustainedSec / vad.frameSec));
+  let i = 0;
+  while (i < n) {
+    if (vad.mask[i] === 0) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < n && vad.mask[j] === 1) {
+      j++;
+    }
+    if (j - i >= minFrames) {
+      return Math.round(i * vad.frameSec * 10000) / 10000;
+    }
+    i = j;
+  }
+  return null;
+}
+
+/**
+ * Safety guard deciding whether an automatic global drift shift from `detectLyricsDrift`
+ * should actually be applied to LRCLIB timestamps.
+ *
+ * Prevents partial `Stop & Sing Now` captures, noisy ballads, or weak cross-correlation
+ * artifacts from corrupting already-accurate LRCLIB timings while preserving legitimate
+ * MV intro shifts.
+ */
+export function shouldApplyAutoDriftShift(params: AutoDriftShiftGuardParams): boolean {
+  const { drift, lines, audioDurationSec, firstVocalOnsetSec } = params;
+
+  if (drift.recommendedMode !== 'shifted_windowed_ctc') {
+    return false;
+  }
+  if (Math.abs(drift.estimatedOffsetMs) < 350) {
+    return false;
+  }
+  if (lines.length === 0) {
+    return false;
+  }
+
+  // Audio coverage check: reject partial clips that cover < 45 s or < 60% of the lyric timeline.
+  const lastLine = lines[lines.length - 1];
+  const lastLineEnd = lastLine ? Math.max(lastLine.end, lastLine.start) : 0;
+  if (
+    !Number.isFinite(audioDurationSec) ||
+    audioDurationSec < 45 ||
+    audioDurationSec < lastLineEnd * 0.6
+  ) {
+    return false;
+  }
+
+  // Strong correlation proof: never over-shift already-good LRCLIB sync on a noisy stem.
+  if (drift.correlationAtBest < 0.48 || drift.correlationImprovement < 0.14) {
+    return false;
+  }
+
+  // First-vocal-onset sanity check: shift must not push Line 1 > 2.5 s before the singer
+  // starts, nor worsen Line 1's alignment against the first detected vocal onset.
+  const firstLine = lines[0];
+  if (firstVocalOnsetSec !== null && Number.isFinite(firstVocalOnsetSec) && firstLine) {
+    const origErr = Math.abs(firstLine.start - firstVocalOnsetSec);
+    const shiftedStart = firstLine.start + drift.estimatedOffsetMs / 1000;
+    const shiftedErr = Math.abs(shiftedStart - firstVocalOnsetSec);
+    if (shiftedStart < firstVocalOnsetSec - 2.5) {
+      return false;
+    }
+    if (shiftedErr > origErr + 0.5) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 /**
  * Exact expanded-state CTC Viterbi forced alignment decoder (Graves 2006 / torchaudio MMS_FA).
  *

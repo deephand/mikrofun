@@ -508,20 +508,36 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
   });
 
   it('prevents vertical pill/slash trail artifacts via shouldConnectTrailPoints', () => {
-    const base = { timeSec: 10.0, displayMidi: 60, grade: 'perfect' as const };
+    const base = { timeSec: 10.0, displayMidi: 60, grade: 'perfect' as const, createdAtMs: 1000 };
     // Smooth singing frame (16 ms later, +0.4 semitone) -> connect
-    expect(shouldConnectTrailPoints(base, { timeSec: 10.016, displayMidi: 60.4, grade: 'perfect' })).toBe(true);
+    expect(
+      shouldConnectTrailPoints(base, { timeSec: 10.016, displayMidi: 60.4, grade: 'perfect', createdAtMs: 1016 }),
+    ).toBe(true);
     // Boundary: 6-semitone leap within 0.14 s -> connect
-    expect(shouldConnectTrailPoints(base, { timeSec: 10.14, displayMidi: 66, grade: 'good' })).toBe(true);
+    expect(
+      shouldConnectTrailPoints(base, { timeSec: 10.14, displayMidi: 66, grade: 'good', createdAtMs: 1140 }),
+    ).toBe(true);
     // Frozen / duplicate timestamp (dt === 0 or dt <= 0.004) -> reject (prevents vertical pill!)
-    expect(shouldConnectTrailPoints(base, { timeSec: 10.0, displayMidi: 62, grade: 'inactive' })).toBe(false);
-    expect(shouldConnectTrailPoints(base, { timeSec: 10.003, displayMidi: 61, grade: 'perfect' })).toBe(false);
+    expect(
+      shouldConnectTrailPoints(base, { timeSec: 10.0, displayMidi: 62, grade: 'inactive', createdAtMs: 1016 }),
+    ).toBe(false);
+    expect(
+      shouldConnectTrailPoints(base, { timeSec: 10.003, displayMidi: 61, grade: 'perfect', createdAtMs: 1003 }),
+    ).toBe(false);
     // Backward / negative dt -> reject
-    expect(shouldConnectTrailPoints(base, { timeSec: 9.95, displayMidi: 60, grade: 'perfect' })).toBe(false);
+    expect(
+      shouldConnectTrailPoints(base, { timeSec: 9.95, displayMidi: 60, grade: 'perfect', createdAtMs: 1016 }),
+    ).toBe(false);
     // Gap > 0.14 s -> reject
-    expect(shouldConnectTrailPoints(base, { timeSec: 10.2, displayMidi: 60, grade: 'perfect' })).toBe(false);
+    expect(
+      shouldConnectTrailPoints(base, { timeSec: 10.2, displayMidi: 60, grade: 'perfect', createdAtMs: 1200 }),
+    ).toBe(false);
     // Sudden octave / noise pitch spike (> 6 semitones) -> reject (prevents vertical slash!)
-    expect(shouldConnectTrailPoints(base, { timeSec: 10.02, displayMidi: 67.2, grade: 'miss' })).toBe(false);
-    expect(shouldConnectTrailPoints(base, { timeSec: 10.02, displayMidi: 52.0, grade: 'inactive' })).toBe(false);
+    expect(
+      shouldConnectTrailPoints(base, { timeSec: 10.02, displayMidi: 67.2, grade: 'miss', createdAtMs: 1020 }),
+    ).toBe(false);
+    expect(
+      shouldConnectTrailPoints(base, { timeSec: 10.02, displayMidi: 52.0, grade: 'inactive', createdAtMs: 1020 }),
+    ).toBe(false);
   });
 });

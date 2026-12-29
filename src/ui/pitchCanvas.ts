@@ -149,7 +149,12 @@ export class PitchStageCanvas {
     }
 
     if (displayMidi !== null) {
-      const point: TrailPoint = { timeSec: sample.songTimeSec, displayMidi, grade: result.grade };
+      const point: TrailPoint = {
+        timeSec: sample.songTimeSec,
+        displayMidi,
+        grade: result.grade,
+        createdAtMs: now,
+      };
       const last = this.trail[this.trail.length - 1];
       if (last && sample.songTimeSec < last.timeSec - 0.05) {
         this.trail.length = 0;
@@ -192,8 +197,9 @@ export class PitchStageCanvas {
     const playheadX = this.cssWidth * PLAYHEAD_RATIO;
     const pxPerSec = (this.cssWidth * (1 - PLAYHEAD_RATIO)) / LOOKAHEAD_SEC;
     const latest = this.trail[this.trail.length - 1];
+    const latestWallAgeSec = latest ? (now - latest.createdAtMs) / 1000 : Infinity;
     const liveCursorY =
-      latest && Math.abs(songTimeSec - latest.timeSec) <= 0.22
+      latest && Math.abs(songTimeSec - latest.timeSec) <= 0.22 && latestWallAgeSec <= 0.25
         ? midiToCanvasY(latest.displayMidi, this.centerMidi, this.cssHeight, VERTICAL_SPAN_SEMITONES)
         : null;
 
@@ -208,6 +214,7 @@ export class PitchStageCanvas {
       songTimeSec,
       windowStartSec: songTimeSec - playheadX / pxPerSec,
       windowEndSec: songTimeSec + LOOKAHEAD_SEC + 0.25,
+      nowMs: now,
       liveEnergy: this.liveEnergy,
       liveGrade: this.liveGrade,
       liveCursorY,
@@ -349,8 +356,16 @@ export class PitchStageCanvas {
   }
 
   private pruneExpired(songTimeSec: number, now: number): void {
-    while (this.trail.length > 0 && songTimeSec - (this.trail[0]?.timeSec ?? songTimeSec) > TRAIL_MAX_AGE_SEC) {
-      this.trail.shift();
+    while (this.trail.length > 0) {
+      const oldest = this.trail[0];
+      if (!oldest) break;
+      const songAgeSec = songTimeSec - oldest.timeSec;
+      const wallAgeSec = (now - oldest.createdAtMs) / 1000;
+      if (songAgeSec > TRAIL_MAX_AGE_SEC || wallAgeSec > TRAIL_MAX_AGE_SEC) {
+        this.trail.shift();
+      } else {
+        break;
+      }
     }
     while (this.popups.length > 0 && now - (this.popups[0]?.createdAtMs ?? now) > POPUP_LIFETIME_MS) {
       this.popups.shift();

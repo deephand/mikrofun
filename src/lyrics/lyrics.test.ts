@@ -13,6 +13,7 @@ import {
   detectScriptLanguageHint,
   detectVocalSpans,
   enrichLyricsTrackWithJapaneseRomaji,
+  findFirstVocalOnsetSec,
   foldToAscii,
   interpolateLineWords,
   kanaToRomaji,
@@ -23,6 +24,7 @@ import {
   romanizeForCtc,
   romanizeJapaneseText,
   scoreLrclibCandidate,
+  shouldApplyAutoDriftShift,
   stringSimilarity,
   viterbiCtcAlign,
   type FetchLike,
@@ -669,9 +671,17 @@ describe('lrclibClient & SponsorBlock guard', () => {
 });
 
 describe('romanize', () => {
-  it('romanizes Korean Hangul, Turkish, German, Spanish, and detects script language hints', () => {
+  it('romanizes Korean Hangul (incl. liaison & ㄹ+ㄹ -> ll), Turkish, German, Spanish, and detects script language hints', () => {
     expect(romanizeForCtc('나는 반딧불')).toBe('naneun banditbul');
     expect(romanizeForCtc('빛나는 별')).toBe('bitnaneun byeol');
+    // Korean liaison (연음) and ㄹ+ㄹ -> ll (e.g. Hwang Karam — 나는 반딧불)
+    expect(romanizeForCtc('알았어요')).toBe('arasseoyo');
+    expect(romanizeForCtc('별인')).toBe('byeorin');
+    expect(romanizeForCtc('없었죠')).toBe('eopseotjyo');
+    expect(romanizeForCtc('몰랐어요')).toBe('mollasseoyo');
+    expect(romanizeForCtc('벌레라는 것을')).toBe('beolleraneun geoseul');
+    expect(romanizeForCtc('좋아요')).toBe('joayo');
+    expect(romanizeForCtc('읽어')).toBe('ilgeo');
     expect(romanizeForCtc('Fußabdrücke')).toBe('fussabdrucke');
     expect(romanizeForCtc("Şımarık İstanbul'da")).toBe("simarik istanbul'da");
 
@@ -801,6 +811,114 @@ describe('ctcAligner', () => {
     expect(Math.abs(drift.estimatedOffsetMs - 7500)).toBeLessThanOrEqual(60);
     expect(drift.correlationAtBest).toBeGreaterThan(0.85);
     expect(drift.recommendedMode).toBe('shifted_windowed_ctc');
+  });
+
+  it('guards automatic global drift shifts against partial clips, weak improvements, and bogus pre-vocal shifts', () => {
+    // 1. findFirstVocalOnsetSec skips a brief 0.2 s blip at 1.0 s and locks onto sustained singing at 17.0 s
+    const stem = synthesizeBursts(
+      30.0,
+      [
+        [1.0, 1.2],
+        [17.0, 22.0],
+      ],
+      12.0,
+    );
+    const onset = findFirstVocalOnsetSec(stem, 0.5);
+    expect(onset).not.toBeNull();
+    expect(onset!).toBeGreaterThanOrEqual(16.9);
+    expect(onset!).toBeLessThanOrEqual(17.1);
+    expect(findFirstVocalOnsetSec(new Float32Array(16000 * 5))).toBeNull();
+
+    const fullSongLines: LyricLine[] = [
+      { start: 5.0, end: 9.0, text: '나는 내가 빛나는 별인 줄 알았어요', words: [] },
+      { start: 60.0, end: 65.0, text: '한 번도 의심한 적 없었죠', words: [] },
+      { start: 180.0, end: 185.0, text: '몰랐어요 난 내가 벌레라는 것을', words: [] },
+    ];
+
+    const strongPositiveMvDrift = {
+      estimatedOffsetMs: 12000,
+      correlationAtZero: 0.22,
+      correlationAtBest: 0.78,
+      correlationImprovement: 0.56,
+      recommendedMode: 'shifted_windowed_ctc' as const,
+      reason: 'MV intro offset',
+    };
+
+    // Accepts legitimate +12000 ms MV intro shift on a full song landing right on firstVocalOnsetSec = 17.0 s
+    expect(
+      shouldApplyAutoDriftShift({
+        drift: strongPositiveMvDrift,
+        lines: fullSongLines,
+        audioDurationSec: 200,
+        firstVocalOnsetSec: 17.0,
+      }),
+    ).toBe(true);
+
+    // Rejects partial Stop & Sing Now clip (< 45 s or < 60% of lastLineEnd = 185 s)
+    expect(
+      shouldApplyAutoDriftShift({
+        drift: strongPositiveMvDrift,
+        lines: fullSongLines,
+        audioDurationSec: 32,
+        firstVocalOnsetSec: 17.0,
+      }),
+    ).toBe(false);
+    expect(
+      shouldApplyAutoDriftShift({
+        drift: strongPositiveMvDrift,
+        lines: fullSongLines,
+        audioDurationSec: 90, // 90 < 185 * 0.60 = 111
+        firstVocalOnsetSec: 17.0,
+      }),
+    ).toBe(false);
+
+    // Rejects weak correlation or weak improvement (ballad with already-good sync)
+    expect(
+      shouldApplyAutoDriftShift({
+        drift: {
+          ...strongPositiveMvDrift,
+          correlationAtBest: 0.44,
+          correlationImprovement: 0.2,
+        },
+        lines: fullSongLines,
+        audioDurationSec: 200,
+        firstVocalOnsetSec: 17.0,
+      }),
+    ).toBe(false);
+    expect(
+      shouldApplyAutoDriftShift({
+        drift: {
+          ...strongPositiveMvDrift,
+          correlationAtZero: 0.68,
+          correlationAtBest: 0.78,
+          correlationImprovement: 0.1,
+        },
+        lines: fullSongLines,
+        audioDurationSec: 200,
+        firstVocalOnsetSec: 17.0,
+      }),
+    ).toBe(false);
+
+    // Rejects bogus -6000 ms shift that pulls Line 1 (already aligned at 15.0 s) before firstVocalOnsetSec (15.0 s)
+    const alignedBalladLines: LyricLine[] = [
+      { start: 15.0, end: 19.0, text: 'First ballad line', words: [] },
+      { start: 180.0, end: 185.0, text: 'Final ballad line', words: [] },
+    ];
+    expect(
+      shouldApplyAutoDriftShift({
+        drift: {
+          estimatedOffsetMs: -6000,
+          correlationAtZero: 0.35,
+          correlationAtBest: 0.62,
+          correlationImprovement: 0.27,
+          recommendedMode: 'shifted_windowed_ctc',
+          reason: 'spurious negative shift',
+        },
+        lines: alignedBalladLines,
+        audioDurationSec: 200,
+        firstVocalOnsetSec: 15.0,
+      }),
+    ).toBe(false);
   });
 
   it('performs exact expanded-state CTC Viterbi alignment enforcing repeat-token blanks & Hangul romanization', () => {

@@ -31,7 +31,13 @@ import {
   type SeparatorStatus,
   type TrackAudioBuffers,
 } from '../audio';
-import { applyOffsetToTrack, autoSyncPlainLyricsToVocals, detectLyricsDrift } from '../lyrics';
+import {
+  applyOffsetToTrack,
+  autoSyncPlainLyricsToVocals,
+  detectLyricsDrift,
+  findFirstVocalOnsetSec,
+  shouldApplyAutoDriftShift,
+} from '../lyrics';
 import { DEFAULT_OFFLINE_CLARITY_MIN, extractMelodyFromVocalStem } from '../pitch';
 import type {
   AudioChunk,
@@ -423,9 +429,14 @@ export class RollingCaptureController {
         syncedLyrics.source !== 'user-pasted'
       ) {
         const drift = detectLyricsDrift(vocalMono16k, syncedLyrics.lines);
+        const firstVocalOnsetSec = findFirstVocalOnsetSec(vocalMono16k);
         if (
-          drift.recommendedMode === 'shifted_windowed_ctc' &&
-          Math.abs(drift.estimatedOffsetMs) >= 150
+          shouldApplyAutoDriftShift({
+            drift,
+            lines: syncedLyrics.lines,
+            audioDurationSec: durationSec,
+            firstVocalOnsetSec,
+          })
         ) {
           driftOffsetMs = Math.round(drift.estimatedOffsetMs);
           syncedLyrics = applyOffsetToTrack(syncedLyrics, driftOffsetMs);

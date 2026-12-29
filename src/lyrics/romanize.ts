@@ -67,12 +67,34 @@ const HANGUL_TAIL: readonly string[] = [
   'p', 'l', 'm', 'p', 'p', 't', 't', 'ng', 't', 't', 'k', 't', 'p', 't',
 ];
 
-function romanizeHangulSyllable(code: number): string {
+/**
+ * Liaison (연음 / resyllabification) coda realizations when followed immediately by a
+ * Hangul syllable starting with silent `ㅇ` (`nextLead === 11`).
+ */
+const HANGUL_TAIL_LIAISON: readonly string[] = [
+  '', 'g', 'kk', 'ks', 'n', 'nj', 'n', 'd', 'r', 'lg', 'lm', 'lb', 'ls', 'lt',
+  'lp', 'r', 'm', 'b', 'ps', 's', 'ss', 'ng', 'j', 'ch', 'k', 't', 'p', '',
+];
+
+function romanizeHangulSyllable(
+  code: number,
+  prevTail: number,
+  nextLead: number | null,
+): { readonly text: string; readonly tail: number } {
   const offset = code - 0xac00;
   const lead = Math.floor(offset / 588);
   const vowel = Math.floor((offset % 588) / 28);
   const tail = offset % 28;
-  return (HANGUL_LEAD[lead] ?? '') + (HANGUL_VOWEL[vowel] ?? '') + (HANGUL_TAIL[tail] ?? '');
+
+  // `ㄹ + ㄹ -> ll` (e.g. 몰랐어요 -> mollasseoyo, 벌레 -> beolle)
+  const leadStr = prevTail === 8 && lead === 5 ? 'l' : (HANGUL_LEAD[lead] ?? '');
+  const vowelStr = HANGUL_VOWEL[vowel] ?? '';
+  const tailStr =
+    tail !== 0 && nextLead === 11
+      ? (HANGUL_TAIL_LIAISON[tail] ?? '')
+      : (HANGUL_TAIL[tail] ?? '');
+
+  return { text: leadStr + vowelStr + tailStr, tail };
 }
 
 /** True when `text` contains Hiragana (`U+3040–U+309F`) or Katakana (`U+30A0–U+30FF`). */
@@ -299,13 +321,22 @@ export function romanizeForCtc(text: string): string {
     .replace(/[’‘]/g, "'")
     .toLowerCase();
 
+  const chars = Array.from(pre);
   let out = '';
-  for (const ch of pre) {
+  let prevHangulTail = 0;
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i] ?? '';
     const code = ch.charCodeAt(0);
     if (code >= 0xac00 && code <= 0xd7a3) {
-      out += romanizeHangulSyllable(code);
+      const nextCode = chars[i + 1]?.charCodeAt(0) ?? -1;
+      const nextLead =
+        nextCode >= 0xac00 && nextCode <= 0xd7a3 ? Math.floor((nextCode - 0xac00) / 588) : null;
+      const { text: sylText, tail } = romanizeHangulSyllable(code, prevHangulTail, nextLead);
+      out += sylText;
+      prevHangulTail = tail;
       continue;
     }
+    prevHangulTail = 0;
     const direct = ROMANIZE_CHAR_MAP[ch];
     if (direct !== undefined) {
       out += direct;
