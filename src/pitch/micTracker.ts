@@ -169,10 +169,6 @@ export class LiveMicTracker {
     }
 
     try {
-      if (this.ctx.state === 'suspended') {
-        await this.ctx.resume();
-      }
-
       const audioConstraints: MediaTrackConstraints = {
         noiseSuppression: this.config.noiseSuppression,
         autoGainControl: this.config.autoGainControl,
@@ -180,8 +176,36 @@ export class LiveMicTracker {
         ...(this.config.deviceId ? { deviceId: { exact: this.config.deviceId } } : {}),
       };
 
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+      // Invoke getUserMedia() and ctx.resume() synchronously in parallel inside the user tap
+      // so iOS Safari does not expire transient user activation before requesting the microphone.
+      const streamPromise = navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+      const initialResumePromise =
+        (this.ctx.state as string) !== 'running'
+          ? this.ctx.resume().catch(() => undefined)
+          : Promise.resolve();
+
+      const stream = await streamPromise;
       this.stream = stream;
+
+      let resumeTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          initialResumePromise,
+          new Promise<void>((resolve) => {
+            resumeTimer = setTimeout(resolve, 150);
+          }),
+        ]);
+      } finally {
+        if (resumeTimer !== undefined) {
+          clearTimeout(resumeTimer);
+        }
+      }
+
+      // iOS Safari can suspend/interrupt AudioContext while the mic permission sheet is open;
+      // resume again once permission resolves if still not running.
+      if ((this.ctx.state as string) !== 'running') {
+        await this.ctx.resume().catch(() => undefined);
+      }
 
       const audioTrack = stream.getAudioTracks()[0];
       this.activeDeviceLabel = audioTrack?.label ?? '';

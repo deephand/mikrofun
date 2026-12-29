@@ -1,17 +1,21 @@
 import { describe, expect, it } from 'vitest';
 
+import { LiveMicTracker } from '../pitch/micTracker';
 import type { AudioChunk, ModelLoadProgress, SeparatedChunk } from '../types/karaoke';
 import {
   ChunkSeparator,
   DEFAULT_MDX_VOC_FT_URL,
   DEFAULT_MDX_VOC_FT_URLS,
   DEFAULT_ROFORMER_URL,
+  IOS_SAFE_MODE_DIAGNOSTIC,
   KaraokePlaybackEngine,
   MDX_CHUNK_SIZE,
   MDX_COMPENSATE,
   MDX_DIM_F,
   MDX_DIM_T,
   MDX_SAMPLE_RATE,
+  MDX_SHAPE_DIM_PATTERN,
+  MDX_SHORT_DIM_T,
   MDX_TRIM,
   OverlapAddStitcher,
   ROFORMER_CHUNK_SIZE,
@@ -34,12 +38,15 @@ import {
   extractAudioChunkAt,
   fetchYouTubeOEmbed,
   getLocalChunkPlan,
+  isAndroidDevice,
+  isIosDevice,
   isSupportedLocalAudioFile,
   mapYouTubePlayerState,
   mdxStftForward,
   mdxStftForward15x512Ref,
   mdxStftInverse,
   mdxStftInverse15x512Ref,
+  mdxWindowSamples,
   parseId3Tags,
   parseYouTubeTimestamp,
   parseYouTubeUrl,
@@ -48,6 +55,8 @@ import {
   roformerStftForward,
   runMdxSegmented,
   separateMidSideChunk,
+  setMdxModelFrames,
+  setMicrophoneInUse,
   shouldSeekVideoForDrift,
   sliceStereoBufferToChunks,
 } from './index';
@@ -1045,8 +1054,15 @@ describe('localAudioFile.ts — ID3 parsing, deterministic songId, decoding & CO
       expect(decoded.songId).toMatch(/^local-[0-9a-f]{12}$/);
       expect(decoded.fileName).toBe('mono_test.mp3');
       expect(decoded.sampleRate).toBe(44100);
-      expect(decoded.left).toEqual(new Float32Array([0.1, 0.25, -0.5, 0.75]));
-      expect(decoded.right).toEqual(new Float32Array([0.1, 0.25, -0.5, 0.75]));
+      expect(decoded.left).toBeInstanceOf(Int16Array);
+      expect(decoded.right).toBe(decoded.left);
+      const unpacked = sliceStereoBufferToChunks(decoded.left, decoded.right, decoded.sampleRate);
+      expect(unpacked).toHaveLength(1);
+      const expected = [0.1, 0.25, -0.5, 0.75];
+      for (let i = 0; i < expected.length; i++) {
+        expect(Math.abs((unpacked[0]?.left[i] ?? 0) - (expected[i] ?? 0))).toBeLessThan(1e-4);
+        expect(Math.abs((unpacked[0]?.right[i] ?? 0) - (expected[i] ?? 0))).toBeLessThan(1e-4);
+      }
       expect(decoded.id3).toEqual({ title: 'Mono Test', artist: 'Singer', album: 'Album' });
       expect(closeCalls).toBe(1);
 
@@ -1438,9 +1454,11 @@ describe('iOS Safari resilience — opfsCache.ts & playbackEngine.ts', () => {
 
       // Must call default `new AudioContext()` with NO `{ sampleRate }` option
       expect(ctorArgs).toEqual([[]]);
-      // Zero whole-song `.slice()` / whole-song resample: retains exact AudioBuffer channel views
-      expect(decoded.left).toBe(rawL);
-      expect(decoded.right).toBe(rawR);
+      // Compact Int16Array storage cuts decoded PCM RAM in half vs Float32Array (96 dB CD SNR)
+      expect(decoded.left).toBeInstanceOf(Int16Array);
+      expect(decoded.right).toBeInstanceOf(Int16Array);
+      expect(decoded.left.byteLength).toBe(rawL.byteLength / 2);
+      expect(decoded.right.byteLength).toBe(rawR.byteLength / 2);
       expect(decoded.sampleRate).toBe(48000);
 
       // Lazy per-chunk plan resamples ONLY 1 chunk at a time to 44,100 Hz for single-pass MDX
@@ -1457,6 +1475,27 @@ describe('iOS Safari resilience — opfsCache.ts & playbackEngine.ts', () => {
       expect(firstChunk?.left.length).toBe(MDX_CHUNK_SIZE - 2 * MDX_TRIM); // exact 253,440 single-pass MDX window!
       expect(secondChunk?.sampleRate).toBe(MDX_SAMPLE_RATE);
       expect((secondChunk?.left.length ?? 0)).toBeLessThanOrEqual(MDX_CHUNK_SIZE - 2 * MDX_TRIM);
+
+      // Verify unpacked + resampled Float32 values match the original 440/660 Hz tones accurately
+      const probeIdx = 1000;
+      const probeTime = probeIdx / MDX_SAMPLE_RATE;
+      expect(Math.abs((firstChunk?.left[probeIdx] ?? 0) - 0.5 * Math.sin(2 * Math.PI * 440 * probeTime))).toBeLessThan(1e-3);
+      expect(Math.abs((firstChunk?.right[probeIdx] ?? 0) - 0.4 * Math.cos(2 * Math.PI * 660 * probeTime))).toBeLessThan(1e-3);
+
+      // Mobile 64-frame MDX chunk plan keeps chunks compact (~4.5 s with 0.5 s overlap)
+      const mobilePlan = getLocalChunkPlan(
+        decoded.left.length,
+        decoded.sampleRate,
+        'mdx-voc-ft-webgpu',
+        MDX_SHORT_DIM_T
+      );
+      expect(mobilePlan.chunkDurationSec).toBe(4.5);
+      expect(mobilePlan.overlapSec).toBe(0.5);
+      expect(mobilePlan.targetSampleRate).toBe(MDX_SAMPLE_RATE);
+      expect(mobilePlan.totalChunks).toBe(2);
+      const mobileChunk0 = extractAudioChunkAt(decoded.left, decoded.right, sr48, mobilePlan, 0);
+      expect(mobileChunk0).not.toBeNull();
+      expect(mobileChunk0?.left.length).toBe(Math.round(4.5 * MDX_SAMPLE_RATE));
     } finally {
       if (originalAudioContext === undefined) {
         delete globalWithAudio.AudioContext;
@@ -1823,3 +1862,485 @@ describe('webgpuMdxStft.ts — 15x512 WGSL STFT/iSTFT parity & mocked GPUDevice 
     }
   });
 });
+
+describe('iPhone Crash Cure (#1) — 64-frame MDX patching, STFT/segmenter, iOS safe mode, AudioSession & mic', () => {
+  it('patches valid 2-match MDX protobuf [3072, 256] dims in-place to 64/128 frames and leaves unexpected models untouched', () => {
+    const buildSyntheticOnnx = (matchCount: number): Uint8Array => {
+      const chunks: Uint8Array[] = [new Uint8Array([0x08, 0x07, 0x12, 0x04, 0xde, 0xad, 0xbe, 0xef])];
+      for (let i = 0; i < matchCount; i++) {
+        chunks.push(Uint8Array.from(MDX_SHAPE_DIM_PATTERN));
+        chunks.push(new Uint8Array([0x1a, 0x05, 0x11 + i, 0x22, 0x33, 0x44, 0x55]));
+      }
+      const total = chunks.reduce((sum, c) => sum + c.length, 0);
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.length;
+      }
+      return out;
+    };
+
+    // 1. Valid 2-match MDX ONNX -> patches both [3072, 256] entries to 64 (overlong 2-byte varint 0xc0 0x00)
+    const valid64 = buildSyntheticOnnx(2);
+    const originalSnap = valid64.slice();
+    const patched64 = setMdxModelFrames(valid64, MDX_SHORT_DIM_T);
+    expect(patched64).toBe(64);
+
+    // First match at offset 8 -> varint bytes at 16, 17
+    expect(valid64[16]).toBe(0xc0);
+    expect(valid64[17]).toBe(0x00);
+    // Decode 2-byte protobuf varint: (0xc0 & 0x7f) | (0x00 << 7) === 64
+    expect(((valid64[16] ?? 0) & 0x7f) | (((valid64[17] ?? 0) & 0x7f) << 7)).toBe(64);
+
+    // Second match at offset 8 + 10 + 7 = 25 -> varint bytes at 33, 34
+    expect(valid64[33]).toBe(0xc0);
+    expect(valid64[34]).toBe(0x00);
+    expect(((valid64[33] ?? 0) & 0x7f) | (((valid64[34] ?? 0) & 0x7f) << 7)).toBe(64);
+
+    // Every non-patched byte remains byte-identical
+    for (let i = 0; i < valid64.length; i++) {
+      if (i === 16 || i === 17 || i === 33 || i === 34) continue;
+      expect(valid64[i]).toBe(originalSnap[i]);
+    }
+
+    // 2. Valid 2-match patched to 128 -> [0x80, 0x01]
+    const valid128 = buildSyntheticOnnx(2);
+    expect(setMdxModelFrames(valid128, 128)).toBe(128);
+    expect(valid128[16]).toBe(0x80);
+    expect(valid128[17]).toBe(0x01);
+    expect(valid128[33]).toBe(0x80);
+    expect(valid128[34]).toBe(0x01);
+
+    // 3. Requesting default 256 or invalid frame counts returns 256 with zero mutation
+    const noopBuf = buildSyntheticOnnx(2);
+    const noopBefore = noopBuf.slice();
+    expect(setMdxModelFrames(noopBuf, 256)).toBe(256);
+    expect(setMdxModelFrames(noopBuf, 0)).toBe(256);
+    expect(setMdxModelFrames(noopBuf, -16)).toBe(256);
+    expect(setMdxModelFrames(noopBuf, 16384)).toBe(256);
+    expect(setMdxModelFrames(noopBuf, 64.5)).toBe(256);
+    expect(noopBuf).toEqual(noopBefore);
+
+    // 4. Unexpected model files (0, 1, or 3 matches) are left untouched and return 256
+    for (const badCount of [0, 1, 3]) {
+      const unexpected = buildSyntheticOnnx(badCount);
+      const before = unexpected.slice();
+      expect(setMdxModelFrames(unexpected, 64)).toBe(256);
+      expect(unexpected).toEqual(before);
+    }
+  });
+
+  it('supports 64-frame mdxStftForward / mdxStftInverse and multi-window runMdxSegmented reconstruction', async () => {
+    expect(MDX_SHORT_DIM_T).toBe(64);
+    expect(mdxWindowSamples(MDX_DIM_T)).toBe(MDX_CHUNK_SIZE);
+    const win64 = mdxWindowSamples(MDX_SHORT_DIM_T);
+    expect(win64).toBe(63 * 1024); // 64,512 samples
+
+    // 1. Single 64-frame window round-trip (including right-edge frames using 64-frame winSq denominator)
+    const left64 = new Float32Array(win64);
+    const right64 = new Float32Array(win64);
+    for (let i = 0; i < win64; i++) {
+      const t = i / MDX_SAMPLE_RATE;
+      left64[i] = 0.55 * Math.sin(2 * Math.PI * 330 * t) + 0.25 * Math.cos(2 * Math.PI * 990 * t);
+      right64[i] = -0.45 * Math.cos(2 * Math.PI * 520 * t) + 0.2 * Math.sin(2 * Math.PI * 1320 * t);
+    }
+
+    const spec64 = mdxStftForward(left64, right64, false, MDX_SHORT_DIM_T);
+    expect(spec64.length).toBe(4 * MDX_DIM_F * MDX_SHORT_DIM_T); // 786,432 floats (3 MB vs 12 MB)
+
+    const rec64 = mdxStftInverse(spec64, MDX_SHORT_DIM_T);
+    expect(rec64.left.length).toBe(win64);
+    expect(rec64.right.length).toBe(win64);
+
+    // Check interior + right-edge reconstruction accuracy (< 5e-4, verifying dimT=64 winSq denominator!)
+    let maxErr64 = 0;
+    for (let i = 2048; i < win64 - 2048; i++) {
+      maxErr64 = Math.max(
+        maxErr64,
+        Math.abs((rec64.left[i] ?? 0) - (left64[i] ?? 0)),
+        Math.abs((rec64.right[i] ?? 0) - (right64[i] ?? 0))
+      );
+    }
+    expect(maxErr64).toBeLessThan(5e-4);
+
+    // Also verify near-right-edge (last 2500 samples where 256-frame winSq would be wrong!)
+    let rightEdgeErr = 0;
+    for (let i = win64 - 2500; i < win64 - 256; i++) {
+      rightEdgeErr = Math.max(
+        rightEdgeErr,
+        Math.abs((rec64.left[i] ?? 0) - (left64[i] ?? 0)),
+        Math.abs((rec64.right[i] ?? 0) - (right64[i] ?? 0))
+      );
+    }
+    expect(rightEdgeErr).toBeLessThan(2e-3);
+
+    // 2. Multi-window runMdxSegmented over a ~3.2 s bandlimited clip using 64-frame windows
+    const clipLen = Math.round(3.2 * MDX_SAMPLE_RATE);
+    const clipL = new Float32Array(clipLen);
+    const clipR = new Float32Array(clipLen);
+    const taper = 512;
+    for (let i = 0; i < clipLen; i++) {
+      let env = 1;
+      if (i < taper) {
+        env = 0.5 * (1 - Math.cos((Math.PI * i) / taper));
+      } else if (i >= clipLen - taper) {
+        env = 0.5 * (1 - Math.cos((Math.PI * (clipLen - 1 - i)) / taper));
+      }
+      const t = i / MDX_SAMPLE_RATE;
+      clipL[i] = env * 0.5 * Math.sin(2 * Math.PI * 440 * t);
+      clipR[i] = env * -0.4 * Math.cos(2 * Math.PI * 660 * t);
+    }
+
+    let segmentCalls = 0;
+    const stitched = await runMdxSegmented(
+      clipL,
+      clipR,
+      async (segL, segR) => {
+        segmentCalls += 1;
+        expect(segL.length).toBe(win64);
+        expect(segR.length).toBe(win64);
+        const s = mdxStftForward(segL, segR, false, MDX_SHORT_DIM_T);
+        return mdxStftInverse(s, MDX_SHORT_DIM_T);
+      },
+      0.25,
+      1.0,
+      win64
+    );
+
+    expect(segmentCalls).toBeGreaterThanOrEqual(3);
+    expect(stitched.left.length).toBe(clipLen);
+    expect(stitched.right.length).toBe(clipLen);
+
+    let maxSegErr = 0;
+    for (let i = 0; i < clipLen; i++) {
+      maxSegErr = Math.max(
+        maxSegErr,
+        Math.abs((stitched.left[i] ?? 0) - (clipL[i] ?? 0)),
+        Math.abs((stitched.right[i] ?? 0) - (clipR[i] ?? 0))
+      );
+    }
+    expect(maxSegErr).toBeLessThan(5e-4);
+  });
+
+  it('detects iOS / Android devices and routes iOS to lean WASM + 64-frame MDX with safe-mode diagnostic', async () => {
+    expect(isIosDevice('Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X)', 5)).toBe(true);
+    expect(isIosDevice('Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X)', 5)).toBe(true);
+    expect(isIosDevice('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15', 5)).toBe(true);
+    expect(isIosDevice('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0', 0)).toBe(false);
+    expect(isIosDevice('Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/131.0.0.0', 5)).toBe(false);
+    expect(isIosDevice('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0', 0)).toBe(false);
+
+    expect(isAndroidDevice('Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/131.0.0.0')).toBe(true);
+    expect(isAndroidDevice('Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X)')).toBe(false);
+    expect(isAndroidDevice('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0')).toBe(false);
+
+    const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const globalWithWorker = globalThis as unknown as { Worker?: unknown };
+    const origWorker = globalWithWorker.Worker;
+    const seenInitRequests: { preferWebGpu: boolean; mdxFrames: number | undefined }[] = [];
+
+    try {
+      globalWithWorker.Worker = class MockMobileWorker {
+        onmessage: ((event: MessageEvent<SeparationWorkerResponse>) => void) | null = null;
+        onerror: ((event: ErrorEvent) => void) | null = null;
+
+        postMessage(msg: SeparationWorkerRequest): void {
+          if (msg.type === 'init') {
+            seenInitRequests.push({ preferWebGpu: msg.preferWebGpu, mdxFrames: msg.mdxFrames });
+            setTimeout(() => {
+              this.onmessage?.({
+                data: {
+                  type: 'init-ok',
+                  requestId: msg.requestId,
+                  activeModelId: msg.modelId,
+                  executionProvider: msg.preferWebGpu ? 'webgpu' : 'wasm',
+                  isPreviewDsp: false,
+                  webgpuStftActive: msg.preferWebGpu && msg.mdxFrames === MDX_DIM_T,
+                  mdxFrames: msg.mdxFrames,
+                },
+              } as MessageEvent<SeparationWorkerResponse>);
+            }, 0);
+          } else if (msg.type === 'dispose') {
+            this.onmessage?.({
+              data: { type: 'disposed', requestId: msg.requestId },
+            } as MessageEvent<SeparationWorkerResponse>);
+          }
+        }
+
+        terminate(): void {
+          return;
+        }
+      };
+
+      // 1. iPhone Safari -> preferWebGpu=false (lean WASM), mdxFrames=64, iOS safe-mode diagnostic
+      Object.defineProperty(globalThis, 'navigator', {
+        value: {
+          userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15',
+          maxTouchPoints: 5,
+          gpu: { requestAdapter: async () => ({ name: 'should-not-be-probed' }) },
+        },
+        configurable: true,
+        writable: true,
+      });
+
+      const sep = new ChunkSeparator();
+      const iosStatus = await sep.init({
+        modelId: 'mdx-voc-ft-webgpu',
+        modelUrl: DEFAULT_MDX_VOC_FT_URL,
+      });
+      expect(seenInitRequests[0]).toEqual({ preferWebGpu: false, mdxFrames: 64 });
+      expect(iosStatus.executionProvider).toBe('wasm');
+      expect(iosStatus.webgpuStftActive).toBe(false);
+      expect(iosStatus.mdxFrames).toBe(64);
+      expect(iosStatus.webgpuDiagnostic).toBe(IOS_SAFE_MODE_DIAGNOSTIC);
+      expect(IOS_SAFE_MODE_DIAGNOSTIC).toBe('iOS safe mode (avoids mobile GPU memory crash)');
+
+      // 2. Android phone -> keeps preferWebGpu=true, passes mdxFrames=64
+      Object.defineProperty(globalThis, 'navigator', {
+        value: {
+          userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Chrome/131.0.0.0',
+          maxTouchPoints: 5,
+        },
+        configurable: true,
+        writable: true,
+      });
+      await sep.init({ modelId: 'mdx-voc-ft-webgpu', modelUrl: DEFAULT_MDX_VOC_FT_URL });
+      expect(seenInitRequests[1]).toEqual({ preferWebGpu: true, mdxFrames: 64 });
+
+      // 3. Desktop Chrome -> preferWebGpu=true, full mdxFrames=256 + WebGPU STFT
+      Object.defineProperty(globalThis, 'navigator', {
+        value: {
+          userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0',
+          maxTouchPoints: 0,
+        },
+        configurable: true,
+        writable: true,
+      });
+      const desktopStatus = await sep.init({
+        modelId: 'mdx-voc-ft-webgpu',
+        modelUrl: DEFAULT_MDX_VOC_FT_URL,
+      });
+      expect(seenInitRequests[2]).toEqual({ preferWebGpu: true, mdxFrames: 256 });
+      expect(desktopStatus.webgpuStftActive).toBe(true);
+      expect(desktopStatus.mdxFrames).toBe(256);
+
+      await sep.dispose();
+    } finally {
+      if (navDesc) {
+        Object.defineProperty(globalThis, 'navigator', navDesc);
+      } else {
+        delete (globalThis as unknown as { navigator?: unknown }).navigator;
+      }
+      if (origWorker === undefined) {
+        delete globalWithWorker.Worker;
+      } else {
+        globalWithWorker.Worker = origWorker;
+      }
+    }
+  });
+
+  it('switches navigator.audioSession.type via setMicrophoneInUse and wakes interrupted/hanging AudioContext safely', async () => {
+    const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const globalAudio = globalThis as unknown as { AudioContext?: unknown };
+    const origAudioContext = globalAudio.AudioContext;
+
+    const audioSession = { type: 'ambient' };
+    let currentState = 'interrupted';
+    let resumeCalls = 0;
+    let hangResume = false;
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { audioSession },
+      configurable: true,
+      writable: true,
+    });
+
+    globalAudio.AudioContext = class MockWakeAudioContext {
+      currentTime = 0;
+      destination = {};
+      get state(): string {
+        return currentState;
+      }
+      createGain(): GainNode {
+        return {
+          gain: {
+            value: 1,
+            cancelScheduledValues: () => undefined,
+            setValueAtTime: () => undefined,
+            linearRampToValueAtTime: () => undefined,
+          },
+          connect: () => undefined,
+        } as unknown as GainNode;
+      }
+      resume(): Promise<void> {
+        resumeCalls += 1;
+        if (hangResume) {
+          return new Promise<void>(() => undefined);
+        }
+        currentState = 'running';
+        return Promise.resolve();
+      }
+      async close(): Promise<void> {
+        currentState = 'closed';
+      }
+    };
+
+    try {
+      // 1. setMicrophoneInUse switches between 'play-and-record' and 'playback'
+      setMicrophoneInUse(true);
+      expect(audioSession.type).toBe('play-and-record');
+
+      // wake() while mic is active preserves 'play-and-record' AND resumes interrupted AudioContext
+      const engine = new KaraokePlaybackEngine();
+      await engine.wake();
+      expect(audioSession.type).toBe('play-and-record');
+      expect(resumeCalls).toBe(1);
+      expect(currentState).toBe('running');
+
+      // wake() when already running is a fast no-op
+      await engine.wake();
+      expect(resumeCalls).toBe(1);
+
+      // setMicrophoneInUse(false) restores 'playback'
+      setMicrophoneInUse(false);
+      expect(audioSession.type).toBe('playback');
+
+      // wake() does NOT hang when Safari defers ctx.resume() indefinitely
+      currentState = 'interrupted';
+      hangResume = true;
+      const t0 = Date.now();
+      await engine.wake();
+      expect(Date.now() - t0).toBeLessThan(1200);
+      expect(resumeCalls).toBe(2);
+      expect(audioSession.type).toBe('playback');
+
+      await engine.destroy();
+    } finally {
+      setMicrophoneInUse(false);
+      if (navDesc) {
+        Object.defineProperty(globalThis, 'navigator', navDesc);
+      } else {
+        delete (globalThis as unknown as { navigator?: unknown }).navigator;
+      }
+      if (origAudioContext === undefined) {
+        delete globalAudio.AudioContext;
+      } else {
+        globalAudio.AudioContext = origAudioContext;
+      }
+    }
+  });
+
+  it('starts getUserMedia and ctx.resume() in parallel inside LiveMicTracker.start() and resumes again if Safari interrupts ctx', async () => {
+    const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const globalWorklet = globalThis as unknown as { AudioWorkletNode?: unknown };
+    const origAudioWorkletNode = globalWorklet.AudioWorkletNode;
+
+    const events: string[] = [];
+    let ctxState = 'suspended';
+    let resolveGum!: (stream: MediaStream) => void;
+    let resolveFirstResume!: () => void;
+    let resumeCount = 0;
+
+    const mockTrack = { label: 'Built-in Microphone', stop: () => undefined };
+    const mockStream = {
+      getAudioTracks: () => [mockTrack],
+      getTracks: () => [mockTrack],
+    } as unknown as MediaStream;
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        mediaDevices: {
+          getUserMedia: () => {
+            events.push('getUserMedia');
+            return new Promise<MediaStream>((resolve) => {
+              resolveGum = resolve;
+            });
+          },
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    globalWorklet.AudioWorkletNode = class MockAudioWorkletNode {
+      port = { onmessage: null as ((event: MessageEvent) => void) | null };
+      connect(): void {
+        return;
+      }
+      disconnect(): void {
+        return;
+      }
+    };
+
+    const mockCtx = {
+      get state(): string {
+        return ctxState;
+      },
+      currentTime: 0,
+      baseLatency: 0.01,
+      outputLatency: 0.01,
+      destination: {},
+      audioWorklet: {
+        addModule: async () => undefined,
+      },
+      resume: () => {
+        resumeCount += 1;
+        events.push(`resume-${resumeCount}`);
+        if (resumeCount === 1) {
+          return new Promise<void>((resolve) => {
+            resolveFirstResume = () => {
+              // Simulate Safari interrupting AudioContext while permission sheet was open
+              ctxState = 'interrupted';
+              resolve();
+            };
+          });
+        }
+        ctxState = 'running';
+        return Promise.resolve();
+      },
+      createMediaStreamSource: () => ({
+        connect: () => undefined,
+        disconnect: () => undefined,
+      }),
+      createGain: () => ({
+        gain: { value: 0 },
+        connect: () => undefined,
+        disconnect: () => undefined,
+      }),
+    } as unknown as AudioContext;
+
+    try {
+      const tracker = new LiveMicTracker(mockCtx, () => 0, {
+        onSample: () => undefined,
+      });
+
+      const startPromise = tracker.start();
+      // Both getUserMedia AND resume-1 MUST have started synchronously in parallel inside the user tap!
+      expect(events).toEqual(['getUserMedia', 'resume-1']);
+
+      resolveFirstResume();
+      resolveGum(mockStream);
+      await startPromise;
+
+      // Because ctx was 'interrupted' after permission resolved, LiveMicTracker called resume() again
+      expect(events).toEqual(['getUserMedia', 'resume-1', 'resume-2']);
+      expect(ctxState).toBe('running');
+      expect(tracker.isRunning()).toBe(true);
+
+      tracker.stop();
+    } finally {
+      if (navDesc) {
+        Object.defineProperty(globalThis, 'navigator', navDesc);
+      } else {
+        delete (globalThis as unknown as { navigator?: unknown }).navigator;
+      }
+      if (origAudioWorkletNode === undefined) {
+        delete globalWorklet.AudioWorkletNode;
+      } else {
+        globalWorklet.AudioWorkletNode = origAudioWorkletNode;
+      }
+    }
+  });
+});
+

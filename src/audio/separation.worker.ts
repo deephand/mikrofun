@@ -15,6 +15,7 @@ import type {
   SeparatedChunk,
   SeparationModelId,
 } from '../types/karaoke';
+import { setMdxModelFrames } from './mdxModelPatch';
 import {
   DEFAULT_MDX_VOC_FT_URLS,
   MDX_COMPENSATE,
@@ -22,8 +23,10 @@ import {
   MDX_DIM_F,
   MDX_DIM_T,
   MDX_SAMPLE_RATE,
+  MDX_SHORT_DIM_T,
   mdxStftForward,
   mdxStftInverse,
+  mdxWindowSamples,
   resampleStereo,
   runMdxSegmented,
 } from './mdxStft';
@@ -55,6 +58,7 @@ export type SeparationWorkerRequest =
       readonly modelId: SeparationModelId;
       readonly modelUrl?: string;
       readonly preferWebGpu: boolean;
+      readonly mdxFrames?: number;
     }
   | {
       readonly type: 'separate';
@@ -80,6 +84,7 @@ export type SeparationWorkerResponse =
       readonly executionProvider: 'webgpu' | 'wasm' | 'dsp';
       readonly isPreviewDsp: boolean;
       readonly webgpuStftActive?: boolean;
+      readonly mdxFrames?: number;
       readonly webgpuDiagnostic?: string;
       readonly note?: string;
     }
@@ -144,6 +149,7 @@ const workerScope = globalThis as unknown as MinimalWorkerScope;
 
 let activeModelId: SeparationModelId = 'dsp-midside';
 let activeOnnxArch: OnnxModelArch = 'waveform-3d';
+let activeMdxDimT: number = MDX_DIM_T;
 let ortSession: OrtSessionLike | null = null;
 let ortTensorCtor: OrtTensorCtorLike | null = null;
 let webGpuStft: WebGpuMdxStftEngine | null = null;
@@ -377,14 +383,18 @@ function getFirstInputShape(session: OrtSessionLike): readonly (number | string)
   return entry?.shape;
 }
 
-function detectOnnxArchitecture(session: OrtSessionLike, modelId: SeparationModelId): OnnxModelArch {
+function detectOnnxArchitecture(
+  session: OrtSessionLike,
+  modelId: SeparationModelId,
+  expectedMdxDimT: number = MDX_DIM_T
+): OnnxModelArch {
   const shape = getFirstInputShape(session);
   if (shape) {
     if (
       shape.length === 4 &&
       shape[1] === 4 &&
       shape[2] === MDX_DIM_F &&
-      shape[3] === MDX_DIM_T
+      (shape[3] === expectedMdxDimT || shape[3] === MDX_DIM_T || shape[3] === MDX_SHORT_DIM_T)
     ) {
       return 'mdx-4d';
     }
@@ -449,6 +459,7 @@ async function releaseSession(): Promise<void> {
     webGpuStft.dispose();
     webGpuStft = null;
   }
+  activeMdxDimT = MDX_DIM_T;
   if (!ortSession) {
     return;
   }
@@ -583,7 +594,8 @@ async function handleInit(
   requestId: number,
   modelId: SeparationModelId,
   modelUrl: string | undefined,
-  preferWebGpu: boolean
+  preferWebGpu: boolean,
+  requestedMdxFrames: number = MDX_DIM_T
 ): Promise<void> {
   await releaseSession();
 
@@ -612,19 +624,45 @@ async function handleInit(
 
   let modelBytes: Uint8Array | null = await loadModelBytesWithCacheAndMirrors(requestId, modelUrl);
   const modelByteLength = modelBytes.byteLength;
-  // Use the native WebGPU EP bundle (`ort.webgpu.bundle.min.mjs` + asyncify WASM) required for Safari 26 / iOS 26.
-  const ort = await import('onnxruntime-web/webgpu');
+
+  // On mobile (iOS/Android), patch MDX ONNX time-axis dims from 256 -> 64 frames in-place
+  // AFTER Cache API storage so cached bytes stay original while UNet activation RAM drops ~4x.
+  const isMdxModel = modelId === 'mdx-voc-ft-webgpu' || modelId === 'mdx-karaoke-webgpu';
+  const patchedMdxDimT = isMdxModel
+    ? setMdxModelFrames(modelBytes, requestedMdxFrames)
+    : MDX_DIM_T;
+
+  // Probe worker WebGPU BEFORE importing ONNX Runtime so iOS safe mode, respawned WASM workers,
+  // and non-WebGPU devices load lean 15 MB `onnxruntime-web/wasm` instead of 28 MB Asyncify WebGPU.
+  let useWebGpuRuntime = preferWebGpu;
+  let preProbeDiagnostic: string | undefined;
+  if (preferWebGpu) {
+    const preProbe = await probeWorkerWebGpu(
+      (globalThis as unknown as { readonly navigator?: NavigatorGpuProbe }).navigator
+    );
+    if (!preProbe.available) {
+      useWebGpuRuntime = false;
+      preProbeDiagnostic = preProbe.diagnostic ?? 'WebGPU API unavailable in worker';
+      console.warn(`[MikroFun] Skipping WebGPU (${preProbeDiagnostic}); loading lean WASM runtime.`);
+    }
+  }
+
+  const ort = useWebGpuRuntime
+    ? await import('onnxruntime-web/webgpu')
+    : await import('onnxruntime-web/wasm');
   // Single-threaded WASM avoids SharedArrayBuffer errors on static hosts without COOP/COEP headers (e.g. GitHub Pages).
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.simd = true;
-  try {
-    ort.env.webgpu.powerPreference = 'high-performance';
-  } catch {
-    // Ignore read-only or unavailable webgpu flags.
+  if (useWebGpuRuntime) {
+    try {
+      ort.env.webgpu.powerPreference = 'high-performance';
+    } catch {
+      // Ignore read-only or unavailable webgpu flags.
+    }
   }
 
   let chosenProvider: 'webgpu' | 'wasm' = 'wasm';
-  let webgpuDiagnostic: string | undefined;
+  let webgpuDiagnostic: string | undefined = preProbeDiagnostic;
 
   try {
     const result = await createOnnxSessionWithFallback(
@@ -635,7 +673,7 @@ async function handleInit(
         return ort.InferenceSession.create(modelBytes, sessionOpts);
       },
       {
-        preferWebGpu,
+        preferWebGpu: useWebGpuRuntime,
         onAttemptProvider: (provider) => {
           postInitProgress(requestId, {
             phase: 'compiling',
@@ -664,9 +702,10 @@ async function handleInit(
     ortSession = result.session as unknown as OrtSessionLike;
     ortTensorCtor = ort.Tensor as unknown as OrtTensorCtorLike;
     activeModelId = modelId;
-    activeOnnxArch = detectOnnxArchitecture(ortSession, modelId);
+    activeMdxDimT = patchedMdxDimT;
+    activeOnnxArch = detectOnnxArchitecture(ortSession, modelId, activeMdxDimT);
     chosenProvider = result.provider;
-    webgpuDiagnostic = result.webgpuDiagnostic;
+    webgpuDiagnostic = preProbeDiagnostic ?? result.webgpuDiagnostic;
   } catch (wasmErr) {
     console.warn('[MikroFun] WASM session initialization failed:', wasmErr);
     throw new Error(`Failed to initialize ONNX model '${modelId}' from ${modelUrl}.`);
@@ -675,8 +714,8 @@ async function handleInit(
     modelBytes = null;
   }
 
-  // Initialize custom WebGPU WGSL MDX STFT/iSTFT on ORT's WebGPU device (created with full adapter limits).
-  if (chosenProvider === 'webgpu' && activeOnnxArch === 'mdx-4d') {
+  // Initialize custom WebGPU WGSL MDX STFT/iSTFT on ORT's WebGPU device (only for full 256-frame WebGPU).
+  if (chosenProvider === 'webgpu' && activeOnnxArch === 'mdx-4d' && activeMdxDimT === MDX_DIM_T) {
     const gpuDevice = (ort.env.webgpu as { readonly device?: unknown } | undefined)
       ?.device as WebGpuDeviceLike | undefined;
     if (gpuDevice && typeof gpuDevice.createShaderModule === 'function') {
@@ -705,6 +744,7 @@ async function handleInit(
     executionProvider: chosenProvider,
     isPreviewDsp: false,
     webgpuStftActive: webGpuStft !== null,
+    ...(activeOnnxArch === 'mdx-4d' ? { mdxFrames: activeMdxDimT } : {}),
     ...(webgpuDiagnostic !== undefined ? { webgpuDiagnostic } : {}),
   });
 }
@@ -724,12 +764,15 @@ async function runMdxChunk(
       ? { left: srcLeft, right: srcRight }
       : resampleStereo(srcLeft, srcRight, chunk.sampleRate, MDX_SAMPLE_RATE);
 
+  const dimT = activeMdxDimT;
+  const windowSamples = mdxWindowSamples(dimT);
+
   const voc44k = await runMdxSegmented(
     stereo44k.left,
     stereo44k.right,
     async (segLeft, segRight) => {
-      // Fast path: custom WebGPU WGSL STFT/iSTFT + zero-copy GPU IO Binding
-      if (webGpuStft && typeof TensorCtor.fromGpuBuffer === 'function') {
+      // Fast path: custom WebGPU WGSL STFT/iSTFT + zero-copy GPU IO Binding (full 256-frame Desktop WebGPU)
+      if (dimT === MDX_DIM_T && webGpuStft && typeof TensorCtor.fromGpuBuffer === 'function') {
         let inputTensor: OrtTensorLike | undefined;
         let rawOut: OrtTensorLike | undefined;
         try {
@@ -759,9 +802,9 @@ async function runMdxChunk(
         }
       }
 
-      // Standard CPU stereo-packed STFT/iSTFT fallback
-      const specIn = mdxStftForward(segLeft, segRight, true);
-      const inputTensor = new TensorCtor('float32', specIn, [1, 4, MDX_DIM_F, MDX_DIM_T]);
+      // Standard CPU stereo-packed STFT/iSTFT (supports both 256-frame desktop and 64-frame mobile MDX)
+      const specIn = mdxStftForward(segLeft, segRight, true, dimT);
+      const inputTensor = new TensorCtor('float32', specIn, [1, 4, MDX_DIM_F, dimT]);
       let rawOut: OrtTensorLike | undefined;
       try {
         const outputs = await session.run({ [inputName]: inputTensor });
@@ -771,14 +814,15 @@ async function runMdxChunk(
         }
         const outFloat =
           rawOut.data instanceof Float32Array ? rawOut.data : Float32Array.from(rawOut.data);
-        return mdxStftInverse(outFloat);
+        return mdxStftInverse(outFloat, dimT);
       } finally {
         inputTensor.dispose?.();
         rawOut?.dispose?.();
       }
     },
     MDX_DEFAULT_OVERLAP,
-    MDX_COMPENSATE
+    MDX_COMPENSATE,
+    windowSamples
   );
 
   if (chunk.sampleRate === MDX_SAMPLE_RATE && voc44k.left.length === n) {
@@ -911,7 +955,13 @@ if (typeof workerScope.postMessage === 'function') {
     void (async () => {
       try {
         if (msg.type === 'init') {
-          await handleInit(msg.requestId, msg.modelId, msg.modelUrl, msg.preferWebGpu);
+          await handleInit(
+            msg.requestId,
+            msg.modelId,
+            msg.modelUrl,
+            msg.preferWebGpu,
+            msg.mdxFrames
+          );
         } else if (msg.type === 'separate') {
           const result = ortSession
             ? await runOnnxChunk(msg.chunk)

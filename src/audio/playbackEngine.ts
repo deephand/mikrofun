@@ -55,19 +55,37 @@ interface GlobalWithAudioCtors {
   readonly webkitAudioContext?: new (options?: AudioContextOptions) => AudioContext;
 }
 
-/** Configure iOS Safari's AudioSession to `'playback'` so the hardware mute switch does not silence Web Audio. */
+let microphoneInUse = false;
+
+const WAKE_RESUME_TIMEOUT_MS = 400;
+
+/**
+ * Configure iOS Safari's AudioSession:
+ * - `'play-and-record'` while live microphone capture is active (so mic + playback coexist),
+ * - `'playback'` otherwise (so the hardware mute switch does not silence Web Audio).
+ */
 function configureIosAudioSession(): void {
   if (typeof navigator === 'undefined') {
     return;
   }
+  const desiredType = microphoneInUse ? 'play-and-record' : 'playback';
   try {
     const nav = navigator as unknown as NavigatorWithAudioSession;
-    if (nav.audioSession && nav.audioSession.type !== 'playback') {
-      nav.audioSession.type = 'playback';
+    if (nav.audioSession && nav.audioSession.type !== desiredType) {
+      nav.audioSession.type = desiredType;
     }
   } catch {
     // Ignore unsupported or read-only audioSession implementations.
   }
+}
+
+/**
+ * Switch iOS Safari's `navigator.audioSession.type` between `'play-and-record'` (when live
+ * microphone capture is active) and `'playback'` (playback-only).
+ */
+export function setMicrophoneInUse(active: boolean): void {
+  microphoneInUse = active;
+  configureIosAudioSession();
 }
 
 /**
@@ -152,7 +170,7 @@ export class KaraokePlaybackEngine {
   private monitorMode: PlaybackMonitorMode = 'karaoke';
 
   /**
-   * Synchronously warm/unlock the Web Audio context and set iOS `audioSession.type = 'playback'`
+   * Synchronously warm/unlock the Web Audio context and configure iOS `audioSession.type`
    * inside a user tap handler so audio plays reliably after async separation or with mute switch on.
    */
   unlockFromUserGesture(): void {
@@ -164,6 +182,39 @@ export class KaraokePlaybackEngine {
       }
     } catch {
       // Ignore environments without Web Audio (e.g. Node unit tests).
+    }
+  }
+
+  /**
+   * Re-apply the iOS AudioSession mode and resume the Web Audio context if suspended or
+   * interrupted (e.g. returning from background/lock screen or toggling live mic).
+   * Safely bounded with a timeout so it never hangs or rejects if Safari defers `ctx.resume()`.
+   */
+  async wake(): Promise<void> {
+    configureIosAudioSession();
+    let ctx: AudioContext;
+    try {
+      ctx = this.ensureAudioGraph();
+    } catch {
+      return;
+    }
+    if ((ctx.state as string) === 'running') {
+      return;
+    }
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        ctx.resume().catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timerId = setTimeout(resolve, WAKE_RESUME_TIMEOUT_MS);
+        }),
+      ]);
+    } catch {
+      // Ignore resume errors (e.g. autoplay restriction outside user gesture).
+    } finally {
+      if (timerId !== undefined) {
+        clearTimeout(timerId);
+      }
     }
   }
 

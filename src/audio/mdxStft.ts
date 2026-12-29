@@ -16,8 +16,16 @@ export const MDX_N_FFT = 7680;
 export const MDX_HOP_LENGTH = 1024;
 export const MDX_DIM_F = 3072;
 export const MDX_DIM_T = 256;
+/** Compact mobile MDX frame window (`64` frames -> ~4x lower UNet activation RAM on phones). */
+export const MDX_SHORT_DIM_T = 64;
 export const MDX_TRIM = MDX_N_FFT / 2; // 3840
-export const MDX_CHUNK_SIZE = MDX_HOP_LENGTH * (MDX_DIM_T - 1); // 261_120
+
+/** Compute the exact 44.1 kHz sample window length `(frames - 1) * MDX_HOP_LENGTH` for an MDX frame count. */
+export function mdxWindowSamples(frames: number): number {
+  return Math.max(0, (frames - 1) * MDX_HOP_LENGTH);
+}
+
+export const MDX_CHUNK_SIZE = mdxWindowSamples(MDX_DIM_T); // 261_120
 export const MDX_COMPENSATE = 1.021;
 export const MDX_DEFAULT_OVERLAP = 0.25;
 
@@ -35,7 +43,6 @@ export const DEFAULT_MDX_VOC_FT_URL: string =
 const FFT_P = 15; // 3 * 5
 const FFT_Q = 512; // 2^9
 const PADDED_LEN = MDX_CHUNK_SIZE + 2 * MDX_TRIM; // 268_800
-const TENSOR_ELEMENTS = 4 * MDX_DIM_F * MDX_DIM_T; // 3_145_728
 
 // ---------------------------------------------------------------------------
 // Precomputed Tables & Reusable Workspace for Mixed-Radix N = 7680 = 15 * 512
@@ -51,18 +58,26 @@ const HANN_WINDOW = (() => {
   return w;
 })();
 
-/** Precomputed overlap-add squared-window denominator for 256 frames (length 268,800). */
-const ISTFT_WIN_SQ_SUM = (() => {
-  const denom = new Float32Array(PADDED_LEN);
-  for (let t = 0; t < MDX_DIM_T; t++) {
+/** Cached overlap-add squared-window denominators keyed by `dimT` (e.g. 256 or 64). */
+const ISTFT_WIN_SQ_CACHE = new Map<number, Float32Array>();
+
+function getIstftWinSqSum(dimT: number): Float32Array {
+  const cached = ISTFT_WIN_SQ_CACHE.get(dimT);
+  if (cached) {
+    return cached;
+  }
+  const paddedLen = mdxWindowSamples(dimT) + 2 * MDX_TRIM;
+  const denom = new Float32Array(paddedLen);
+  for (let t = 0; t < dimT; t++) {
     const base = t * MDX_HOP_LENGTH;
     for (let n = 0; n < MDX_N_FFT; n++) {
       const wn = HANN_WINDOW[n] ?? 0;
       denom[base + n] = (denom[base + n] ?? 0) + wn * wn;
     }
   }
+  ISTFT_WIN_SQ_CACHE.set(dimT, denom);
   return denom;
-})();
+}
 
 /** Bit-reversal permutation for 512-point radix-2 FFT. */
 const BIT_REV_512 = (() => {
@@ -373,9 +388,9 @@ export function ifft7680(
   }
 }
 
-/** Reflect-pad a `261,120`-sample channel by `3840` on both ends (matching PyTorch `F.pad(..., mode='reflect')`). */
-function reflectPadChannel(src: Float32Array, dst: Float32Array): void {
-  const len = MDX_CHUNK_SIZE;
+/** Reflect-pad a `windowSamples`-sample channel by `3840` on both ends (matching PyTorch `F.pad(..., mode='reflect')`). */
+function reflectPadChannel(src: Float32Array, dst: Float32Array, windowSamples: number): void {
+  const len = windowSamples;
   const copyLen = Math.min(len, src.length);
 
   // Center region `[MDX_TRIM, MDX_TRIM + len)`
@@ -400,8 +415,9 @@ function reflectPadChannel(src: Float32Array, dst: Float32Array): void {
  * Uses 2-channel real-FFT stereo packing (`z[n] = L[n] + i * R[n]`) to compute both stereo
  * channels in a single 7680-point FFT per frame (2x fewer FFT calls, bit-identical to `1e-6`).
  *
- * Accepts a `261,120`-sample stereo chunk at `44100 Hz` and returns a flat `Float32Array`
- * representing tensor `[1, 4, 3072, 256]` (`[L_re, L_im, R_re, R_im]`).
+ * Accepts a `mdxWindowSamples(dimT)`-sample stereo chunk at `44100 Hz` (`261,120` for `dimT = 256`,
+ * `64,512` for `dimT = 64`) and returns a flat `Float32Array` representing tensor
+ * `[1, 4, 3072, dimT]` (`[L_re, L_im, R_re, R_im]`).
  * When `zeroLowBins` is `true` (default for MDX ONNX inference), frequency bins `0, 1, 2`
  * are zeroed identically to `spek[:, :, :3, :] *= 0` in `mdx_separator.py`.
  */
@@ -409,21 +425,26 @@ export function mdxStftForward(
   left: Float32Array,
   right: Float32Array,
   zeroLowBins: boolean = true,
+  dimT: number = MDX_DIM_T,
 ): Float32Array {
-  const spec = new Float32Array(TENSOR_ELEMENTS);
-  const { inRe, inIm, outRe, outIm, paddedL, paddedR } = SHARED_SCRATCH;
+  const windowSamples = mdxWindowSamples(dimT);
+  const paddedLen = windowSamples + 2 * MDX_TRIM;
+  const planeStride = MDX_DIM_F * dimT;
+  const spec = new Float32Array(4 * planeStride);
+  const { inRe, inIm, outRe, outIm } = SHARED_SCRATCH;
+  const paddedL = paddedLen <= PADDED_LEN ? SHARED_SCRATCH.paddedL : new Float32Array(paddedLen);
+  const paddedR = paddedLen <= PADDED_LEN ? SHARED_SCRATCH.paddedR : new Float32Array(paddedLen);
   const hann = HANN_WINDOW;
-  const planeStride = MDX_DIM_F * MDX_DIM_T;
   const lReBase = 0;
   const lImBase = planeStride;
   const rReBase = planeStride * 2;
   const rImBase = planeStride * 3;
   const startBin = zeroLowBins ? 3 : 1;
 
-  reflectPadChannel(left, paddedL);
-  reflectPadChannel(right, paddedR);
+  reflectPadChannel(left, paddedL, windowSamples);
+  reflectPadChannel(right, paddedR, windowSamples);
 
-  for (let t = 0; t < MDX_DIM_T; t++) {
+  for (let t = 0; t < dimT; t++) {
     const frameStart = t * MDX_HOP_LENGTH;
     for (let n = 0; n < MDX_N_FFT; n++) {
       const w = hann[n]!;
@@ -451,7 +472,7 @@ export function mdxStftForward(
       const mr = outRe[mirror]!;
       const mi = outIm[mirror]!;
 
-      const ftIdx = f * MDX_DIM_T + t;
+      const ftIdx = f * dimT + t;
       spec[lReBase + ftIdx] = 0.5 * (zr + mr);
       spec[lImBase + ftIdx] = 0.5 * (zi - mi);
       spec[rReBase + ftIdx] = 0.5 * (zi + mi);
@@ -469,27 +490,34 @@ export function mdxStftForward(
  * so both stereo channels reconstruct in a single 7680-point FFT per frame (2x fewer FFT calls,
  * bit-identical to PyTorch `torch.istft` to `~1e-7`).
  */
-export function mdxStftInverse(spec: Float32Array): {
+export function mdxStftInverse(
+  spec: Float32Array,
+  dimT: number = MDX_DIM_T,
+): {
   readonly left: Float32Array;
   readonly right: Float32Array;
 } {
-  const { inRe, inIm, outRe, outIm, paddedL, paddedR } = SHARED_SCRATCH;
+  const windowSamples = mdxWindowSamples(dimT);
+  const paddedLen = windowSamples + 2 * MDX_TRIM;
+  const { inRe, inIm, outRe, outIm } = SHARED_SCRATCH;
+  const paddedL = paddedLen <= PADDED_LEN ? SHARED_SCRATCH.paddedL : new Float32Array(paddedLen);
+  const paddedR = paddedLen <= PADDED_LEN ? SHARED_SCRATCH.paddedR : new Float32Array(paddedLen);
   const hann = HANN_WINDOW;
-  const winSq = ISTFT_WIN_SQ_SUM;
-  const left = new Float32Array(MDX_CHUNK_SIZE);
-  const right = new Float32Array(MDX_CHUNK_SIZE);
+  const winSq = getIstftWinSqSum(dimT);
+  const left = new Float32Array(windowSamples);
+  const right = new Float32Array(windowSamples);
   const invN = 1 / MDX_N_FFT;
 
-  const planeStride = MDX_DIM_F * MDX_DIM_T;
+  const planeStride = MDX_DIM_F * dimT;
   const lReBase = 0;
   const lImBase = planeStride;
   const rReBase = planeStride * 2;
   const rImBase = planeStride * 3;
 
-  paddedL.fill(0);
-  paddedR.fill(0);
+  paddedL.fill(0, 0, paddedLen);
+  paddedR.fill(0, 0, paddedLen);
 
-  for (let t = 0; t < MDX_DIM_T; t++) {
+  for (let t = 0; t < dimT; t++) {
     // Populate Y[k] = conj(Z[k]) where Z[k] = L[k] + i * R[k] (zero-padded for k = 3072..4608).
     // Forward fft7680(Y) yields `N * (l[n] - i * r[n])`, so `l[n] = outRe[n]/N`, `r[n] = -outIm[n]/N`.
     inRe.fill(0);
@@ -500,7 +528,7 @@ export function mdxStftInverse(spec: Float32Array): {
     inIm[0] = -spec[rReBase + t]!;
 
     for (let f = 1; f < MDX_DIM_F; f++) {
-      const ftIdx = f * MDX_DIM_T + t;
+      const ftIdx = f * dimT + t;
       const lr = spec[lReBase + ftIdx]!;
       const li = spec[lImBase + ftIdx]!;
       const rr = spec[rReBase + ftIdx]!;
@@ -527,7 +555,7 @@ export function mdxStftInverse(spec: Float32Array): {
     }
   }
 
-  for (let i = 0; i < MDX_CHUNK_SIZE; i++) {
+  for (let i = 0; i < windowSamples; i++) {
     const idx = MDX_TRIM + i;
     const denom = winSq[idx]!;
     if (denom > 1e-8) {
@@ -625,9 +653,9 @@ function createSymmetricHann(length: number): Float32Array {
  * Multi-window overlap-add segmenter matching `mdx_separator.py:353-433`.
  *
  * Pads the arbitrary-length stereo `44.1 kHz` mix with `MDX_TRIM` (`3840`) zero samples
- * at both edges, slides `MDX_CHUNK_SIZE` (`261,120`) windows with `overlap` (default `0.25`),
- * applies symmetric Hann crossfading + divider normalization, and returns the exact-length
- * separated stereo vocal stem (scaled by `compensate`).
+ * at both edges, slides `chunkSize` windows (`261,120` for 256 frames, `64,512` for 64 frames)
+ * with `overlap` (default `0.25`), applies symmetric Hann crossfading + divider normalization,
+ * and returns the exact-length separated stereo vocal stem (scaled by `compensate`).
  */
 export async function runMdxSegmented(
   left44k: Float32Array,
@@ -638,22 +666,24 @@ export async function runMdxSegmented(
   ) => Promise<{ readonly left: Float32Array; readonly right: Float32Array }>,
   overlap: number = MDX_DEFAULT_OVERLAP,
   compensate: number = MDX_COMPENSATE,
+  chunkSize: number = MDX_CHUNK_SIZE,
 ): Promise<{ readonly left: Float32Array; readonly right: Float32Array }> {
   const mixLen = Math.min(left44k.length, right44k.length);
   if (mixLen === 0) {
     return { left: new Float32Array(0), right: new Float32Array(0) };
   }
 
+  const windowSize = chunkSize;
   const paddedTotal = MDX_TRIM + mixLen + MDX_TRIM;
   const mixL = new Float32Array(paddedTotal);
   const mixR = new Float32Array(paddedTotal);
   mixL.set(left44k.subarray(0, mixLen), MDX_TRIM);
   mixR.set(right44k.subarray(0, mixLen), MDX_TRIM);
 
-  // Fast single-segment path when the entire padded clip fits inside one 261,120-sample MDX window.
-  if (paddedTotal <= MDX_CHUNK_SIZE) {
-    const segL = new Float32Array(MDX_CHUNK_SIZE);
-    const segR = new Float32Array(MDX_CHUNK_SIZE);
+  // Fast single-segment path when the entire padded clip fits inside one MDX window.
+  if (paddedTotal <= windowSize) {
+    const segL = new Float32Array(windowSize);
+    const segR = new Float32Array(windowSize);
     segL.set(mixL, 0);
     segR.set(mixR, 0);
     const out = await runSegment(segL, segR);
@@ -667,29 +697,29 @@ export async function runMdxSegmented(
     return { left: vocL, right: vocR };
   }
 
-  const step = Math.max(1, Math.floor((1 - overlap) * MDX_CHUNK_SIZE));
+  const step = Math.max(1, Math.floor((1 - overlap) * windowSize));
   const resultL = new Float32Array(paddedTotal);
   const resultR = new Float32Array(paddedTotal);
   const divider = new Float32Array(paddedTotal);
-  const fullWindow = createSymmetricHann(MDX_CHUNK_SIZE);
+  const fullWindow = createSymmetricHann(windowSize);
 
-  // Build exact start offsets so every interior sample is covered by full 261,120-sample windows
+  // Build exact start offsets so every interior sample is covered by full `windowSize`-sample windows
   // with zero wasted ONNX passes on trailing zero padding.
   const starts: number[] = [];
-  for (let start = 0; start + MDX_CHUNK_SIZE < paddedTotal; start += step) {
+  for (let start = 0; start + windowSize < paddedTotal; start += step) {
     starts.push(start);
   }
-  const lastStart = paddedTotal - MDX_CHUNK_SIZE;
+  const lastStart = paddedTotal - windowSize;
   if (starts.length === 0 || starts[starts.length - 1] !== lastStart) {
     starts.push(lastStart);
   }
 
   for (const start of starts) {
-    const segL = mixL.subarray(start, start + MDX_CHUNK_SIZE);
-    const segR = mixR.subarray(start, start + MDX_CHUNK_SIZE);
+    const segL = mixL.subarray(start, start + windowSize);
+    const segR = mixR.subarray(start, start + windowSize);
     const out = await runSegment(segL, segR);
 
-    for (let j = 0; j < MDX_CHUNK_SIZE; j++) {
+    for (let j = 0; j < windowSize; j++) {
       const w = fullWindow[j] ?? 1;
       const dst = start + j;
       resultL[dst] = (resultL[dst] ?? 0) + (out.left[j] ?? 0) * w;

@@ -18,6 +18,7 @@ import type {
   SeparatedChunk,
   SeparationModelId,
 } from '../types/karaoke';
+import { MDX_DIM_T, MDX_SHORT_DIM_T } from './mdxStft';
 import { downsampleStereoTo16kMono } from './overlapAdd';
 import type { SeparationWorkerRequest, SeparationWorkerResponse } from './separation.worker';
 
@@ -25,6 +26,31 @@ interface NavigatorWithGpu {
   readonly gpu?: {
     requestAdapter(options?: { readonly powerPreference?: 'low-power' | 'high-performance' }): Promise<unknown | null>;
   };
+}
+
+/** Diagnostic message reported when iOS Safari bypasses WebGPU to avoid WebKit Bug 304810 GPU memory crash. */
+export const IOS_SAFE_MODE_DIAGNOSTIC = 'iOS safe mode (avoids mobile GPU memory crash)';
+
+/**
+ * Detect iOS / iPadOS devices (including desktop-UA iPads reporting Macintosh + multi-touch).
+ * Used to route iOS straight to lean 15 MB WASM without triggering WebKit's mobile GPU memory crash.
+ */
+export function isIosDevice(userAgent?: string, maxTouchPoints?: number): boolean {
+  const ua = userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent || '' : '');
+  const touchPoints =
+    maxTouchPoints ?? (typeof navigator !== 'undefined' ? (navigator.maxTouchPoints ?? 0) : 0);
+  if (/iPhone|iPad|iPod/i.test(ua)) {
+    return true;
+  }
+  return touchPoints > 1 && /Macintosh/i.test(ua);
+}
+
+/**
+ * Detect Android devices so MDX separation uses compact 64-frame windows to stay within mobile RAM budgets.
+ */
+export function isAndroidDevice(userAgent?: string): boolean {
+  const ua = userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent || '' : '');
+  return /Android/i.test(ua);
 }
 
 /** Detect whether the current browser exposes a working WebGPU adapter. */
@@ -92,8 +118,10 @@ export interface SeparatorInitOptions {
   readonly modelId: SeparationModelId;
   /** Optional URL (HTTPS or Blob/OPFS URL) to an ONNX model for neural separation. */
   readonly modelUrl?: string;
-  /** Prefer WebGPU over WASM when available (default: `true`). */
+  /** Prefer WebGPU over WASM when available (default: `true` on desktop/Android, `false` on iOS safe mode). */
   readonly preferWebGpu?: boolean;
+  /** Optional MDX frame window override (`64` on iOS/Android mobile, `256` on desktop by default). */
+  readonly mdxFrames?: number;
   /** Optional progress callback invoked while downloading, compiling, or finalizing the model. */
   readonly onProgress?: (progress: ModelLoadProgress) => void;
 }
@@ -107,6 +135,8 @@ export interface SeparatorStatus {
   readonly webgpuAvailable: boolean;
   /** True when the custom WebGPU WGSL MDX STFT/iSTFT + IO-binding engine is active. */
   readonly webgpuStftActive: boolean;
+  /** Active MDX time-axis frame count (`64` on mobile patched mode, `256` on desktop). */
+  readonly mdxFrames?: number;
   /** Concise reason why WebGPU fell back to CPU/WASM (omitted when WebGPU is active). */
   readonly webgpuDiagnostic?: string;
   readonly note?: string;
@@ -144,10 +174,17 @@ export class ChunkSeparator {
    */
   async init(options: SeparatorInitOptions): Promise<SeparatorStatus> {
     await this.dispose();
-    const webgpuAvailable = await isWebGpuAvailable();
-    // Always let the worker probe `navigator.gpu` directly when `preferWebGpu` is not explicitly disabled,
-    // so we both activate WebGPU if worker-available and surface exact fallback diagnostics if unavailable.
-    const preferWebGpu = options.preferWebGpu ?? true;
+    const isNeuralModel =
+      options.modelId !== 'dsp-midside' &&
+      options.modelId !== 'preseparated-demo' &&
+      Boolean(options.modelUrl);
+    // On iOS/iPadOS Safari, route directly to lean 15 MB WASM unless caller explicitly overrides `preferWebGpu`
+    // so we never wake `com.apple.WebKit.GPU` or hit WebKit Bug 304810 GPU memory crashes.
+    const iosSafeMode = options.preferWebGpu === undefined && isIosDevice();
+    const webgpuAvailable = iosSafeMode ? false : await isWebGpuAvailable();
+    const preferWebGpu = iosSafeMode ? false : (options.preferWebGpu ?? true);
+    const mdxFrames =
+      options.mdxFrames ?? (isIosDevice() || isAndroidDevice() ? MDX_SHORT_DIM_T : MDX_DIM_T);
 
     if (typeof Worker === 'undefined') {
       if (options.modelId !== 'dsp-midside' && options.modelUrl) {
@@ -194,6 +231,7 @@ export class ChunkSeparator {
           modelId: options.modelId,
           modelUrl: options.modelUrl,
           preferWebGpu: workerPreferWebGpu,
+          mdxFrames,
         },
         undefined,
         options.onProgress
@@ -201,7 +239,8 @@ export class ChunkSeparator {
     };
 
     let response = await spawnAndInitWorker(preferWebGpu);
-    let carriedWebGpuDiagnostic: string | undefined;
+    let carriedWebGpuDiagnostic: string | undefined =
+      iosSafeMode && isNeuralModel ? IOS_SAFE_MODE_DIAGNOSTIC : undefined;
 
     // CRITICAL iOS MEMORY FIX: If WebGPU session creation failed, terminate the worker immediately
     // so 100% of its Emscripten WebAssembly.Memory & GPU allocations are freed before spawning a
@@ -227,6 +266,7 @@ export class ChunkSeparator {
       isPreviewDsp: response.isPreviewDsp,
       webgpuAvailable: webgpuAvailable || response.executionProvider === 'webgpu',
       webgpuStftActive: Boolean(response.webgpuStftActive),
+      ...(response.mdxFrames !== undefined ? { mdxFrames: response.mdxFrames } : {}),
       ...(finalDiagnostic !== undefined ? { webgpuDiagnostic: finalDiagnostic } : {}),
       ...(response.note !== undefined ? { note: response.note } : {}),
     };

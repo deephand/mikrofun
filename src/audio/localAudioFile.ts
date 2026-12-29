@@ -7,13 +7,22 @@
  */
 
 import type { AudioChunk, SeparationModelId } from '../types/karaoke';
-import { MDX_CHUNK_SIZE, MDX_SAMPLE_RATE, MDX_TRIM, resampleStereo } from './mdxStft';
+import {
+  MDX_CHUNK_SIZE,
+  MDX_DIM_T,
+  MDX_SAMPLE_RATE,
+  MDX_SHORT_DIM_T,
+  MDX_TRIM,
+  resampleStereo,
+} from './mdxStft';
 
 /** Maximum embedded cover artwork size (512 KB) kept as a data URL. */
 const MAX_ARTWORK_BYTES = 512 * 1024;
 
 /** MDX-native single-pass chunk size (253,440 samples = 5.747 s @ 44.1 kHz so `paddedTotal === MDX_CHUNK_SIZE`). */
 const MDX_SINGLE_PASS_CHUNK_SEC = (MDX_CHUNK_SIZE - 2 * MDX_TRIM) / MDX_SAMPLE_RATE;
+/** Compact mobile chunk duration (~4.5 s) when running 64-frame patched MDX so per-chunk buffers stay tiny on phones. */
+const MDX_SHORT_CHUNK_SEC = 4.5;
 const MDX_SINGLE_PASS_OVERLAP_SEC = 0.5;
 
 /** Supported file extensions when `File.type` is empty or generic. */
@@ -46,14 +55,17 @@ export interface ParsedAudioTags {
   readonly artworkDataUrl?: string;
 }
 
+/** Compact PCM channel buffer (`Int16Array` cuts decoded audio RAM in half vs `Float32Array` at 96 dB CD SNR). */
+export type PcmChannelBuffer = Float32Array | Int16Array;
+
 /** Decoded stereo PCM and metadata for a user-uploaded local audio file. */
 export interface DecodedLocalAudio {
   readonly songId: string;
   readonly fileName: string;
   readonly sampleRate: number;
   readonly durationSec: number;
-  readonly left: Float32Array;
-  readonly right: Float32Array;
+  readonly left: PcmChannelBuffer;
+  readonly right: PcmChannelBuffer;
   readonly id3: ParsedAudioTags;
 }
 
@@ -556,16 +568,43 @@ export function isSupportedLocalAudioFile(file: File): boolean {
   return SUPPORTED_AUDIO_EXTENSIONS.has(ext);
 }
 
+/** Quantize normalized `[-1, 1]` Float32 audio into compact CD-quality 16-bit signed PCM (96 dB SNR, 50% RAM). */
+function float32ToInt16(src: Float32Array): Int16Array {
+  const out = new Int16Array(src.length);
+  for (let i = 0; i < src.length; i++) {
+    const v = src[i] ?? 0;
+    const clamped = v < -1 ? -1 : v > 1 ? 1 : v;
+    out[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+  }
+  return out;
+}
+
+/** Materialize a `[start, end)` channel slice as a standalone `Float32Array` (`Int16Array` unpacked at 1/32768). */
+function sliceChannelToFloat32(src: PcmChannelBuffer, start: number, end: number): Float32Array {
+  if (src instanceof Float32Array) {
+    return src.slice(start, end);
+  }
+  const len = Math.max(0, end - start);
+  const out = new Float32Array(len);
+  const invScale = 1 / 32768;
+  for (let i = 0; i < len; i++) {
+    out[i] = (src[start + i] ?? 0) * invScale;
+  }
+  return out;
+}
+
 /**
- * Decode a local audio `File` (MP3, WAV, M4A, AAC, OGG, FLAC, OPUS, WebM) into stereo
- * `Float32Array` PCM alongside parsed ID3 tags and a deterministic `local-<12hex>` song ID.
+ * Decode a local audio `File` (MP3, WAV, M4A, AAC, OGG, FLAC, OPUS, WebM) into compact
+ * stereo `Int16Array` PCM alongside parsed ID3 tags and a deterministic `local-<12hex>` song ID.
  *
- * Mobile-memory safe (zero whole-song copies):
+ * Mobile-memory safe (cuts steady decoded RAM in half on iPhone Safari):
  *  - Parses ID3 tags and SHA-256 songId BEFORE passing `arrayBuffer` directly to `decodeAudioData`.
  *  - Uses the browser's default `AudioContext()` (no forced sampleRate option on iOS Safari).
- *  - Retains `audioBuffer.getChannelData()` views directly (sharing channel 0 for mono) without
- *    whole-song `.slice()` or whole-song resampling; per-chunk resampling to 44.1 kHz happens
- *    lazily inside `extractAudioChunkAt()`.
+ *  - Converts `audioBuffer.getChannelData(0)/(1)` into compact `Int16Array` (~44 MB vs ~90 MB for
+ *    a 4-min stereo song; mono shares `right = left`) so the full `Float32Array` `AudioBuffer` is
+ *    eligible for GC immediately before the AI separation model loads.
+ *  - Per-chunk unpacking (`Int16 -> Float32`) and optional `48 -> 44.1 kHz` resampling happen
+ *    lazily inside `extractAudioChunkAt()` (~1 MB temporary slice).
  */
 export async function decodeLocalAudioFile(file: File): Promise<DecodedLocalAudio> {
   if (file.size <= 0) {
@@ -601,10 +640,11 @@ export async function decodeLocalAudioFile(file: File): Promise<DecodedLocalAudi
       throw new Error('This audio file contains no playable audio.');
     }
 
-    // Keep AudioBuffer channel views directly (zero whole-song copy; mono shares left reference).
-    const left: Float32Array = audioBuffer.getChannelData(0);
-    const right: Float32Array =
-      audioBuffer.numberOfChannels >= 2 ? audioBuffer.getChannelData(1) : left;
+    // Compact into Int16Array (50% RAM, 96 dB CD SNR) so the browser's Float32 AudioBuffer can be GC'd
+    // immediately before ONNX loads. Mono shares the single Int16Array reference (`right = left`).
+    const left: Int16Array = float32ToInt16(audioBuffer.getChannelData(0));
+    const right: Int16Array =
+      audioBuffer.numberOfChannels >= 2 ? float32ToInt16(audioBuffer.getChannelData(1)) : left;
 
     return {
       songId,
@@ -679,23 +719,29 @@ function buildChunkRanges(
 /**
  * Compute a model-aware lazy chunking plan for a decoded local audio file.
  *
- * - For MDX-Voc-FT / MDX-Karaoke: uses MDX-native single-pass chunks (`253,440` samples = `5.747 s`
- *   at `44.1 kHz` with `0.50 s` COLA overlap) and sets `targetSampleRate = 44100` (for real audio
- *   `>= 8 kHz`) so `extractAudioChunkAt` resamples 1 chunk (~1 MB) at a time instead of the whole song.
+ * - For MDX-Voc-FT / MDX-Karaoke:
+ *   - Full 256-frame desktop mode: MDX-native single-pass chunks (`253,440` samples = `5.747 s`
+ *     at `44.1 kHz` with `0.50 s` COLA overlap).
+ *   - Compact 64-frame mobile mode (`mdxFrames <= 64`): compact `4.5 s` chunks with `0.50 s`
+ *     overlap so per-chunk temp buffers stay tiny on phones.
+ *   - Sets `targetSampleRate = 44100` (for real audio `>= 8 kHz`) so `extractAudioChunkAt`
+ *     resamples 1 chunk (~1 MB) at a time instead of the whole song.
  * - For BS-RoFormer: uses `8.0 s` (`352,800`-sample single-pass) chunks with `1.0 s` overlap and `44100 Hz`.
  * - For DSP / other models: uses `8.0 s` chunks with `1.5 s` overlap at native `sampleRate`.
  */
 export function getLocalChunkPlan(
   totalSamples: number,
   sampleRate: number,
-  modelId: SeparationModelId
+  modelId: SeparationModelId,
+  mdxFrames: number = MDX_DIM_T
 ): LocalChunkPlan {
   let chunkDurationSec = 8.0;
   let overlapSec = 1.5;
   let targetSampleRate = sampleRate;
 
   if (modelId === 'mdx-voc-ft-webgpu' || modelId === 'mdx-karaoke-webgpu') {
-    chunkDurationSec = MDX_SINGLE_PASS_CHUNK_SEC;
+    chunkDurationSec =
+      mdxFrames <= MDX_SHORT_DIM_T ? MDX_SHORT_CHUNK_SEC : MDX_SINGLE_PASS_CHUNK_SEC;
     overlapSec = MDX_SINGLE_PASS_OVERLAP_SEC;
     if (sampleRate >= 8000) {
       targetSampleRate = MDX_SAMPLE_RATE;
@@ -719,16 +765,16 @@ export function getLocalChunkPlan(
 }
 
 /**
- * Lazily extract a single `AudioChunk` from a decoded stereo buffer using a `LocalChunkPlan`,
- * avoiding upfront multi-chunk Float32Array duplication (~115+ MB RAM saved on mobile Safari).
+ * Lazily extract a single `AudioChunk` from a decoded stereo buffer (`Float32Array` or compact
+ * `Int16Array`) using a `LocalChunkPlan`, avoiding upfront multi-chunk duplication on mobile Safari.
  *
  * When `plan.targetSampleRate` differs from `sampleRate` (e.g. `48000 -> 44100 Hz` on iPhone),
  * resamples only this single chunk (~1 MB temp buffer) to exact target-rate sample alignment so
  * MDX/RoFormer run single-pass with zero whole-song resampling overhead.
  */
 export function extractAudioChunkAt(
-  left: Float32Array,
-  right: Float32Array,
+  left: PcmChannelBuffer,
+  right: PcmChannelBuffer,
   sampleRate: number,
   plan: LocalChunkPlan,
   index: number
@@ -751,13 +797,17 @@ export function extractAudioChunkAt(
     const targetStart = Math.round((clampedStart * outRate) / sampleRate);
     const targetEnd = Math.round((clampedEnd * outRate) / sampleRate);
     const targetLen = Math.max(1, targetEnd - targetStart);
-    const resampled = resampleStereo(
-      left.subarray(clampedStart, clampedEnd),
-      right.subarray(clampedStart, clampedEnd),
-      sampleRate,
-      outRate,
-      targetLen
-    );
+    const chunkL =
+      left instanceof Float32Array
+        ? left.subarray(clampedStart, clampedEnd)
+        : sliceChannelToFloat32(left, clampedStart, clampedEnd);
+    const chunkR =
+      right === left
+        ? chunkL
+        : right instanceof Float32Array
+          ? right.subarray(clampedStart, clampedEnd)
+          : sliceChannelToFloat32(right, clampedStart, clampedEnd);
+    const resampled = resampleStereo(chunkL, chunkR, sampleRate, outRate, targetLen);
     return {
       index: range.index,
       startSec: targetStart / outRate,
@@ -768,19 +818,22 @@ export function extractAudioChunkAt(
     };
   }
 
+  const outL = sliceChannelToFloat32(left, clampedStart, clampedEnd);
+  const outR = right === left ? outL.slice() : sliceChannelToFloat32(right, clampedStart, clampedEnd);
   return {
     index: range.index,
     startSec: clampedStart / sampleRate,
     durationSec: len / sampleRate,
     sampleRate,
-    left: left.slice(clampedStart, clampedEnd),
-    right: right.slice(clampedStart, clampedEnd),
+    left: outL,
+    right: outR,
   };
 }
 
 /**
- * Slice a full decoded stereo buffer into overlapping `AudioChunk` windows with zero
- * sample loss at the song tail and exact COLA compatibility with `OverlapAddStitcher`.
+ * Slice a full decoded stereo buffer (`Float32Array` or compact `Int16Array`) into overlapping
+ * `AudioChunk` windows with zero sample loss at the song tail and exact COLA compatibility
+ * with `OverlapAddStitcher`.
  *
  * - Files `<= chunkDurationSec` emit cleanly as a single chunk `[0, totalSamples)`.
  * - If a trailing remainder past the last full chunk would leave a final chunk shorter
@@ -788,8 +841,8 @@ export function extractAudioChunkAt(
  *   boundary preserves exact `fadeOut + fadeIn === 1.0` unity gain.
  */
 export function sliceStereoBufferToChunks(
-  left: Float32Array,
-  right: Float32Array,
+  left: PcmChannelBuffer,
+  right: PcmChannelBuffer,
   sampleRate: number,
   chunkDurationSec: number = 8.0,
   overlapSec: number = 1.5

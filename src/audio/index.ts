@@ -31,7 +31,14 @@ export {
 } from './overlapAdd';
 export type { StitchedStereoSlice } from './overlapAdd';
 
-export { ChunkSeparator, isWebGpuAvailable, separateMidSideChunk } from './separator';
+export {
+  ChunkSeparator,
+  IOS_SAFE_MODE_DIAGNOSTIC,
+  isAndroidDevice,
+  isIosDevice,
+  isWebGpuAvailable,
+  separateMidSideChunk,
+} from './separator';
 export type { SeparatorInitOptions, SeparatorStatus } from './separator';
 export { createOnnxSessionWithFallback } from './separation.worker';
 export type {
@@ -40,6 +47,8 @@ export type {
   SeparationWorkerRequest,
   SeparationWorkerResponse,
 } from './separation.worker';
+
+export { MDX_SHAPE_DIM_PATTERN, setMdxModelFrames } from './mdxModelPatch';
 
 export {
   DEFAULT_MDX_VOC_FT_URL,
@@ -52,11 +61,13 @@ export {
   MDX_HOP_LENGTH,
   MDX_N_FFT,
   MDX_SAMPLE_RATE,
+  MDX_SHORT_DIM_T,
   MDX_TRIM,
   fft7680,
   ifft7680,
   mdxStftForward,
   mdxStftInverse,
+  mdxWindowSamples,
   resampleChannelCubic,
   resampleStereo,
   runMdxSegmented,
@@ -109,9 +120,14 @@ export type {
   LocalChunkPlan,
   LocalChunkRange,
   ParsedAudioTags,
+  PcmChannelBuffer,
 } from './localAudioFile';
 
-export { KaraokePlaybackEngine, createStereoAudioBuffer } from './playbackEngine';
+export {
+  KaraokePlaybackEngine,
+  createStereoAudioBuffer,
+  setMicrophoneInUse,
+} from './playbackEngine';
 export type {
   PlaybackMonitorMode,
   StreamingModeOptions,
