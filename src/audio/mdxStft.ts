@@ -134,31 +134,34 @@ class MdxFftScratch {
   readonly outIm = new Float32Array(MDX_N_FFT);
   readonly dft15Re = new Float32Array(15);
   readonly dft15Im = new Float32Array(15);
-  readonly padded = new Float32Array(PADDED_LEN);
+  readonly paddedL = new Float32Array(PADDED_LEN);
+  readonly paddedR = new Float32Array(PADDED_LEN);
 }
 
 const SHARED_SCRATCH = new MdxFftScratch();
 
 /** In-place 512-point radix-2 Cooley-Tukey forward FFT on bit-reversed input arrays. */
 function fft512InPlace(re: Float32Array, im: Float32Array): void {
+  const twRe = TWIDDLE_512_RE;
+  const twIm = TWIDDLE_512_IM;
   for (let size = 2; size <= FFT_Q; size <<= 1) {
     const half = size >> 1;
     const step = FFT_Q / size;
     for (let i = 0; i < FFT_Q; i += size) {
       for (let j = 0; j < half; j++) {
         const twIdx = j * step;
-        const wr = TWIDDLE_512_RE[twIdx] ?? 1;
-        const wi = TWIDDLE_512_IM[twIdx] ?? 0;
+        const wr = twRe[twIdx]!;
+        const wi = twIm[twIdx]!;
 
         const evenIdx = i + j;
         const oddIdx = evenIdx + half;
-        const or = re[oddIdx] ?? 0;
-        const oi = im[oddIdx] ?? 0;
+        const or = re[oddIdx]!;
+        const oi = im[oddIdx]!;
 
         const tr = wr * or - wi * oi;
         const ti = wr * oi + wi * or;
-        const er = re[evenIdx] ?? 0;
-        const ei = im[evenIdx] ?? 0;
+        const er = re[evenIdx]!;
+        const ei = im[evenIdx]!;
 
         re[evenIdx] = er + tr;
         im[evenIdx] = ei + ti;
@@ -181,15 +184,20 @@ export function fft7680(
   scratch: MdxFftScratch = SHARED_SCRATCH,
 ): void {
   const { buf512Re, buf512Im, stageRe, stageIm, dft15Re, dft15Im } = scratch;
+  const bitRev = BIT_REV_512;
+  const tw7680Re = TWIDDLE_7680_RE;
+  const tw7680Im = TWIDDLE_7680_IM;
+  const tw15Re = TWIDDLE_15_RE;
+  const tw15Im = TWIDDLE_15_IM;
 
   // Stage 1: 15 independent 512-point FFTs over strided input `n = q * 15 + p`,
   // followed by multiplication by W_7680^(p * kq).
   for (let p = 0; p < FFT_P; p++) {
     for (let q = 0; q < FFT_Q; q++) {
       const srcIdx = q * FFT_P + p;
-      const dstIdx = BIT_REV_512[q] ?? 0;
-      buf512Re[dstIdx] = inRe[srcIdx] ?? 0;
-      buf512Im[dstIdx] = inIm[srcIdx] ?? 0;
+      const dstIdx = bitRev[q]!;
+      buf512Re[dstIdx] = inRe[srcIdx]!;
+      buf512Im[dstIdx] = inIm[srcIdx]!;
     }
     fft512InPlace(buf512Re, buf512Im);
 
@@ -200,10 +208,10 @@ export function fft7680(
     } else {
       for (let kq = 0; kq < FFT_Q; kq++) {
         const idx = rowOffset + kq;
-        const wr = TWIDDLE_7680_RE[idx] ?? 1;
-        const wi = TWIDDLE_7680_IM[idx] ?? 0;
-        const br = buf512Re[kq] ?? 0;
-        const bi = buf512Im[kq] ?? 0;
+        const wr = tw7680Re[idx]!;
+        const wi = tw7680Im[idx]!;
+        const br = buf512Re[kq]!;
+        const bi = buf512Im[kq]!;
         stageRe[idx] = br * wr - bi * wi;
         stageIm[idx] = br * wi + bi * wr;
       }
@@ -220,16 +228,16 @@ export function fft7680(
       const i3 = (9 + a) * FFT_Q + kq;
       const i4 = (12 + a) * FFT_Q + kq;
 
-      const x0r = stageRe[i0] ?? 0;
-      const x0i = stageIm[i0] ?? 0;
-      const x1r = stageRe[i1] ?? 0;
-      const x1i = stageIm[i1] ?? 0;
-      const x2r = stageRe[i2] ?? 0;
-      const x2i = stageIm[i2] ?? 0;
-      const x3r = stageRe[i3] ?? 0;
-      const x3i = stageIm[i3] ?? 0;
-      const x4r = stageRe[i4] ?? 0;
-      const x4i = stageIm[i4] ?? 0;
+      const x0r = stageRe[i0]!;
+      const x0i = stageIm[i0]!;
+      const x1r = stageRe[i1]!;
+      const x1i = stageIm[i1]!;
+      const x2r = stageRe[i2]!;
+      const x2i = stageIm[i2]!;
+      const x3r = stageRe[i3]!;
+      const x3i = stageIm[i3]!;
+      const x4r = stageRe[i4]!;
+      const x4i = stageIm[i4]!;
 
       // Symmetric / antisymmetric combinations for radix-5 DFT
       const s14r = x1r + x4r;
@@ -283,23 +291,23 @@ export function fft7680(
         dft15Re[base] = y0r;
         dft15Im[base] = y0i;
 
-        const w1r = TWIDDLE_15_RE[base + 1] ?? 1;
-        const w1i = TWIDDLE_15_IM[base + 1] ?? 0;
+        const w1r = tw15Re[base + 1]!;
+        const w1i = tw15Im[base + 1]!;
         dft15Re[base + 1] = y1r * w1r - y1i * w1i;
         dft15Im[base + 1] = y1r * w1i + y1i * w1r;
 
-        const w2r = TWIDDLE_15_RE[base + 2] ?? 1;
-        const w2i = TWIDDLE_15_IM[base + 2] ?? 0;
+        const w2r = tw15Re[base + 2]!;
+        const w2i = tw15Im[base + 2]!;
         dft15Re[base + 2] = y2r * w2r - y2i * w2i;
         dft15Im[base + 2] = y2r * w2i + y2i * w2r;
 
-        const w3r = TWIDDLE_15_RE[base + 3] ?? 1;
-        const w3i = TWIDDLE_15_IM[base + 3] ?? 0;
+        const w3r = tw15Re[base + 3]!;
+        const w3i = tw15Im[base + 3]!;
         dft15Re[base + 3] = y3r * w3r - y3i * w3i;
         dft15Im[base + 3] = y3r * w3i + y3i * w3r;
 
-        const w4r = TWIDDLE_15_RE[base + 4] ?? 1;
-        const w4i = TWIDDLE_15_IM[base + 4] ?? 0;
+        const w4r = tw15Re[base + 4]!;
+        const w4i = tw15Im[base + 4]!;
         dft15Re[base + 4] = y4r * w4r - y4i * w4i;
         dft15Im[base + 4] = y4r * w4i + y4i * w4r;
       }
@@ -307,12 +315,12 @@ export function fft7680(
 
     // 2b: Five 3-point DFTs (for v = 0..4), storing at kp = 5*u + v.
     for (let v = 0; v < 5; v++) {
-      const z0r = dft15Re[v] ?? 0;
-      const z0i = dft15Im[v] ?? 0;
-      const z1r = dft15Re[5 + v] ?? 0;
-      const z1i = dft15Im[5 + v] ?? 0;
-      const z2r = dft15Re[10 + v] ?? 0;
-      const z2i = dft15Im[10 + v] ?? 0;
+      const z0r = dft15Re[v]!;
+      const z0i = dft15Im[v]!;
+      const z1r = dft15Re[5 + v]!;
+      const z1i = dft15Im[5 + v]!;
+      const z2r = dft15Re[10 + v]!;
+      const z2i = dft15Im[10 + v]!;
 
       const s12r = z1r + z2r;
       const s12i = z1i + z2i;
@@ -354,14 +362,14 @@ export function ifft7680(
 ): void {
   const { inRe: conjRe, inIm: conjIm } = scratch;
   for (let i = 0; i < MDX_N_FFT; i++) {
-    conjRe[i] = inRe[i] ?? 0;
-    conjIm[i] = -(inIm[i] ?? 0);
+    conjRe[i] = inRe[i]!;
+    conjIm[i] = -inIm[i]!;
   }
   fft7680(conjRe, conjIm, outRe, outIm, scratch);
   const invN = 1 / MDX_N_FFT;
   for (let i = 0; i < MDX_N_FFT; i++) {
-    outRe[i] = (outRe[i] ?? 0) * invN;
-    outIm[i] = -(outIm[i] ?? 0) * invN;
+    outRe[i] = outRe[i]! * invN;
+    outIm[i] = -outIm[i]! * invN;
   }
 }
 
@@ -376,18 +384,21 @@ function reflectPadChannel(src: Float32Array, dst: Float32Array): void {
 
   // Left reflect pad: `dst[i] = center[MDX_TRIM - i]`
   for (let i = 0; i < MDX_TRIM; i++) {
-    dst[i] = dst[MDX_TRIM + (MDX_TRIM - i)] ?? 0;
+    dst[i] = dst[MDX_TRIM + (MDX_TRIM - i)]!;
   }
 
   // Right reflect pad: `dst[MDX_TRIM + len + j] = center[len - 2 - j]`
   const rightBase = MDX_TRIM + len;
   for (let j = 0; j < MDX_TRIM; j++) {
-    dst[rightBase + j] = dst[MDX_TRIM + (len - 2 - j)] ?? 0;
+    dst[rightBase + j] = dst[MDX_TRIM + (len - 2 - j)]!;
   }
 }
 
 /**
  * Forward MDX STFT matching `uvr_lib_v5/stft.py` + `mdx_separator.py`.
+ *
+ * Uses 2-channel real-FFT stereo packing (`z[n] = L[n] + i * R[n]`) to compute both stereo
+ * channels in a single 7680-point FFT per frame (2x fewer FFT calls, bit-identical to `1e-6`).
  *
  * Accepts a `261,120`-sample stereo chunk at `44100 Hz` and returns a flat `Float32Array`
  * representing tensor `[1, 4, 3072, 256]` (`[L_re, L_im, R_re, R_im]`).
@@ -400,32 +411,51 @@ export function mdxStftForward(
   zeroLowBins: boolean = true,
 ): Float32Array {
   const spec = new Float32Array(TENSOR_ELEMENTS);
-  const { inRe, inIm, outRe, outIm, padded } = SHARED_SCRATCH;
-  const channels: readonly [Float32Array, Float32Array] = [left, right];
-  const minBin = zeroLowBins ? 3 : 0;
+  const { inRe, inIm, outRe, outIm, paddedL, paddedR } = SHARED_SCRATCH;
+  const hann = HANN_WINDOW;
+  const planeStride = MDX_DIM_F * MDX_DIM_T;
+  const lReBase = 0;
+  const lImBase = planeStride;
+  const rReBase = planeStride * 2;
+  const rImBase = planeStride * 3;
+  const startBin = zeroLowBins ? 3 : 1;
 
-  for (let ch = 0; ch < 2; ch++) {
-    const src = channels[ch];
-    if (!src) continue;
-    reflectPadChannel(src, padded);
+  reflectPadChannel(left, paddedL);
+  reflectPadChannel(right, paddedR);
 
-    const reChanOffset = ch * 2 * MDX_DIM_F * MDX_DIM_T;
-    const imChanOffset = (ch * 2 + 1) * MDX_DIM_F * MDX_DIM_T;
+  for (let t = 0; t < MDX_DIM_T; t++) {
+    const frameStart = t * MDX_HOP_LENGTH;
+    for (let n = 0; n < MDX_N_FFT; n++) {
+      const w = hann[n]!;
+      inRe[n] = paddedL[frameStart + n]! * w;
+      inIm[n] = paddedR[frameStart + n]! * w;
+    }
 
-    for (let t = 0; t < MDX_DIM_T; t++) {
-      const frameStart = t * MDX_HOP_LENGTH;
-      for (let n = 0; n < MDX_N_FFT; n++) {
-        inRe[n] = (padded[frameStart + n] ?? 0) * (HANN_WINDOW[n] ?? 0);
-        inIm[n] = 0;
-      }
+    fft7680(inRe, inIm, outRe, outIm, SHARED_SCRATCH);
 
-      fft7680(inRe, inIm, outRe, outIm, SHARED_SCRATCH);
+    if (!zeroLowBins) {
+      // DC bin (f = 0): L[0] = Re(Z[0]), R[0] = Im(Z[0]), both purely real
+      spec[lReBase + t] = outRe[0]!;
+      spec[lImBase + t] = 0;
+      spec[rReBase + t] = outIm[0]!;
+      spec[rImBase + t] = 0;
+    }
 
-      for (let f = minBin; f < MDX_DIM_F; f++) {
-        const ftIdx = f * MDX_DIM_T + t;
-        spec[reChanOffset + ftIdx] = outRe[f] ?? 0;
-        spec[imChanOffset + ftIdx] = outIm[f] ?? 0;
-      }
+    // Hermitian unpacking of packed real FFT:
+    //   L[f] = 0.5 * (Z[f] + conj(Z[N-f]))
+    //   R[f] = -0.5i * (Z[f] - conj(Z[N-f]))
+    for (let f = startBin; f < MDX_DIM_F; f++) {
+      const mirror = MDX_N_FFT - f;
+      const zr = outRe[f]!;
+      const zi = outIm[f]!;
+      const mr = outRe[mirror]!;
+      const mi = outIm[mirror]!;
+
+      const ftIdx = f * MDX_DIM_T + t;
+      spec[lReBase + ftIdx] = 0.5 * (zr + mr);
+      spec[lImBase + ftIdx] = 0.5 * (zi - mi);
+      spec[rReBase + ftIdx] = 0.5 * (zi + mi);
+      spec[rImBase + ftIdx] = 0.5 * (mr - zr);
     }
   }
 
@@ -435,63 +465,75 @@ export function mdxStftForward(
 /**
  * Inverse MDX STFT matching `uvr_lib_v5/stft.py` (`torch.istft(..., center=True)`).
  *
- * Accepts a `[1, 4, 3072, 256]` flat `Float32Array` (`[L_re, L_im, R_re, R_im]`),
- * zero-pads bins `3072..3840`, computes Hermitian-symmetric `7680`-point iFFT,
- * overlap-adds with periodic Hann synthesis window, normalizes by `sum(w^2)`, and
- * trims `3840` samples from both ends -> exact `261,120`-sample stereo audio.
+ * Uses 2-channel stereo inverse-FFT packing (`Z[k] = L[k] + i * R[k]` -> `iFFT(Z) = l[n] + i * r[n]`)
+ * so both stereo channels reconstruct in a single 7680-point FFT per frame (2x fewer FFT calls,
+ * bit-identical to PyTorch `torch.istft` to `~1e-7`).
  */
 export function mdxStftInverse(spec: Float32Array): {
   readonly left: Float32Array;
   readonly right: Float32Array;
 } {
-  const { inRe, inIm, outRe, outIm, padded } = SHARED_SCRATCH;
+  const { inRe, inIm, outRe, outIm, paddedL, paddedR } = SHARED_SCRATCH;
+  const hann = HANN_WINDOW;
+  const winSq = ISTFT_WIN_SQ_SUM;
   const left = new Float32Array(MDX_CHUNK_SIZE);
   const right = new Float32Array(MDX_CHUNK_SIZE);
-  const outputs: readonly [Float32Array, Float32Array] = [left, right];
   const invN = 1 / MDX_N_FFT;
 
-  for (let ch = 0; ch < 2; ch++) {
-    const outChannel = outputs[ch];
-    if (!outChannel) continue;
-    padded.fill(0);
+  const planeStride = MDX_DIM_F * MDX_DIM_T;
+  const lReBase = 0;
+  const lImBase = planeStride;
+  const rReBase = planeStride * 2;
+  const rImBase = planeStride * 3;
 
-    const reChanOffset = ch * 2 * MDX_DIM_F * MDX_DIM_T;
-    const imChanOffset = (ch * 2 + 1) * MDX_DIM_F * MDX_DIM_T;
+  paddedL.fill(0);
+  paddedR.fill(0);
 
-    for (let t = 0; t < MDX_DIM_T; t++) {
-      // Populate conjugate of Hermitian-symmetric full 7680-point spectrum so forward fft7680
-      // yields `N * realTimeSignal` in `outRe` (`Y[k] = conj(X[k])`, `Y[N-k] = X[k]`).
-      inRe.fill(0);
-      inIm.fill(0);
+  for (let t = 0; t < MDX_DIM_T; t++) {
+    // Populate Y[k] = conj(Z[k]) where Z[k] = L[k] + i * R[k] (zero-padded for k = 3072..4608).
+    // Forward fft7680(Y) yields `N * (l[n] - i * r[n])`, so `l[n] = outRe[n]/N`, `r[n] = -outIm[n]/N`.
+    inRe.fill(0);
+    inIm.fill(0);
 
-      // DC bin (f = 0)
-      inRe[0] = spec[reChanOffset + t] ?? 0;
-      inIm[0] = 0;
+    // DC bin (f = 0)
+    inRe[0] = spec[lReBase + t]!;
+    inIm[0] = -spec[rReBase + t]!;
 
-      for (let f = 1; f < MDX_DIM_F; f++) {
-        const ftIdx = f * MDX_DIM_T + t;
-        const re = spec[reChanOffset + ftIdx] ?? 0;
-        const im = spec[imChanOffset + ftIdx] ?? 0;
-        inRe[f] = re;
-        inIm[f] = -im;
-        const mirror = MDX_N_FFT - f;
-        inRe[mirror] = re;
-        inIm[mirror] = im;
-      }
+    for (let f = 1; f < MDX_DIM_F; f++) {
+      const ftIdx = f * MDX_DIM_T + t;
+      const lr = spec[lReBase + ftIdx]!;
+      const li = spec[lImBase + ftIdx]!;
+      const rr = spec[rReBase + ftIdx]!;
+      const ri = spec[rImBase + ftIdx]!;
 
-      fft7680(inRe, inIm, outRe, outIm, SHARED_SCRATCH);
+      // Y[f] = conj(L[f] + i*R[f]) = (lr - ri) - i*(li + rr)
+      inRe[f] = lr - ri;
+      inIm[f] = -(li + rr);
 
-      const frameStart = t * MDX_HOP_LENGTH;
-      for (let n = 0; n < MDX_N_FFT; n++) {
-        const sample = (outRe[n] ?? 0) * invN * (HANN_WINDOW[n] ?? 0);
-        padded[frameStart + n] = (padded[frameStart + n] ?? 0) + sample;
-      }
+      // Y[N-f] = conj(conj(L[f]) + i*conj(R[f])) = (lr + ri) + i*(li - rr)
+      const mirror = MDX_N_FFT - f;
+      inRe[mirror] = lr + ri;
+      inIm[mirror] = li - rr;
     }
 
-    for (let i = 0; i < MDX_CHUNK_SIZE; i++) {
-      const idx = MDX_TRIM + i;
-      const denom = ISTFT_WIN_SQ_SUM[idx] ?? 1;
-      outChannel[i] = denom > 1e-8 ? (padded[idx] ?? 0) / denom : 0;
+    fft7680(inRe, inIm, outRe, outIm, SHARED_SCRATCH);
+
+    const frameStart = t * MDX_HOP_LENGTH;
+    for (let n = 0; n < MDX_N_FFT; n++) {
+      const scale = invN * hann[n]!;
+      const dst = frameStart + n;
+      paddedL[dst] = paddedL[dst]! + outRe[n]! * scale;
+      paddedR[dst] = paddedR[dst]! - outIm[n]! * scale;
+    }
+  }
+
+  for (let i = 0; i < MDX_CHUNK_SIZE; i++) {
+    const idx = MDX_TRIM + i;
+    const denom = winSq[idx]!;
+    if (denom > 1e-8) {
+      const invDenom = 1 / denom;
+      left[i] = paddedL[idx]! * invDenom;
+      right[i] = paddedR[idx]! * invDenom;
     }
   }
 

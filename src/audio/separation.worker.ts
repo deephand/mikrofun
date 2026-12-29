@@ -467,6 +467,7 @@ async function handleInit(
   const ort = await import('onnxruntime-web');
   // Single-threaded WASM avoids SharedArrayBuffer errors on static hosts without COOP/COEP headers (e.g. GitHub Pages).
   ort.env.wasm.numThreads = 1;
+  ort.env.wasm.simd = true;
 
   const providers: ('webgpu' | 'wasm')[] = preferWebGpu ? ['webgpu', 'wasm'] : ['wasm'];
   let chosenProvider: 'webgpu' | 'wasm' = 'wasm';
@@ -485,8 +486,13 @@ async function handleInit(
     });
 
     try {
+      const executionProviders =
+        provider === 'webgpu'
+          ? [{ name: 'webgpu' as const, powerPreference: 'high-performance' as const }]
+          : ['wasm' as const];
       const session = await ort.InferenceSession.create(modelBytes, {
-        executionProviders: [provider],
+        executionProviders,
+        graphOptimizationLevel: 'all',
       });
       ortSession = session as unknown as OrtSessionLike;
       ortTensorCtor = ort.Tensor as unknown as typeof ortTensorCtor;

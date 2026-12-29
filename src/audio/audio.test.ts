@@ -6,10 +6,12 @@ import {
   DEFAULT_MDX_VOC_FT_URL,
   DEFAULT_MDX_VOC_FT_URLS,
   DEFAULT_ROFORMER_URL,
+  KaraokePlaybackEngine,
   MDX_CHUNK_SIZE,
   MDX_DIM_F,
   MDX_DIM_T,
   MDX_SAMPLE_RATE,
+  MDX_TRIM,
   OverlapAddStitcher,
   ROFORMER_CHUNK_SIZE,
   ROFORMER_DIM_T,
@@ -22,9 +24,12 @@ import {
   buildCacheKey,
   computeLocalAudioSongId,
   createCrossfadeWindow,
+  createStereoAudioBuffer,
   decodeLocalAudioFile,
   downsampleStereoTo16kMono,
+  extractAudioChunkAt,
   fetchYouTubeOEmbed,
+  getLocalChunkPlan,
   isSupportedLocalAudioFile,
   mapYouTubePlayerState,
   mdxStftForward,
@@ -1113,6 +1118,273 @@ describe('localAudioFile.ts — ID3 parsing, deterministic songId, decoding & CO
         );
       }
       expect(maxErr).toBeLessThan(1e-5);
+    }
+  });
+
+  it('executes exact 1 MDX inference pass for 5.747 s native chunks and stitches lazy getLocalChunkPlan COLA-accurately', async () => {
+    const sr = MDX_SAMPLE_RATE;
+    const singlePassLen = MDX_CHUNK_SIZE - 2 * MDX_TRIM; // 253,440 samples ≈ 5.747 s
+
+    // 1. Verify runMdxSegmented runs exactly 1 ONNX pass for an MDX-native 253,440-sample chunk
+    const oneL = new Float32Array(singlePassLen).fill(0.25);
+    const oneR = new Float32Array(singlePassLen).fill(-0.25);
+    let passCount = 0;
+    const oneOut = await runMdxSegmented(
+      oneL,
+      oneR,
+      async (segL, segR) => {
+        passCount += 1;
+        expect(segL.length).toBe(MDX_CHUNK_SIZE);
+        return { left: segL.slice(), right: segR.slice() };
+      },
+      0.25,
+      1.0
+    );
+    expect(passCount).toBe(1);
+    expect(oneOut.left.length).toBe(singlePassLen);
+    expect(oneOut.left[1000]).toBeCloseTo(0.25, 5);
+
+    // 2. Verify getLocalChunkPlan + extractAudioChunkAt + OverlapAddStitcher across short/medium/long durations
+    const planShort = getLocalChunkPlan(Math.round(4.0 * sr), sr, 'mdx-voc-ft-webgpu');
+    expect(planShort.totalChunks).toBe(1);
+    expect(planShort.overlapSec).toBe(0.5);
+
+    // 23 s song with MDX-native single-pass chunks -> 5 or fewer chunks (vs 8 ONNX passes previously)
+    const plan23s = getLocalChunkPlan(Math.round(23.0 * sr), sr, 'mdx-voc-ft-webgpu');
+    expect(plan23s.totalChunks).toBeLessThanOrEqual(5);
+
+    // Verify exact COLA round-trip for short (4.0 s), medium (12.0 s), and long (23.0 s) at 1 kHz
+    const testSr = 1000;
+    for (const totalSec of [4.0, 12.0, 23.0]) {
+      const totalSamples = Math.round(totalSec * testSr);
+      const left = new Float32Array(totalSamples);
+      const right = new Float32Array(totalSamples);
+      for (let i = 0; i < totalSamples; i++) {
+        left[i] = 0.5 * Math.sin((2 * Math.PI * 19 * i) / testSr);
+        right[i] = -0.4 * Math.cos((2 * Math.PI * 29 * i) / testSr);
+      }
+
+      const plan = getLocalChunkPlan(totalSamples, testSr, 'mdx-voc-ft-webgpu');
+      const stitcher = new OverlapAddStitcher(testSr, plan.overlapSec, Math.ceil(totalSec) + 2);
+      for (let idx = 0; idx < plan.totalChunks; idx++) {
+        const ch = extractAudioChunkAt(left, right, testSr, plan, idx);
+        expect(ch).not.toBeNull();
+        if (!ch) continue;
+        stitcher.appendChunk(
+          {
+            index: ch.index,
+            startSec: ch.startSec,
+            durationSec: ch.durationSec,
+            sampleRate: ch.sampleRate,
+            instrumentalLeft: ch.left,
+            instrumentalRight: ch.right,
+            vocalLeft: ch.left,
+            vocalRight: ch.right,
+            vocalMono16k: new Float32Array(0),
+            modelId: 'mdx-voc-ft-webgpu',
+            inferenceMs: 0,
+          },
+          idx === plan.totalChunks - 1
+        );
+      }
+      expect(extractAudioChunkAt(left, right, testSr, plan, plan.totalChunks)).toBeNull();
+      expect(stitcher.getStitchedLength()).toBe(totalSamples);
+      const stitched = stitcher.sliceRange(0, totalSamples);
+      let maxErr = 0;
+      for (let i = 0; i < totalSamples; i++) {
+        maxErr = Math.max(
+          maxErr,
+          Math.abs((stitched.instrumentalLeft[i] ?? 0) - (left[i] ?? 0)),
+          Math.abs((stitched.instrumentalRight[i] ?? 0) - (right[i] ?? 0))
+        );
+      }
+      expect(maxErr).toBeLessThan(1e-5);
+    }
+  });
+});
+
+describe('iOS Safari resilience — opfsCache.ts & playbackEngine.ts', () => {
+  it('returns null cleanly from SongOpfsCache.saveSong when createWritable is missing (iOS Safari)', async () => {
+    const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    let removeCalled = false;
+
+    const mockSongDir = {
+      kind: 'directory',
+      name: 'local-abc__mdx-voc-ft-webgpu',
+      getFileHandle: async () => ({
+        kind: 'file',
+        name: 'instrumental.f32',
+        // Explicitly omit createWritable (iOS Safari OPFS behavior)
+      }),
+    };
+
+    const mockRootDir = {
+      kind: 'directory',
+      name: 'karaoke-songs-v1',
+      getDirectoryHandle: async () => mockSongDir,
+      removeEntry: async () => {
+        removeCalled = true;
+      },
+    };
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        storage: {
+          getDirectory: async () => ({
+            getDirectoryHandle: async () => mockRootDir,
+          }),
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      const cache = new SongOpfsCache();
+      const saved = await cache.saveSong({
+        metadata: {
+          id: 'local-abc',
+          title: 'iPhone Song',
+          artist: 'Artist',
+          durationSec: 23,
+        },
+        modelId: 'mdx-voc-ft-webgpu',
+        sampleRate: 44100,
+        instrumentalLeft: new Float32Array([0.1, 0.2]),
+        instrumentalRight: new Float32Array([0.1, 0.2]),
+        vocalLeft: new Float32Array([0.3, 0.4]),
+        vocalRight: new Float32Array([0.3, 0.4]),
+      });
+
+      expect(saved).toBeNull();
+      expect(removeCalled).toBe(true);
+    } finally {
+      if (navDesc) {
+        Object.defineProperty(globalThis, 'navigator', navDesc);
+      } else {
+        delete (globalThis as unknown as { navigator?: unknown }).navigator;
+      }
+    }
+  });
+
+  it('sets navigator.audioSession.type="playback", unlocks from gesture, recovers from iOS "interrupted", and builds stereo AudioBuffers', async () => {
+    const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const globalAudio = globalThis as unknown as {
+      AudioContext?: unknown;
+      AudioBuffer?: unknown;
+    };
+    const origAudioContext = globalAudio.AudioContext;
+    const origAudioBuffer = globalAudio.AudioBuffer;
+
+    const audioSession = { type: 'ambient' };
+    let resumeCalls = 0;
+    let currentState = 'interrupted';
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { audioSession },
+      configurable: true,
+      writable: true,
+    });
+
+    globalAudio.AudioBuffer = class MockAudioBuffer {
+      readonly numberOfChannels: number;
+      readonly length: number;
+      readonly sampleRate: number;
+      readonly duration: number;
+      private readonly channels: Float32Array[];
+
+      constructor(opts: { numberOfChannels: number; length: number; sampleRate: number }) {
+        this.numberOfChannels = opts.numberOfChannels;
+        this.length = opts.length;
+        this.sampleRate = opts.sampleRate;
+        this.duration = opts.length / opts.sampleRate;
+        this.channels = Array.from({ length: opts.numberOfChannels }, () => new Float32Array(opts.length));
+      }
+
+      getChannelData(ch: number): Float32Array {
+        return this.channels[ch] ?? new Float32Array(this.length);
+      }
+    };
+
+    globalAudio.AudioContext = class MockIosAudioContext {
+      currentTime = 0;
+      destination = {};
+      get state(): string {
+        return currentState;
+      }
+      createGain(): GainNode {
+        return {
+          gain: {
+            value: 1,
+            cancelScheduledValues: () => undefined,
+            setValueAtTime: () => undefined,
+            linearRampToValueAtTime: () => undefined,
+          },
+          connect: () => undefined,
+        } as unknown as GainNode;
+      }
+      createBufferSource(): AudioBufferSourceNode {
+        return {
+          buffer: null,
+          connect: () => undefined,
+          start: () => undefined,
+          stop: () => undefined,
+          disconnect: () => undefined,
+          onended: null,
+        } as unknown as AudioBufferSourceNode;
+      }
+      async resume(): Promise<void> {
+        resumeCalls += 1;
+        currentState = 'running';
+      }
+      async close(): Promise<void> {
+        currentState = 'closed';
+      }
+    };
+
+    try {
+      const buf = createStereoAudioBuffer(
+        new Float32Array([0.25, -0.5]),
+        new Float32Array([-0.25, 0.75]),
+        44100
+      );
+      expect(buf.numberOfChannels).toBe(2);
+      expect(buf.length).toBe(2);
+      expect(buf.sampleRate).toBe(44100);
+      expect(buf.getChannelData(0)).toEqual(new Float32Array([0.25, -0.5]));
+      expect(buf.getChannelData(1)).toEqual(new Float32Array([-0.25, 0.75]));
+
+      const engine = new KaraokePlaybackEngine();
+      engine.unlockFromUserGesture();
+      expect(audioSession.type).toBe('playback');
+      expect(resumeCalls).toBe(1);
+
+      // Simulate iOS Safari interrupting audio context (e.g. file picker / notification) -> play() resumes it
+      currentState = 'interrupted';
+      audioSession.type = 'ambient';
+      engine.loadFromBuffers({ instrumental: buf, vocals: buf });
+      await engine.play();
+      expect(audioSession.type).toBe('playback');
+      expect(resumeCalls).toBe(2);
+      expect(engine.getIsPlaying()).toBe(true);
+
+      await engine.destroy();
+    } finally {
+      if (navDesc) {
+        Object.defineProperty(globalThis, 'navigator', navDesc);
+      } else {
+        delete (globalThis as unknown as { navigator?: unknown }).navigator;
+      }
+      if (origAudioContext === undefined) {
+        delete globalAudio.AudioContext;
+      } else {
+        globalAudio.AudioContext = origAudioContext;
+      }
+      if (origAudioBuffer === undefined) {
+        delete globalAudio.AudioBuffer;
+      } else {
+        globalAudio.AudioBuffer = origAudioBuffer;
+      }
     }
   });
 });

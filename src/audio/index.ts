@@ -80,13 +80,20 @@ export type { CachedSongData, CachedSongSaveInput } from './opfsCache';
 export {
   computeLocalAudioSongId,
   decodeLocalAudioFile,
+  extractAudioChunkAt,
+  getLocalChunkPlan,
   isSupportedLocalAudioFile,
   parseId3Tags,
   sliceStereoBufferToChunks,
 } from './localAudioFile';
-export type { DecodedLocalAudio, ParsedAudioTags } from './localAudioFile';
+export type {
+  DecodedLocalAudio,
+  LocalChunkPlan,
+  LocalChunkRange,
+  ParsedAudioTags,
+} from './localAudioFile';
 
-export { KaraokePlaybackEngine } from './playbackEngine';
+export { KaraokePlaybackEngine, createStereoAudioBuffer } from './playbackEngine';
 export type {
   PlaybackMonitorMode,
   StreamingModeOptions,

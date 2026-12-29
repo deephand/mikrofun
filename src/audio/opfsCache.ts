@@ -93,8 +93,11 @@ async function writeBinaryFile(
   dir: FileSystemDirectoryHandle,
   name: string,
   data: Uint8Array
-): Promise<number> {
+): Promise<number | null> {
   const fileHandle = await dir.getFileHandle(name, { create: true });
+  if (typeof fileHandle.createWritable !== 'function') {
+    return null;
+  }
   const writable = await fileHandle.createWritable();
   try {
     // Copy into a standalone ArrayBuffer so TypeScript's strict BufferSource check is satisfied.
@@ -145,7 +148,11 @@ export class SongOpfsCache {
     }
   }
 
-  /** Save separated stereo stems + optional lyrics & pitch bars into OPFS. */
+  /**
+   * Save separated stereo stems + optional lyrics & pitch bars into OPFS.
+   * Returns `null` cleanly without throwing on iOS Safari (where `createWritable()` is
+   * unsupported on main-thread OPFS handles) or when browser storage quota is exceeded.
+   */
   async saveSong(input: CachedSongSaveInput): Promise<CachedSongEntry | null> {
     const root = await this.openRootDir(true);
     if (!root) {
@@ -153,49 +160,67 @@ export class SongOpfsCache {
     }
 
     const cacheKey = buildCacheKey(input.metadata.id, input.modelId);
-    const songDir = await root.getDirectoryHandle(cacheKey, { create: true });
+    try {
+      const songDir = await root.getDirectoryHandle(cacheKey, { create: true });
 
-    const instInterleaved = interleaveStereo(input.instrumentalLeft, input.instrumentalRight);
-    const vocInterleaved = interleaveStereo(input.vocalLeft, input.vocalRight);
-    const numSamples = Math.min(input.instrumentalLeft.length, input.vocalLeft.length);
+      const instInterleaved = interleaveStereo(input.instrumentalLeft, input.instrumentalRight);
+      const vocInterleaved = interleaveStereo(input.vocalLeft, input.vocalRight);
+      const numSamples = Math.min(input.instrumentalLeft.length, input.vocalLeft.length);
 
-    const instBytes = await writeBinaryFile(
-      songDir,
-      INST_FILE,
-      new Uint8Array(instInterleaved.buffer, instInterleaved.byteOffset, instInterleaved.byteLength)
-    );
-    const vocBytes = await writeBinaryFile(
-      songDir,
-      VOC_FILE,
-      new Uint8Array(vocInterleaved.buffer, vocInterleaved.byteOffset, vocInterleaved.byteLength)
-    );
+      const instBytes = await writeBinaryFile(
+        songDir,
+        INST_FILE,
+        new Uint8Array(instInterleaved.buffer, instInterleaved.byteOffset, instInterleaved.byteLength)
+      );
+      if (instBytes === null) {
+        await root.removeEntry(cacheKey, { recursive: true }).catch(() => undefined);
+        return null;
+      }
 
-    const provisionalEntry: CachedSongEntry = {
-      cacheKey,
-      metadata: input.metadata,
-      modelId: input.modelId,
-      cachedAtMs: Date.now(),
-      totalBytes: instBytes + vocBytes,
-      durationSec: input.sampleRate > 0 ? numSamples / input.sampleRate : input.metadata.durationSec,
-      hasPitchBars: Boolean(input.pitchBars && input.pitchBars.length > 0),
-      hasLyrics: Boolean(input.lyrics && (input.lyrics.lines.length > 0 || input.lyrics.plainLyrics)),
-    };
+      const vocBytes = await writeBinaryFile(
+        songDir,
+        VOC_FILE,
+        new Uint8Array(vocInterleaved.buffer, vocInterleaved.byteOffset, vocInterleaved.byteLength)
+      );
+      if (vocBytes === null) {
+        await root.removeEntry(cacheKey, { recursive: true }).catch(() => undefined);
+        return null;
+      }
 
-    const envelope: StoredMetaEnvelope = {
-      entry: provisionalEntry,
-      sampleRate: input.sampleRate,
-      numSamples,
-      ...(input.lyrics ? { lyrics: input.lyrics } : {}),
-      ...(input.pitchBars ? { pitchBars: input.pitchBars } : {}),
-    };
-    const metaEncoded = new TextEncoder().encode(JSON.stringify(envelope));
-    const metaBytes = await writeBinaryFile(songDir, META_FILE, metaEncoded);
+      const provisionalEntry: CachedSongEntry = {
+        cacheKey,
+        metadata: input.metadata,
+        modelId: input.modelId,
+        cachedAtMs: Date.now(),
+        totalBytes: instBytes + vocBytes,
+        durationSec: input.sampleRate > 0 ? numSamples / input.sampleRate : input.metadata.durationSec,
+        hasPitchBars: Boolean(input.pitchBars && input.pitchBars.length > 0),
+        hasLyrics: Boolean(input.lyrics && (input.lyrics.lines.length > 0 || input.lyrics.plainLyrics)),
+      };
 
-    const finalEntry: CachedSongEntry = {
-      ...provisionalEntry,
-      totalBytes: instBytes + vocBytes + metaBytes,
-    };
-    return finalEntry;
+      const envelope: StoredMetaEnvelope = {
+        entry: provisionalEntry,
+        sampleRate: input.sampleRate,
+        numSamples,
+        ...(input.lyrics ? { lyrics: input.lyrics } : {}),
+        ...(input.pitchBars ? { pitchBars: input.pitchBars } : {}),
+      };
+      const metaEncoded = new TextEncoder().encode(JSON.stringify(envelope));
+      const metaBytes = await writeBinaryFile(songDir, META_FILE, metaEncoded);
+      if (metaBytes === null) {
+        await root.removeEntry(cacheKey, { recursive: true }).catch(() => undefined);
+        return null;
+      }
+
+      const finalEntry: CachedSongEntry = {
+        ...provisionalEntry,
+        totalBytes: instBytes + vocBytes + metaBytes,
+      };
+      return finalEntry;
+    } catch {
+      await root.removeEntry(cacheKey, { recursive: true }).catch(() => undefined);
+      return null;
+    }
   }
 
   /** List all cached song entries sorted newest-first. */
@@ -206,14 +231,18 @@ export class SongOpfsCache {
     }
 
     const entries: CachedSongEntry[] = [];
-    for await (const handle of root.values()) {
-      if (handle.kind !== 'directory') {
-        continue;
+    try {
+      for await (const handle of root.values()) {
+        if (handle.kind !== 'directory') {
+          continue;
+        }
+        const meta = await this.readMetaEnvelope(handle as FileSystemDirectoryHandle);
+        if (meta) {
+          entries.push(meta.entry);
+        }
       }
-      const meta = await this.readMetaEnvelope(handle as FileSystemDirectoryHandle);
-      if (meta) {
-        entries.push(meta.entry);
-      }
+    } catch {
+      return [];
     }
     return entries.sort((a, b) => b.cachedAtMs - a.cachedAtMs);
   }

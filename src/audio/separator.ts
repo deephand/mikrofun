@@ -23,7 +23,7 @@ import type { SeparationWorkerRequest, SeparationWorkerResponse } from './separa
 
 interface NavigatorWithGpu {
   readonly gpu?: {
-    requestAdapter(): Promise<unknown | null>;
+    requestAdapter(options?: { readonly powerPreference?: 'low-power' | 'high-performance' }): Promise<unknown | null>;
   };
 }
 
@@ -37,7 +37,9 @@ export async function isWebGpuAvailable(): Promise<boolean> {
     return false;
   }
   try {
-    const adapter = await nav.gpu.requestAdapter();
+    const adapter =
+      (await nav.gpu.requestAdapter({ powerPreference: 'high-performance' })) ??
+      (await nav.gpu.requestAdapter());
     return adapter !== null;
   } catch {
     return false;

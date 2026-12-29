@@ -44,6 +44,81 @@ export interface StreamingModeOptions {
   readonly onStreamReady?: () => void;
 }
 
+interface NavigatorWithAudioSession {
+  readonly audioSession?: {
+    type: string;
+  };
+}
+
+interface GlobalWithAudioCtors {
+  readonly AudioContext?: new (options?: AudioContextOptions) => AudioContext;
+  readonly webkitAudioContext?: new (options?: AudioContextOptions) => AudioContext;
+}
+
+/** Configure iOS Safari's AudioSession to `'playback'` so the hardware mute switch does not silence Web Audio. */
+function configureIosAudioSession(): void {
+  if (typeof navigator === 'undefined') {
+    return;
+  }
+  try {
+    const nav = navigator as unknown as NavigatorWithAudioSession;
+    if (nav.audioSession && nav.audioSession.type !== 'playback') {
+      nav.audioSession.type = 'playback';
+    }
+  } catch {
+    // Ignore unsupported or read-only audioSession implementations.
+  }
+}
+
+/**
+ * Construct a stereo `AudioBuffer` directly via `new AudioBuffer(...)` so callers avoid
+ * creating throwaway `AudioContext` instances (important on iOS Safari's strict context cap).
+ * Falls back to a short-lived `AudioContext` only when the `AudioBuffer` constructor is unavailable.
+ */
+export function createStereoAudioBuffer(
+  left: Float32Array,
+  right: Float32Array,
+  sampleRate: number
+): AudioBuffer {
+  const sampleCount = Math.min(left.length, right.length);
+  const length = Math.max(1, sampleCount);
+  const safeSampleRate = Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : 44100;
+
+  if (typeof AudioBuffer === 'function') {
+    try {
+      const buffer = new AudioBuffer({
+        numberOfChannels: 2,
+        length,
+        sampleRate: safeSampleRate,
+      });
+      if (sampleCount > 0) {
+        buffer.getChannelData(0).set(left.subarray(0, sampleCount));
+        buffer.getChannelData(1).set(right.subarray(0, sampleCount));
+      }
+      return buffer;
+    } catch {
+      // Fall through to AudioContext factory fallback.
+    }
+  }
+
+  const globalAudio = globalThis as unknown as GlobalWithAudioCtors;
+  const AudioCtxCtor = globalAudio.AudioContext ?? globalAudio.webkitAudioContext;
+  if (!AudioCtxCtor) {
+    throw new Error('Web Audio AudioBuffer creation is unavailable in this environment.');
+  }
+  const ctx = new AudioCtxCtor();
+  try {
+    const buffer = ctx.createBuffer(2, length, safeSampleRate);
+    if (sampleCount > 0) {
+      buffer.getChannelData(0).set(left.subarray(0, sampleCount));
+      buffer.getChannelData(1).set(right.subarray(0, sampleCount));
+    }
+    return buffer;
+  } finally {
+    void ctx.close().catch(() => undefined);
+  }
+}
+
 /**
  * Web Audio master clock & multi-stem mixer for karaoke playback.
  */
@@ -76,11 +151,33 @@ export class KaraokePlaybackEngine {
   private guideVocalLevel = 0.0;
   private monitorMode: PlaybackMonitorMode = 'karaoke';
 
+  /**
+   * Synchronously warm/unlock the Web Audio context and set iOS `audioSession.type = 'playback'`
+   * inside a user tap handler so audio plays reliably after async separation or with mute switch on.
+   */
+  unlockFromUserGesture(): void {
+    configureIosAudioSession();
+    try {
+      const ctx = this.ensureAudioGraph();
+      if ((ctx.state as string) !== 'running') {
+        void ctx.resume().catch(() => undefined);
+      }
+    } catch {
+      // Ignore environments without Web Audio (e.g. Node unit tests).
+    }
+  }
+
   private ensureAudioGraph(): AudioContext {
+    configureIosAudioSession();
     if (this.ctx && this.ctx.state !== 'closed') {
       return this.ctx;
     }
-    const ctx = new AudioContext({ latencyHint: 'interactive' });
+    const globalAudio = globalThis as unknown as GlobalWithAudioCtors;
+    const AudioCtxCtor = globalAudio.AudioContext ?? globalAudio.webkitAudioContext;
+    if (!AudioCtxCtor) {
+      throw new Error('Web Audio AudioContext is unavailable in this environment.');
+    }
+    const ctx = new AudioCtxCtor({ latencyHint: 'interactive' });
     const master = ctx.createGain();
     const inst = ctx.createGain();
     const voc = ctx.createGain();
@@ -173,7 +270,7 @@ export class KaraokePlaybackEngine {
       if (this.streamBufferedDurationSec < this.streamInitialBufferSec) {
         return;
       }
-      if (ctx.state === 'suspended') {
+      if ((ctx.state as string) !== 'running') {
         await ctx.resume();
       }
       // Schedule 60 ms ahead of `ctx.currentTime` so the audio render thread never drops frame 0.
@@ -258,8 +355,9 @@ export class KaraokePlaybackEngine {
 
   /** Start or resume playback (must be called inside a user gesture on first play). */
   async play(): Promise<void> {
+    configureIosAudioSession();
     const ctx = this.ensureAudioGraph();
-    if (ctx.state === 'suspended') {
+    if ((ctx.state as string) !== 'running') {
       await ctx.resume();
     }
 
