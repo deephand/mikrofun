@@ -20,12 +20,16 @@ import {
   SongOpfsCache,
   YT_PLAYER_STATE,
   buildCacheKey,
+  computeLocalAudioSongId,
   createCrossfadeWindow,
+  decodeLocalAudioFile,
   downsampleStereoTo16kMono,
   fetchYouTubeOEmbed,
+  isSupportedLocalAudioFile,
   mapYouTubePlayerState,
   mdxStftForward,
   mdxStftInverse,
+  parseId3Tags,
   parseYouTubeTimestamp,
   parseYouTubeUrl,
   resampleStereo,
@@ -34,6 +38,7 @@ import {
   runMdxSegmented,
   separateMidSideChunk,
   shouldSeekVideoForDrift,
+  sliceStereoBufferToChunks,
 } from './index';
 import type { SeparationWorkerRequest, SeparationWorkerResponse } from './index';
 
@@ -746,5 +751,368 @@ describe('roformerStft.ts — BS-RoFormer N=2048 STFT, complex-mask & iSTFT', ()
       );
     }
     expect(maxHalfErr).toBeLessThan(1e-4);
+  });
+});
+
+function encodeSynchsafe(value: number): [number, number, number, number] {
+  return [
+    (value >>> 21) & 0x7f,
+    (value >>> 14) & 0x7f,
+    (value >>> 7) & 0x7f,
+    value & 0x7f,
+  ];
+}
+
+function encodeUint32BE(value: number): [number, number, number, number] {
+  return [
+    (value >>> 24) & 0xff,
+    (value >>> 16) & 0xff,
+    (value >>> 8) & 0xff,
+    value & 0xff,
+  ];
+}
+
+function encodeUtf16LeWithBom(text: string): Uint8Array {
+  const bytes = new Uint8Array(2 + text.length * 2);
+  bytes[0] = 0xff;
+  bytes[1] = 0xfe;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    bytes[2 + i * 2] = code & 0xff;
+    bytes[3 + i * 2] = (code >>> 8) & 0xff;
+  }
+  return bytes;
+}
+
+function buildId3v2Frame(
+  id: string,
+  payload: Uint8Array,
+  version: 3 | 4 = 3
+): Uint8Array {
+  const out = new Uint8Array(10 + payload.length);
+  for (let i = 0; i < 4; i++) {
+    out[i] = id.charCodeAt(i);
+  }
+  const sizeBytes = version === 4 ? encodeSynchsafe(payload.length) : encodeUint32BE(payload.length);
+  out.set(sizeBytes, 4);
+  out.set(payload, 10);
+  return out;
+}
+
+function buildId3v2Tag(frames: readonly Uint8Array[], version: 2 | 3 | 4 = 3): Uint8Array {
+  const bodyLen = frames.reduce((sum, f) => sum + f.length, 0);
+  const out = new Uint8Array(10 + bodyLen);
+  out[0] = 0x49; // I
+  out[1] = 0x44; // D
+  out[2] = 0x33; // 3
+  out[3] = version;
+  out[4] = 0;
+  out[5] = 0;
+  out.set(encodeSynchsafe(bodyLen), 6);
+  let offset = 10;
+  for (const frame of frames) {
+    out.set(frame, offset);
+    offset += frame.length;
+  }
+  return out;
+}
+
+function buildId3v1Trailer(title: string, artist: string, album: string): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(128));
+  out[0] = 0x54; // T
+  out[1] = 0x41; // A
+  out[2] = 0x47; // G
+  const write = (str: string, start: number) => {
+    for (let i = 0; i < Math.min(30, str.length); i++) {
+      out[start + i] = str.charCodeAt(i) & 0xff;
+    }
+  };
+  write(title, 3);
+  write(artist, 33);
+  write(album, 63);
+  return out;
+}
+
+describe('localAudioFile.ts — ID3 parsing, deterministic songId, decoding & COLA chunk slicing', () => {
+  it('parses ID3v2.3 UTF-16LE, ID3v2.4 UTF-8, ID3v2.2, APIC artwork (with 512 KB cap), and ID3v1 fallback', () => {
+    // 1. ID3v2.3 with UTF-16LE title (Turkish diacritics), UTF-8 artist, Latin-1 album, and JPEG APIC
+    const titleUtf16 = encodeUtf16LeWithBom('Eşarbını Yan Bağlama');
+    const tit2Payload = new Uint8Array(1 + titleUtf16.length);
+    tit2Payload[0] = 1; // UTF-16 with BOM
+    tit2Payload.set(titleUtf16, 1);
+
+    const artistUtf8 = new TextEncoder().encode('İbrahim Tatlıses');
+    const tpe1Payload = new Uint8Array(1 + artistUtf8.length);
+    tpe1Payload[0] = 3; // UTF-8
+    tpe1Payload.set(artistUtf8, 1);
+
+    const albumLatin = new TextEncoder().encode('Klasikler');
+    const talbPayload = new Uint8Array(1 + albumLatin.length);
+    talbPayload[0] = 0; // ISO-8859-1
+    talbPayload.set(albumLatin, 1);
+
+    // APIC: encoding(0) + "image/jpeg\0" + pictureType(3) + "cover\0" + JPEG bytes
+    const mimeBytes = new TextEncoder().encode('image/jpeg\0');
+    const descBytes = new TextEncoder().encode('cover\0');
+    const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+    const apicPayload = new Uint8Array(1 + mimeBytes.length + 1 + descBytes.length + fakeJpeg.length);
+    apicPayload[0] = 0;
+    apicPayload.set(mimeBytes, 1);
+    apicPayload[1 + mimeBytes.length] = 3; // Front cover
+    apicPayload.set(descBytes, 2 + mimeBytes.length);
+    apicPayload.set(fakeJpeg, 2 + mimeBytes.length + descBytes.length);
+
+    const v23Tag = buildId3v2Tag(
+      [
+        buildId3v2Frame('TIT2', tit2Payload, 3),
+        buildId3v2Frame('TPE1', tpe1Payload, 3),
+        buildId3v2Frame('TALB', talbPayload, 3),
+        buildId3v2Frame('APIC', apicPayload, 3),
+      ],
+      3
+    );
+
+    const parsedV23 = parseId3Tags(v23Tag);
+    expect(parsedV23.title).toBe('Eşarbını Yan Bağlama');
+    expect(parsedV23.artist).toBe('İbrahim Tatlıses');
+    expect(parsedV23.album).toBe('Klasikler');
+    expect(parsedV23.artworkDataUrl?.startsWith('data:image/jpeg;base64,')).toBe(true);
+
+    // 2. Oversized APIC (> 512 KB) is safely skipped while text tags still parse
+    const hugeImg = new Uint8Array(513 * 1024);
+    hugeImg.set([0xff, 0xd8, 0xff], 0);
+    const hugeApic = new Uint8Array(1 + mimeBytes.length + 1 + 1 + hugeImg.length);
+    hugeApic[0] = 0;
+    hugeApic.set(mimeBytes, 1);
+    hugeApic[1 + mimeBytes.length] = 3;
+    hugeApic[2 + mimeBytes.length] = 0;
+    hugeApic.set(hugeImg, 3 + mimeBytes.length);
+    const hugeTag = buildId3v2Tag(
+      [buildId3v2Frame('TIT2', tit2Payload, 3), buildId3v2Frame('APIC', hugeApic, 3)],
+      3
+    );
+    const parsedHuge = parseId3Tags(hugeTag);
+    expect(parsedHuge.title).toBe('Eşarbını Yan Bağlama');
+    expect(parsedHuge.artworkDataUrl).toBeUndefined();
+
+    // 3. ID3v2.4 synchsafe frames + UTF-8
+    const v24Title = new TextEncoder().encode('Mavi Boncuk');
+    const v24Payload = new Uint8Array(1 + v24Title.length);
+    v24Payload[0] = 3;
+    v24Payload.set(v24Title, 1);
+    const v24Tag = buildId3v2Tag([buildId3v2Frame('TIT2', v24Payload, 4)], 4);
+    expect(parseId3Tags(v24Tag)).toEqual({ title: 'Mavi Boncuk' });
+
+    // 4. ID3v2.2 (3-char frames: TT2, TP1, PIC)
+    const makeV22Frame = (id: string, payload: Uint8Array): Uint8Array => {
+      const f = new Uint8Array(6 + payload.length);
+      for (let i = 0; i < 3; i++) f[i] = id.charCodeAt(i);
+      f[3] = (payload.length >>> 16) & 0xff;
+      f[4] = (payload.length >>> 8) & 0xff;
+      f[5] = payload.length & 0xff;
+      f.set(payload, 6);
+      return f;
+    };
+    const v22PicPayload = new Uint8Array([0, 0x50, 0x4e, 0x47, 3, 0, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const v22Tag = buildId3v2Tag(
+      [
+        makeV22Frame('TT2', new Uint8Array([0, ...new TextEncoder().encode('Retro Song')])),
+        makeV22Frame('TP1', new Uint8Array([0, ...new TextEncoder().encode('Classic Singer')])),
+        makeV22Frame('PIC', v22PicPayload),
+      ],
+      2
+    );
+    const parsedV22 = parseId3Tags(v22Tag);
+    expect(parsedV22.title).toBe('Retro Song');
+    expect(parsedV22.artist).toBe('Classic Singer');
+    expect(parsedV22.artworkDataUrl?.startsWith('data:image/png;base64,')).toBe(true);
+
+    // 5. ID3v1 fallback (standalone and filling missing album alongside ID3v2)
+    const audioBody = new Uint8Array(256).fill(0xaa);
+    const v1Trailer = buildId3v1Trailer('Adana Merkez', 'Firat Boru', 'Single');
+    const mp3WithOnlyV1 = new Uint8Array(audioBody.length + v1Trailer.length);
+    mp3WithOnlyV1.set(audioBody, 0);
+    mp3WithOnlyV1.set(v1Trailer, audioBody.length);
+    expect(parseId3Tags(mp3WithOnlyV1)).toEqual({
+      title: 'Adana Merkez',
+      artist: 'Firat Boru',
+      album: 'Single',
+    });
+
+    // 6. Non-ID3 formats (WAV, OGG, FLAC, empty, truncated) return `{}` safely
+    expect(parseId3Tags(new Uint8Array(0))).toEqual({});
+    expect(parseId3Tags(new TextEncoder().encode('RIFF\x24\x00\x00\x00WAVEfmt '))).toEqual({});
+    expect(parseId3Tags(new TextEncoder().encode('OggS\x00\x02\x00\x00'))).toEqual({});
+    expect(parseId3Tags(new TextEncoder().encode('fLaC\x00\x00\x00\x22'))).toEqual({});
+    expect(parseId3Tags(new Uint8Array([0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0, 99]))).toEqual({});
+  });
+
+  it('computes deterministic local-<12hex> song IDs via SHA-256 and FNV-1a fallback', async () => {
+    const bytesA = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    const bytesB = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 9]);
+
+    const idA1 = await computeLocalAudioSongId(bytesA);
+    const idA2 = await computeLocalAudioSongId(bytesA);
+    const idB = await computeLocalAudioSongId(bytesB);
+
+    expect(idA1).toMatch(/^local-[0-9a-f]{12}$/);
+    expect(idA1).toBe(idA2);
+    expect(idB).not.toBe(idA1);
+
+    // Exercise pure-JS FNV-1a fallback when crypto.subtle is unavailable
+    const cryptoDesc = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    Object.defineProperty(globalThis, 'crypto', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const fallbackA1 = await computeLocalAudioSongId(bytesA);
+      const fallbackA2 = await computeLocalAudioSongId(bytesA);
+      const fallbackB = await computeLocalAudioSongId(bytesB);
+      expect(fallbackA1).toMatch(/^local-[0-9a-f]{12}$/);
+      expect(fallbackA1).toBe(fallbackA2);
+      expect(fallbackB).not.toBe(fallbackA1);
+    } finally {
+      if (cryptoDesc) {
+        Object.defineProperty(globalThis, 'crypto', cryptoDesc);
+      }
+    }
+  });
+
+  it('validates supported local audio files by MIME type and extension', () => {
+    const makeFile = (name: string, type: string): File => new File([new Uint8Array([1, 2, 3])], name, { type });
+
+    expect(isSupportedLocalAudioFile(makeFile('song.mp3', 'audio/mpeg'))).toBe(true);
+    expect(isSupportedLocalAudioFile(makeFile('track.wav', 'audio/wav'))).toBe(true);
+    expect(isSupportedLocalAudioFile(makeFile('lossless.flac', ''))).toBe(true);
+    expect(isSupportedLocalAudioFile(makeFile('voice.M4A', ''))).toBe(true);
+    expect(isSupportedLocalAudioFile(makeFile('clip.ogg', ''))).toBe(true);
+    expect(isSupportedLocalAudioFile(makeFile('clip.aac', ''))).toBe(true);
+    expect(isSupportedLocalAudioFile(makeFile('clip.opus', ''))).toBe(true);
+    expect(isSupportedLocalAudioFile(makeFile('clip.webm', ''))).toBe(true);
+    expect(isSupportedLocalAudioFile(makeFile('noext', 'audio/mp4'))).toBe(true);
+
+    expect(isSupportedLocalAudioFile(makeFile('notes.txt', 'text/plain'))).toBe(false);
+    expect(isSupportedLocalAudioFile(makeFile('cover.png', 'image/png'))).toBe(false);
+    expect(isSupportedLocalAudioFile(makeFile('lyrics.lrc', ''))).toBe(false);
+  });
+
+  it('decodes stereo and mono local audio files via AudioContext and surfaces friendly errors', async () => {
+    const globalWithAudio = globalThis as unknown as { AudioContext?: unknown };
+    const originalAudioContext = globalWithAudio.AudioContext;
+    let closeCalls = 0;
+
+    try {
+      // Mono decode -> duplicates channel 0 into both left and right
+      globalWithAudio.AudioContext = class MockMonoAudioContext {
+        async decodeAudioData(): Promise<AudioBuffer> {
+          const ch0 = new Float32Array([0.1, 0.25, -0.5, 0.75]);
+          return {
+            sampleRate: 44100,
+            length: ch0.length,
+            duration: ch0.length / 44100,
+            numberOfChannels: 1,
+            getChannelData: () => ch0,
+          } as unknown as AudioBuffer;
+        }
+        async close(): Promise<void> {
+          closeCalls += 1;
+        }
+      };
+
+      const v1Trailer = buildId3v1Trailer('Mono Test', 'Singer', 'Album');
+      const monoFile = new File([v1Trailer], 'mono_test.mp3', { type: 'audio/mpeg' });
+      const decoded = await decodeLocalAudioFile(monoFile);
+
+      expect(decoded.songId).toMatch(/^local-[0-9a-f]{12}$/);
+      expect(decoded.fileName).toBe('mono_test.mp3');
+      expect(decoded.sampleRate).toBe(44100);
+      expect(decoded.left).toEqual(new Float32Array([0.1, 0.25, -0.5, 0.75]));
+      expect(decoded.right).toEqual(new Float32Array([0.1, 0.25, -0.5, 0.75]));
+      expect(decoded.id3).toEqual({ title: 'Mono Test', artist: 'Singer', album: 'Album' });
+      expect(closeCalls).toBe(1);
+
+      // Decode failure -> friendly consumer message (no raw DOMException wording)
+      globalWithAudio.AudioContext = class MockFailAudioContext {
+        async decodeAudioData(): Promise<AudioBuffer> {
+          throw new Error('EncodingError: Unable to decode audio data');
+        }
+        async close(): Promise<void> {
+          closeCalls += 1;
+        }
+      };
+      const badFile = new File([new Uint8Array([0, 1, 2, 3])], 'corrupt.mp3', { type: 'audio/mpeg' });
+      await expect(decodeLocalAudioFile(badFile)).rejects.toThrow(
+        "Couldn't decode this audio file. Try a standard MP3, WAV, M4A, OGG, or FLAC file."
+      );
+      expect(closeCalls).toBe(2);
+
+      // Empty file -> friendly consumer message
+      const emptyFile = new File([], 'empty.mp3', { type: 'audio/mpeg' });
+      await expect(decodeLocalAudioFile(emptyFile)).rejects.toThrow(/empty/i);
+    } finally {
+      if (originalAudioContext === undefined) {
+        delete globalWithAudio.AudioContext;
+      } else {
+        globalWithAudio.AudioContext = originalAudioContext;
+      }
+    }
+  });
+
+  it('slices short and long stereo buffers with zero tail loss and COLA-exact OverlapAddStitcher round-trip', () => {
+    const sr = 1000;
+    const chunkSec = 8.0;
+    const overlapSec = 1.5;
+
+    // Test short (< 8s), just-over-chunk (8.5s), exact boundary (9.5s), mid-tail (15.0s), and multi-chunk (20.3s)
+    for (const totalSec of [4.2, 8.0, 8.5, 9.5, 15.0, 20.3]) {
+      const totalSamples = Math.round(totalSec * sr);
+      const left = new Float32Array(totalSamples);
+      const right = new Float32Array(totalSamples);
+      for (let i = 0; i < totalSamples; i++) {
+        left[i] = 0.6 * Math.sin((2 * Math.PI * 17 * i) / sr) + 0.25;
+        right[i] = -0.5 * Math.cos((2 * Math.PI * 23 * i) / sr) - 0.15;
+      }
+
+      const chunks = sliceStereoBufferToChunks(left, right, sr, chunkSec, overlapSec);
+      expect(chunks.length).toBeGreaterThanOrEqual(1);
+      if (totalSec <= chunkSec) {
+        expect(chunks).toHaveLength(1);
+      }
+
+      const stitcher = new OverlapAddStitcher(sr, overlapSec, Math.ceil(totalSec) + 2);
+      for (let c = 0; c < chunks.length; c++) {
+        const ch = chunks[c];
+        if (!ch) continue;
+        expect(ch.index).toBe(c);
+        const sep: SeparatedChunk = {
+          index: ch.index,
+          startSec: ch.startSec,
+          durationSec: ch.durationSec,
+          sampleRate: ch.sampleRate,
+          instrumentalLeft: ch.left,
+          instrumentalRight: ch.right,
+          vocalLeft: ch.left,
+          vocalRight: ch.right,
+          vocalMono16k: new Float32Array(0),
+          modelId: 'mdx-voc-ft-webgpu',
+          inferenceMs: 0,
+        };
+        stitcher.appendChunk(sep, c === chunks.length - 1);
+      }
+
+      expect(stitcher.getStitchedLength()).toBe(totalSamples);
+      const out = stitcher.sliceRange(0, totalSamples);
+      let maxErr = 0;
+      for (let i = 0; i < totalSamples; i++) {
+        maxErr = Math.max(
+          maxErr,
+          Math.abs((out.instrumentalLeft[i] ?? 0) - (left[i] ?? 0)),
+          Math.abs((out.instrumentalRight[i] ?? 0) - (right[i] ?? 0))
+        );
+      }
+      expect(maxErr).toBeLessThan(1e-5);
+    }
   });
 });

@@ -77,6 +77,15 @@ export {
 export { SongOpfsCache, buildCacheKey } from './opfsCache';
 export type { CachedSongData, CachedSongSaveInput } from './opfsCache';
 
+export {
+  computeLocalAudioSongId,
+  decodeLocalAudioFile,
+  isSupportedLocalAudioFile,
+  parseId3Tags,
+  sliceStereoBufferToChunks,
+} from './localAudioFile';
+export type { DecodedLocalAudio, ParsedAudioTags } from './localAudioFile';
+
 export { KaraokePlaybackEngine } from './playbackEngine';
 export type {
   PlaybackMonitorMode,
