@@ -157,6 +157,7 @@ export class LyricsOverlayController {
   private readonly container: HTMLElement;
   private readonly onSeekToTime?: (sec: number) => void;
   private readonly onProvideLyrics?: () => void;
+  private readonly onOpenSavedSongs?: () => void;
   private baseTrack: LyricsTrack | null = null;
   private effectiveTrack: LyricsTrack | null = null;
   private userOffsetMs = 0;
@@ -192,11 +193,13 @@ export class LyricsOverlayController {
     options?: {
       readonly onSeekToTime?: (sec: number) => void;
       readonly onProvideLyrics?: () => void;
+      readonly onOpenSavedSongs?: () => void;
     },
   ) {
     this.container = container;
     this.onSeekToTime = options?.onSeekToTime;
     this.onProvideLyrics = options?.onProvideLyrics;
+    this.onOpenSavedSongs = options?.onOpenSavedSongs;
     this.renderEmpty();
   }
 
@@ -724,10 +727,16 @@ export class LyricsOverlayController {
 
     const cacheHintHtml =
       this.cachedSongCount > 0
-        ? `<div data-testid="welcome-cache-hint" class="mt-4 inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-violet-500/15 border border-violet-400/35 text-xs font-medium text-violet-200">
-             <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
+        ? `<button
+             type="button"
+             data-testid="welcome-cache-hint"
+             data-action="open-cache"
+             class="mt-4 inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 hover:border-violet-300/60 text-xs font-medium text-violet-200 hover:text-white focus:outline-none focus:ring-2 focus:ring-violet-400/60 transition cursor-pointer"
+           >
+             <span class="w-2 h-2 rounded-full bg-emerald-400 shrink-0"></span>
              <span>${this.cachedSongCount} ${this.cachedSongCount === 1 ? 'song' : 'songs'} saved locally for instant replay</span>
-           </div>`
+             <span aria-hidden="true" class="text-violet-300/90">→</span>
+           </button>`
         : '';
 
     this.container.innerHTML = `
@@ -741,6 +750,8 @@ export class LyricsOverlayController {
         ${cacheHintHtml}
       </div>
     `;
+    const cacheBtn = this.container.querySelector<HTMLButtonElement>('[data-testid="welcome-cache-hint"]');
+    cacheBtn?.addEventListener('click', () => this.onOpenSavedSongs?.());
   }
 
   private clearSyncedRefs(): void {

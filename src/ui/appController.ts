@@ -140,6 +140,10 @@ export class KaraokeAppController {
         this.setSettingsOpen(false);
         this.modals.openLyricsModal(this.activeLyricsPlain);
       },
+      onOpenSavedSongs: () => {
+        this.setSettingsOpen(false);
+        void this.refreshCacheUi(true);
+      },
     });
     this.micSession = new MicSessionController(
       this.refs,
