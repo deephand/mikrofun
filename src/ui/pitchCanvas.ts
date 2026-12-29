@@ -1,11 +1,12 @@
 /**
- * 60 fps DPR-scaled Canvas 2D scrolling SingStar/UltraStar pitch stage.
+ * 60 fps DPR-scaled Canvas 2D Aurora Melody Horizon pitch stage.
  *
- * Playhead sits at `25% X` with a `3.8 s` lookahead window and a smoothly
- * auto-panning phrase Y-axis. Delegates Canvas 2D primitives to `pitchCanvasDraw.ts`.
+ * Playhead sits at `25% X` with a `3.8 s` lookahead window, smoothly auto-panning
+ * phrase Y-axis, reactive mic-energy aura, zero-GC 24-particle stardust pool, and
+ * 1.8 s tapered comet voice trail. Delegates drawing primitives to `pitchCanvasDraw.ts`.
  */
 
-import type { FrameScoreResult, MicPitchSample, NoteBar } from '../types/karaoke';
+import type { FrameScoreResult, MicPitchSample, NoteBar, ScoreGrade } from '../types/karaoke';
 import { gradeHexColor } from './formatters';
 import {
   drawFloatingPopups,
@@ -13,10 +14,12 @@ import {
   drawPlayheadBeam,
   drawSingerTrail,
   drawStaffGrid,
+  drawStardustSparks,
   midiToCanvasY,
   type BarHitProgress,
   type FloatingPopup,
   type PitchDrawViewport,
+  type StardustParticle,
   type TrailPoint,
 } from './pitchCanvasDraw';
 
@@ -24,9 +27,12 @@ const PLAYHEAD_RATIO = 0.25;
 const LOOKAHEAD_SEC = 3.8;
 const VERTICAL_SPAN_SEMITONES = 18;
 const DEFAULT_CENTER_MIDI = 60;
-const TRAIL_MAX_AGE_SEC = 2.0;
-const POPUP_LIFETIME_MS = 950;
-const POPUP_MIN_GAP_MS = 380;
+const TRAIL_MAX_AGE_SEC = 1.8;
+const POPUP_LIFETIME_MS = 900;
+const POPUP_MIN_GAP_MS = 420;
+const MAX_STARDUST_PARTICLES = 24;
+const SPARK_SPAWN_MIN_GAP_MS = 52;
+const SPARK_COLORS: readonly string[] = ['#fde68a', '#6ee7b7', '#ffffff', '#bae6fd'];
 
 /** High-DPI Canvas 2D controller for scrolling karaoke pitch bars and live singer feedback. */
 export class PitchStageCanvas {
@@ -35,7 +41,7 @@ export class PitchStageCanvas {
   private readonly resizeObserver: ResizeObserver | null;
 
   private cssWidth = 960;
-  private cssHeight = 220;
+  private cssHeight = 118;
   private dpr = 1;
 
   private bars: readonly NoteBar[] = [];
@@ -46,6 +52,15 @@ export class PitchStageCanvas {
   private readonly trail: TrailPoint[] = [];
   private readonly popups: FloatingPopup[] = [];
   private readonly barHits = new Map<number, BarHitProgress>();
+  private readonly sparks: StardustParticle[] = createSparkPool(MAX_STARDUST_PARTICLES);
+  private sparkCursor = 0;
+  private sparkSeed = 1337;
+  private lastSparkAtMs = 0;
+  private lastRenderNowMs = 0;
+
+  private liveEnergy = 0;
+  private liveGrade: ScoreGrade = 'inactive';
+  private liveGradeUntilMs = 0;
   private lastPopupAtMs = 0;
   private lastPopupBarId: number | null = null;
   private recentSignedErrors: number[] = [];
@@ -81,21 +96,39 @@ export class PitchStageCanvas {
     if (options.transposeSemitones !== undefined) this.transposeSemitones = options.transposeSemitones;
   }
 
-  /** Clear live trail, bar hit fills, and floating popups (e.g. on seek or track switch). */
+  /** Clear live trail, stardust sparks, bar hit fills, and floating popups (e.g. on seek or track switch). */
   public clearLiveState(): void {
     this.trail.length = 0;
     this.popups.length = 0;
     this.barHits.clear();
+    for (const p of this.sparks) {
+      p.active = false;
+    }
+    this.liveEnergy = 0;
+    this.liveGrade = 'inactive';
+    this.liveGradeUntilMs = 0;
     this.lastPopupBarId = null;
     this.recentSignedErrors = [];
   }
 
   /** Record one scored live (or simulated) singer pitch sample onto the stage canvas. */
   public recordSingerFrame(sample: MicPitchSample, result: FrameScoreResult): void {
+    const now = performance.now();
     const activeBar =
       result.activeNoteId !== null
         ? (this.bars.find((b) => b.id === result.activeNoteId) ?? null)
         : null;
+
+    // Smoothly track mic RMS energy (`[0, 1]`) with a perceptual curve for the reactive playhead aura
+    const normalizedRms = sample.voiced
+      ? Math.max(0, Math.min(1, Math.pow(Math.max(0, sample.rms) * 5.5, 0.55)))
+      : 0;
+    this.liveEnergy = Math.max(this.liveEnergy * 0.72, normalizedRms);
+
+    if (result.grade !== 'inactive') {
+      this.liveGrade = result.grade;
+      this.liveGradeUntilMs = now + 260;
+    }
 
     if (activeBar && result.grade !== 'inactive') {
       const progress = this.barHits.get(activeBar.id) ?? { hits: 0, total: 0, lastHitSec: 0 };
@@ -117,7 +150,11 @@ export class PitchStageCanvas {
 
     if (displayMidi !== null) {
       this.trail.push({ timeSec: sample.songTimeSec, displayMidi, grade: result.grade });
-      if (this.trail.length > 260) this.trail.splice(0, this.trail.length - 260);
+      if (this.trail.length > 240) this.trail.splice(0, this.trail.length - 240);
+
+      if (result.grade === 'perfect' || result.grade === 'good') {
+        this.maybeSpawnStardust(now, displayMidi, result.grade);
+      }
     }
 
     this.maybeSpawnPopup(result, displayMidi);
@@ -128,11 +165,29 @@ export class PitchStageCanvas {
     const ctx = this.ctx;
     if (!ctx || this.cssWidth <= 0 || this.cssHeight <= 0) return;
 
+    const now = performance.now();
+    const dtSec = this.lastRenderNowMs > 0 ? Math.min(0.05, Math.max(0.004, (now - this.lastRenderNowMs) / 1000)) : 0.016;
+    this.lastRenderNowMs = now;
+
     this.updateSmoothCenterMidi(songTimeSec);
-    this.pruneExpired(songTimeSec);
+    this.pruneExpired(songTimeSec, now);
+    this.stepSparks(dtSec);
+
+    // Gently breathe down mic aura energy when silent
+    this.liveEnergy *= Math.pow(0.06, dtSec);
+    if (this.liveEnergy < 0.005) this.liveEnergy = 0;
+    if (now > this.liveGradeUntilMs) {
+      this.liveGrade = 'inactive';
+    }
 
     const playheadX = this.cssWidth * PLAYHEAD_RATIO;
     const pxPerSec = (this.cssWidth * (1 - PLAYHEAD_RATIO)) / LOOKAHEAD_SEC;
+    const latest = this.trail[this.trail.length - 1];
+    const liveCursorY =
+      latest && Math.abs(songTimeSec - latest.timeSec) <= 0.22
+        ? midiToCanvasY(latest.displayMidi, this.centerMidi, this.cssHeight, VERTICAL_SPAN_SEMITONES)
+        : null;
+
     const viewport: PitchDrawViewport = {
       width: this.cssWidth,
       height: this.cssHeight,
@@ -144,6 +199,9 @@ export class PitchStageCanvas {
       songTimeSec,
       windowStartSec: songTimeSec - playheadX / pxPerSec,
       windowEndSec: songTimeSec + LOOKAHEAD_SEC + 0.25,
+      liveEnergy: this.liveEnergy,
+      liveGrade: this.liveGrade,
+      liveCursorY,
     };
 
     ctx.save();
@@ -153,6 +211,7 @@ export class PitchStageCanvas {
     drawStaffGrid(ctx, viewport);
     drawPlayheadBeam(ctx, viewport);
     drawNoteBars(ctx, viewport, this.bars, this.barHits);
+    drawStardustSparks(ctx, this.sparks);
     drawSingerTrail(ctx, viewport, this.trail, TRAIL_MAX_AGE_SEC);
     drawFloatingPopups(ctx, viewport, this.popups, POPUP_LIFETIME_MS);
 
@@ -167,7 +226,7 @@ export class PitchStageCanvas {
   private syncCanvasSize(): void {
     const rect = this.canvas.getBoundingClientRect();
     const width = Math.max(220, Math.round(rect.width || this.canvas.clientWidth || 960));
-    const height = Math.max(84, Math.round(rect.height || this.canvas.clientHeight || 96));
+    const height = Math.max(96, Math.round(rect.height || this.canvas.clientHeight || 118));
     const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
 
     this.cssWidth = width;
@@ -197,6 +256,53 @@ export class PitchStageCanvas {
     }
   }
 
+  private maybeSpawnStardust(nowMs: number, displayMidi: number, grade: ScoreGrade): void {
+    if (nowMs - this.lastSparkAtMs < SPARK_SPAWN_MIN_GAP_MS) return;
+    this.lastSparkAtMs = nowMs;
+
+    const slot = this.sparks[this.sparkCursor];
+    this.sparkCursor = (this.sparkCursor + 1) % this.sparks.length;
+    if (!slot) return;
+
+    const playheadX = this.cssWidth * PLAYHEAD_RATIO;
+    const cy = midiToCanvasY(displayMidi, this.centerMidi, this.cssHeight, VERTICAL_SPAN_SEMITONES);
+
+    const r1 = this.nextRand();
+    const r2 = this.nextRand();
+    const r3 = this.nextRand();
+    const colorIdx = grade === 'perfect' ? Math.floor(r3 * 3) : 1 + Math.floor(r3 * 3);
+
+    slot.active = true;
+    slot.x = playheadX + (r1 - 0.5) * 6;
+    slot.y = cy + (r2 - 0.5) * 8;
+    slot.vx = -(24 + r1 * 28);
+    slot.vy = -(10 + r2 * 22);
+    slot.ageSec = 0;
+    slot.maxAgeSec = 0.55 + r3 * 0.2;
+    slot.radius = 1.2 + r1 * 1.4;
+    slot.color = SPARK_COLORS[colorIdx % SPARK_COLORS.length] ?? '#fde68a';
+  }
+
+  private stepSparks(dtSec: number): void {
+    for (let i = 0; i < this.sparks.length; i++) {
+      const p = this.sparks[i];
+      if (!p || !p.active) continue;
+      p.ageSec += dtSec;
+      if (p.ageSec >= p.maxAgeSec) {
+        p.active = false;
+        continue;
+      }
+      p.x += p.vx * dtSec;
+      p.y += p.vy * dtSec;
+      p.vy *= 0.985;
+    }
+  }
+
+  private nextRand(): number {
+    this.sparkSeed = (this.sparkSeed * 1664525 + 1013904223) >>> 0;
+    return this.sparkSeed / 0xffffffff;
+  }
+
   private maybeSpawnPopup(result: FrameScoreResult, displayMidi: number | null): void {
     if (result.grade === 'inactive' || result.grade === 'miss') return;
     const now = performance.now();
@@ -211,16 +317,12 @@ export class PitchStageCanvas {
 
     let label: string | null = null;
     let color = gradeHexColor(result.grade);
-    if (result.grade === 'rap-hit') {
-      label = 'RAP';
-    } else if (result.grade === 'perfect') {
+    if (result.grade === 'perfect') {
       const vibrato = detectQuickVibrato(this.recentSignedErrors);
       label = vibrato ? 'VIBRATO' : 'PERFECT';
       if (vibrato) color = '#fde047';
     } else if (result.grade === 'good') {
       label = 'GOOD';
-    } else if (result.grade === 'ok') {
-      label = 'OK';
     }
 
     if (!label) return;
@@ -231,21 +333,38 @@ export class PitchStageCanvas {
       displayMidi !== null
         ? midiToCanvasY(displayMidi, this.centerMidi, this.cssHeight, VERTICAL_SPAN_SEMITONES)
         : this.cssHeight * 0.42;
-    const startYRatio = Math.max(0.18, Math.min(0.82, yPx / Math.max(1, this.cssHeight)));
+    const startYRatio = Math.max(0.2, Math.min(0.8, yPx / Math.max(1, this.cssHeight)));
 
     this.popups.push({ label, color, createdAtMs: now, startYRatio });
-    if (this.popups.length > 8) this.popups.shift();
+    if (this.popups.length > 6) this.popups.shift();
   }
 
-  private pruneExpired(songTimeSec: number): void {
+  private pruneExpired(songTimeSec: number, now: number): void {
     while (this.trail.length > 0 && songTimeSec - (this.trail[0]?.timeSec ?? songTimeSec) > TRAIL_MAX_AGE_SEC) {
       this.trail.shift();
     }
-    const now = performance.now();
     while (this.popups.length > 0 && now - (this.popups[0]?.createdAtMs ?? now) > POPUP_LIFETIME_MS) {
       this.popups.shift();
     }
   }
+}
+
+function createSparkPool(size: number): StardustParticle[] {
+  const pool: StardustParticle[] = [];
+  for (let i = 0; i < size; i++) {
+    pool.push({
+      active: false,
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      ageSec: 0,
+      maxAgeSec: 0.65,
+      radius: 1.6,
+      color: '#fde68a',
+    });
+  }
+  return pool;
 }
 
 function foldMidiNearAnchor(midi: number, anchorMidi: number): number {

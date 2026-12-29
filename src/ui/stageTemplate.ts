@@ -450,19 +450,15 @@ function buildStageMarkup(): string {
 
           <section
             data-testid="melody-panel"
-            class="w-full rounded-2xl stage-glass border-white/15 overflow-hidden min-w-0"
+            class="relative w-full min-w-0"
           >
-            <div class="px-3.5 py-1.5 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 text-xs">
-              <div class="flex items-center gap-2 min-w-0">
-                <span class="font-semibold text-zinc-200">Melody Ribbon</span>
-                <span data-testid="pitch-bar-count" class="px-1.5 py-0.5 rounded bg-white/10 text-xs font-mono text-zinc-300 tabular-nums">0 bars</span>
-              </div>
-              <span
-                data-testid="pitch-cue-badge"
-                class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/10 text-zinc-300 text-xs font-semibold tabular-nums"
-              >Listening</span>
+            <span
+              data-testid="pitch-cue-badge"
+              class="absolute top-1.5 right-4 z-10 pointer-events-none opacity-0 transition-opacity duration-300 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border border-white/15 bg-zinc-900/90 text-zinc-300 text-xs font-semibold tabular-nums"
+            >Listening</span>
+            <div class="melody-horizon-mask w-full overflow-hidden">
+              <canvas data-testid="pitch-canvas" class="block w-full h-[108px] sm:h-[118px]"></canvas>
             </div>
-            <canvas data-testid="pitch-canvas" class="block w-full h-[90px] sm:h-[96px]"></canvas>
           </section>
         </div>
       </div>
@@ -479,9 +475,14 @@ function buildControlsDockMarkup(): string {
         <button
           type="button"
           data-testid="play-pause-btn"
-          class="w-10 h-10 rounded-full bg-white text-zinc-950 hover:bg-violet-200 flex items-center justify-center font-bold text-sm shadow-lg transition cursor-pointer shrink-0"
+          data-play-state="idle"
+          class="w-11 h-11 rounded-full bg-white/15 hover:bg-white/25 text-zinc-300 border border-white/15 inline-flex items-center justify-center transition cursor-pointer shrink-0"
           aria-label="Play or pause karaoke"
-        >▶</button>
+        >
+          <svg class="w-4 h-4 translate-x-[1px]" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l11.02-6.86a1 1 0 0 0 0-1.7L9.52 4.29A1 1 0 0 0 8 5.14Z" />
+          </svg>
+        </button>
 
         <div class="flex-1 min-w-[160px] flex items-center gap-2.5">
           <span data-testid="current-time" class="text-xs font-mono tabular-nums text-zinc-300 w-10 text-right shrink-0">0:00</span>
@@ -504,15 +505,15 @@ function buildControlsDockMarkup(): string {
 function buildModalsMarkup(): string {
   return `
     <div data-testid="lyrics-modal" class="hidden fixed inset-0 z-50 items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-      <div class="stage-glass-strong rounded-2xl max-w-xl w-full max-h-[85vh] p-5 shadow-2xl flex flex-col gap-3 overflow-y-auto">
+      <div class="stage-glass-strong rounded-2xl max-w-xl w-full max-h-[88vh] p-5 shadow-2xl flex flex-col gap-3 overflow-y-auto">
         <div class="flex items-center justify-between shrink-0">
           <h2 class="text-base font-bold text-white">Choose or Paste Lyrics</h2>
           <button type="button" data-testid="lyrics-modal-close" class="px-2 py-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 text-xs cursor-pointer">✕</button>
         </div>
 
-        <div data-testid="lyrics-candidates-section" class="hidden space-y-2">
+        <div data-testid="lyrics-candidates-section" class="hidden space-y-2 shrink-0">
           <div class="text-xs font-bold uppercase tracking-wider text-zinc-400">Suggested Matches</div>
-          <div data-testid="lyrics-candidates-list" class="space-y-2 max-h-60 overflow-y-auto pr-1"></div>
+          <div data-testid="lyrics-candidates-list" class="space-y-2 max-h-56 overflow-y-auto pr-1"></div>
           <div class="flex items-center gap-2 pt-1">
             <div class="h-px flex-1 bg-white/10"></div>
             <span class="text-xs font-semibold text-zinc-400">Or paste lyrics manually</span>
@@ -520,10 +521,10 @@ function buildModalsMarkup(): string {
           </div>
         </div>
 
-        <p class="text-xs text-zinc-300">
+        <p class="text-xs text-zinc-300 shrink-0">
           Paste timed <code class="text-violet-300">.lrc</code> lyrics — or plain text (e.g. from a YouTube comment) to auto-sync to the vocals.
         </p>
-        <textarea data-testid="lyrics-modal-textarea" rows="7" placeholder="[00:01.00] Paste timed .lrc lyrics — or plain text to auto-sync to the vocals…" class="w-full p-3 rounded-xl bg-zinc-950/90 border border-white/15 text-xs sm:text-sm text-zinc-100 font-mono focus:outline-none focus:border-violet-400"></textarea>
+        <textarea data-testid="lyrics-modal-textarea" rows="5" placeholder="[00:01.00] Paste timed .lrc lyrics — or plain text to auto-sync to the vocals…" class="w-full min-h-[120px] p-3 rounded-xl bg-zinc-950/90 border border-white/15 text-xs sm:text-sm text-zinc-100 font-mono leading-relaxed overflow-y-auto resize-none focus:outline-none focus:border-violet-400"></textarea>
         <div class="flex justify-end gap-2 shrink-0">
           <button type="button" data-testid="lyrics-modal-apply" class="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white transition cursor-pointer">Apply Lyrics</button>
         </div>

@@ -1,9 +1,13 @@
 /**
- * Pure Canvas 2D drawing primitives for `PitchStageCanvas`.
+ * Pure Canvas 2D drawing primitives for `PitchStageCanvas` ("Aurora Melody Horizon").
  *
- * Keeps geometric rendering (staff grid, playhead beam, SingStar note bars with
- * F0 contour & diagonal rap hatching, live singer trail, and floating grade popups)
- * decoupled from canvas lifecycle and state tracking.
+ * Implements refined Apple Music Sing / Alto's Odyssey cinema-magic primitives:
+ *  1. Whisper-faint vertically-faded horizon staff lines (`0.035` alpha).
+ *  2. Liquid-glass note capsules with top specular rim, continuous silk melody thread,
+ *     and progressive left-to-right emerald-to-gold hit glow.
+ *  3. Reactive vertically-tapered light-prism playhead with breathing mic-energy aura.
+ *  4. Delicate pre-allocated 24-particle stardust motes on Perfect/Good hits.
+ *  5. Smooth quadratic-curve tapered comet voice trail + double-halo head dot.
  */
 
 import type { NoteBar, ScoreGrade } from '../types/karaoke';
@@ -28,6 +32,19 @@ export interface BarHitProgress {
   lastHitSec: number;
 }
 
+/** Pre-allocated mutable particle slot inside the zero-GC stardust pool. */
+export interface StardustParticle {
+  active: boolean;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  ageSec: number;
+  maxAgeSec: number;
+  radius: number;
+  color: string;
+}
+
 export interface PitchDrawViewport {
   readonly width: number;
   readonly height: number;
@@ -39,6 +56,12 @@ export interface PitchDrawViewport {
   readonly songTimeSec: number;
   readonly windowStartSec: number;
   readonly windowEndSec: number;
+  /** Smoothed live microphone RMS energy normalized into `[0, 1]`. */
+  readonly liveEnergy: number;
+  /** Latest active singing grade for reactive prism tinting. */
+  readonly liveGrade: ScoreGrade;
+  /** Optional Y pixel of the active singer pitch at the playhead. */
+  readonly liveCursorY: number | null;
 }
 
 /** Map a continuous MIDI note number onto canvas Y pixels inside the padded stage viewport. */
@@ -48,13 +71,13 @@ export function midiToCanvasY(
   height: number,
   verticalSpanSemitones: number,
 ): number {
-  const paddingY = Math.min(22, Math.max(10, Math.round(height * 0.14)));
-  const usableH = Math.max(40, height - paddingY * 2);
+  const paddingY = Math.min(20, Math.max(10, Math.round(height * 0.13)));
+  const usableH = Math.max(44, height - paddingY * 2);
   const normalized = (centerMidi + verticalSpanSemitones / 2 - midi) / verticalSpanSemitones;
-  return paddingY + Math.max(-0.15, Math.min(1.15, normalized)) * usableH;
+  return paddingY + Math.max(-0.14, Math.min(1.14, normalized)) * usableH;
 }
 
-/** Draw subtle horizontal pitch-lane guide lines (highlighting C octaves). */
+/** 1. Draw whisper-faint vertically-faded horizon staff lines (`~0.035` alpha). */
 export function drawStaffGrid(ctx: CanvasRenderingContext2D, vp: PitchDrawViewport): void {
   const minMidi = Math.floor(vp.centerMidi - vp.verticalSpanSemitones / 2);
   const maxMidi = Math.ceil(vp.centerMidi + vp.verticalSpanSemitones / 2);
@@ -65,7 +88,11 @@ export function drawStaffGrid(ctx: CanvasRenderingContext2D, vp: PitchDrawViewpo
     if (y < 6 || y > vp.height - 6) continue;
     const isC = ((m % 12) + 12) % 12 === 0;
     if (!isC && m % 2 !== 0) continue;
-    ctx.strokeStyle = isC ? 'rgba(255,255,255,0.11)' : 'rgba(255,255,255,0.045)';
+
+    // Soft vertical mist fade toward top and bottom edges
+    const edgeFade = Math.sin(Math.PI * Math.max(0.05, Math.min(0.95, y / Math.max(1, vp.height))));
+    const baseAlpha = isC ? 0.068 : 0.035;
+    ctx.strokeStyle = `rgba(255, 255, 255, ${(baseAlpha * edgeFade).toFixed(4)})`;
     ctx.beginPath();
     ctx.moveTo(0, y);
     ctx.lineTo(vp.width, y);
@@ -73,38 +100,73 @@ export function drawStaffGrid(ctx: CanvasRenderingContext2D, vp: PitchDrawViewpo
   }
 }
 
-/** Draw the glowing vertical playhead beam fixed at 25% X. */
+/** 3. Draw the reactive vertically-tapered light-prism playhead + breathing mic-energy aura. */
 export function drawPlayheadBeam(ctx: CanvasRenderingContext2D, vp: PitchDrawViewport): void {
-  const glow = ctx.createLinearGradient(vp.playheadX - 24, 0, vp.playheadX + 24, 0);
-  glow.addColorStop(0, 'rgba(139, 92, 246, 0)');
-  glow.addColorStop(0.5, 'rgba(167, 139, 250, 0.22)');
-  glow.addColorStop(1, 'rgba(139, 92, 246, 0)');
-  ctx.fillStyle = glow;
-  ctx.fillRect(vp.playheadX - 24, 0, 48, vp.height);
+  const tint = prismTintRgb(vp.liveGrade);
+  const energy = Math.max(0, Math.min(1, vp.liveEnergy));
+  const auraCenterY = vp.liveCursorY ?? vp.height * 0.5;
 
-  ctx.strokeStyle = 'rgba(244, 244, 245, 0.72)';
-  ctx.lineWidth = 1.75;
+  // Breathing radial aura reacting to live mic RMS volume & accuracy tint
+  const auraRadius = 26 + energy * 32;
+  const auraAlpha = 0.1 + energy * 0.24;
+  const aura = ctx.createRadialGradient(
+    vp.playheadX,
+    auraCenterY,
+    2,
+    vp.playheadX,
+    auraCenterY,
+    auraRadius,
+  );
+  aura.addColorStop(0, `rgba(${tint}, ${auraAlpha.toFixed(3)})`);
+  aura.addColorStop(0.55, `rgba(${tint}, ${(auraAlpha * 0.32).toFixed(3)})`);
+  aura.addColorStop(1, `rgba(${tint}, 0)`);
+  ctx.fillStyle = aura;
   ctx.beginPath();
-  ctx.moveTo(vp.playheadX, 10);
-  ctx.lineTo(vp.playheadX, vp.height - 10);
+  ctx.arc(vp.playheadX, auraCenterY, auraRadius, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Wide soft prism ribbon tapering smoothly to 0 at top & bottom
+  const ribbonW = 16 + energy * 10;
+  const hGlow = ctx.createLinearGradient(vp.playheadX - ribbonW, 0, vp.playheadX + ribbonW, 0);
+  hGlow.addColorStop(0, `rgba(${tint}, 0)`);
+  hGlow.addColorStop(0.5, `rgba(${tint}, ${(0.12 + energy * 0.12).toFixed(3)})`);
+  hGlow.addColorStop(1, `rgba(${tint}, 0)`);
+  ctx.fillStyle = hGlow;
+  ctx.fillRect(vp.playheadX - ribbonW, 4, ribbonW * 2, vp.height - 8);
+
+  // Vertically tapered luminous core filament
+  const vCore = ctx.createLinearGradient(0, 4, 0, vp.height - 4);
+  vCore.addColorStop(0, `rgba(${tint}, 0)`);
+  vCore.addColorStop(0.2, `rgba(255, 255, 255, ${(0.45 + energy * 0.25).toFixed(3)})`);
+  vCore.addColorStop(0.5, `rgba(255, 255, 255, ${(0.75 + energy * 0.22).toFixed(3)})`);
+  vCore.addColorStop(0.8, `rgba(255, 255, 255, ${(0.45 + energy * 0.25).toFixed(3)})`);
+  vCore.addColorStop(1, `rgba(${tint}, 0)`);
+  ctx.strokeStyle = vCore;
+  ctx.lineWidth = 1.6 + energy * 0.6;
+  ctx.beginPath();
+  ctx.moveTo(vp.playheadX, 4);
+  ctx.lineTo(vp.playheadX, vp.height - 4);
   ctx.stroke();
 }
 
-/** Render visible SingStar note bars, hatched rap bars, F0 contour ribbons, and live hit fills. */
+/** 2. Render silk phrase thread + liquid-glass note capsules with specular top rim & emerald-to-gold hit glow. */
 export function drawNoteBars(
   ctx: CanvasRenderingContext2D,
   vp: PitchDrawViewport,
   bars: readonly NoteBar[],
   barHits: ReadonlyMap<number, BarHitProgress>,
 ): void {
-  const barHeight = Math.max(13, Math.min(20, (vp.height / vp.verticalSpanSemitones) * 1.45));
+  const barHeight = Math.max(14, Math.min(21, (vp.height / vp.verticalSpanSemitones) * 1.48));
+
+  // Subtle continuous silk melody thread linking consecutive melodic notes in a phrase
+  drawSilkMelodyThread(ctx, vp, bars);
 
   for (const bar of bars) {
     if (bar.endSec < vp.windowStartSec) continue;
     if (bar.startSec > vp.windowEndSec) break;
 
     const x = vp.playheadX + (bar.startSec - vp.songTimeSec) * vp.pxPerSec;
-    const width = Math.max(8, (bar.endSec - bar.startSec) * vp.pxPerSec);
+    const width = Math.max(10, (bar.endSec - bar.startSec) * vp.pxPerSec);
     const yCenter = midiToCanvasY(
       bar.midi + vp.transposeSemitones,
       vp.centerMidi,
@@ -112,45 +174,61 @@ export function drawNoteBars(
       vp.verticalSpanSemitones,
     );
     const yTop = yCenter - barHeight / 2;
+    const radius = barHeight / 2;
     const isCurrent = vp.songTimeSec >= bar.startSec && vp.songTimeSec <= bar.endSec;
 
     const hitProgress = barHits.get(bar.id);
     const hitRatio = hitProgress && hitProgress.total > 0 ? hitProgress.hits / hitProgress.total : 0;
 
     ctx.save();
-    drawRoundedRectPath(ctx, x, yTop, width, barHeight, barHeight / 2);
+    drawRoundedRectPath(ctx, x, yTop, width, barHeight, radius);
 
     if (bar.isRap) {
-      ctx.fillStyle = isCurrent ? 'rgba(192, 132, 252, 0.42)' : 'rgba(168, 85, 247, 0.24)';
+      ctx.fillStyle = isCurrent ? 'rgba(192, 132, 252, 0.34)' : 'rgba(168, 85, 247, 0.18)';
       ctx.fill();
       ctx.clip();
-      drawDiagonalHatch(ctx, x, yTop, width, barHeight, 'rgba(233, 213, 255, 0.38)');
+      drawDiagonalHatch(ctx, x, yTop, width, barHeight, 'rgba(233, 213, 255, 0.28)');
     } else {
-      const grad = ctx.createLinearGradient(x, yTop, x + width, yTop + barHeight);
-      grad.addColorStop(0, isCurrent ? 'rgba(56, 189, 248, 0.48)' : 'rgba(139, 92, 246, 0.34)');
-      grad.addColorStop(1, isCurrent ? 'rgba(167, 139, 250, 0.48)' : 'rgba(56, 189, 248, 0.28)');
-      ctx.fillStyle = grad;
+      // Frosted liquid-glass body gradient
+      const glassGrad = ctx.createLinearGradient(x, yTop, x, yTop + barHeight);
+      if (isCurrent) {
+        glassGrad.addColorStop(0, 'rgba(186, 230, 253, 0.36)');
+        glassGrad.addColorStop(0.5, 'rgba(125, 211, 252, 0.28)');
+        glassGrad.addColorStop(1, 'rgba(139, 92, 246, 0.26)');
+      } else {
+        glassGrad.addColorStop(0, 'rgba(255, 255, 255, 0.16)');
+        glassGrad.addColorStop(0.45, 'rgba(139, 92, 246, 0.22)');
+        glassGrad.addColorStop(1, 'rgba(56, 189, 248, 0.18)');
+      }
+      ctx.fillStyle = glassGrad;
       ctx.fill();
       ctx.clip();
     }
 
-    if (hitRatio > 0.05 && vp.songTimeSec > bar.startSec) {
+    // Progressive left-to-right emerald-to-gold liquid hit glow
+    if (hitRatio > 0.04 && vp.songTimeSec > bar.startSec) {
       const fillW = Math.min(width, Math.max(0, vp.playheadX - x));
       if (fillW > 1) {
         const fillGrad = ctx.createLinearGradient(x, yTop, x + fillW, yTop);
-        fillGrad.addColorStop(0, bar.isRap ? 'rgba(216, 180, 254, 0.85)' : 'rgba(52, 211, 153, 0.85)');
-        fillGrad.addColorStop(1, 'rgba(250, 204, 21, 0.92)');
-        ctx.globalAlpha = Math.min(0.95, 0.35 + hitRatio * 0.65);
+        fillGrad.addColorStop(0, bar.isRap ? 'rgba(192, 132, 252, 0.78)' : 'rgba(16, 185, 129, 0.82)');
+        fillGrad.addColorStop(0.62, bar.isRap ? 'rgba(216, 180, 254, 0.88)' : 'rgba(52, 211, 153, 0.90)');
+        fillGrad.addColorStop(1, 'rgba(251, 191, 36, 0.95)');
+        ctx.globalAlpha = Math.min(0.96, 0.38 + hitRatio * 0.62);
         ctx.fillStyle = fillGrad;
         ctx.fillRect(x, yTop, fillW, barHeight);
         ctx.globalAlpha = 1;
       }
     }
 
+    // Smooth silk F0 pitch curve threading through the glass capsule
     if (!bar.isRap && bar.contour && bar.contour.length >= 2) {
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.42)';
-      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = isCurrent ? 'rgba(255, 255, 255, 0.72)' : 'rgba(255, 255, 255, 0.42)';
+      ctx.lineWidth = isCurrent ? 1.7 : 1.3;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
       ctx.beginPath();
+      let prevX = 0;
+      let prevY = 0;
       for (let i = 0; i < bar.contour.length; i++) {
         const pt = bar.contour[i];
         if (!pt) continue;
@@ -161,34 +239,84 @@ export function drawNoteBars(
           vp.height,
           vp.verticalSpanSemitones,
         );
-        if (i === 0) ctx.moveTo(cx, cy);
-        else ctx.lineTo(cx, cy);
+        if (i === 0) {
+          ctx.moveTo(cx, cy);
+        } else {
+          const midX = (prevX + cx) * 0.5;
+          const midY = (prevY + cy) * 0.5;
+          ctx.quadraticCurveTo(prevX, prevY, midX, midY);
+        }
+        prevX = cx;
+        prevY = cy;
       }
+      ctx.lineTo(prevX, prevY);
+      ctx.stroke();
+    }
+
+    // Delicate top specular highlight rim inside the glass capsule
+    if (!bar.isRap && width > 14) {
+      ctx.strokeStyle = isCurrent ? 'rgba(255, 255, 255, 0.44)' : 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x + radius * 0.65, yTop + 1.25);
+      ctx.lineTo(x + width - radius * 0.65, yTop + 1.25);
       ctx.stroke();
     }
     ctx.restore();
 
-    drawRoundedRectPath(ctx, x, yTop, width, barHeight, barHeight / 2);
-    ctx.lineWidth = isCurrent ? 1.8 : 1;
+    // Crisp outer glass edge
+    drawRoundedRectPath(ctx, x, yTop, width, barHeight, radius);
+    ctx.lineWidth = isCurrent ? 1.5 : 1;
     ctx.strokeStyle = bar.isRap
       ? isCurrent
-        ? 'rgba(233, 213, 255, 0.95)'
-        : 'rgba(192, 132, 252, 0.55)'
+        ? 'rgba(233, 213, 255, 0.85)'
+        : 'rgba(192, 132, 252, 0.36)'
       : isCurrent
-        ? 'rgba(125, 211, 252, 0.95)'
-        : 'rgba(255, 255, 255, 0.28)';
+        ? 'rgba(165, 243, 252, 0.88)'
+        : 'rgba(255, 255, 255, 0.20)';
     ctx.stroke();
 
-    if (!bar.isRap && width >= 44 && bar.noteName) {
-      ctx.fillStyle = 'rgba(248, 250, 252, 0.82)';
+    if (!bar.isRap && width >= 48 && bar.noteName) {
+      ctx.fillStyle = 'rgba(248, 250, 252, 0.78)';
       ctx.font = '600 10px Inter, system-ui, sans-serif';
       ctx.textBaseline = 'middle';
-      ctx.fillText(bar.noteName, x + 8, yCenter + 0.5);
+      ctx.fillText(bar.noteName, x + 9, yCenter + 0.5);
     }
   }
 }
 
-/** Render the fading live singer pitch ribbon trail and glowing playhead cursor dot. */
+/** 4. Render delicate glowing stardust motes drifting smoothly leftward & upward from playhead hits. */
+export function drawStardustSparks(
+  ctx: CanvasRenderingContext2D,
+  sparks: readonly StardustParticle[],
+): void {
+  for (let i = 0; i < sparks.length; i++) {
+    const p = sparks[i];
+    if (!p || !p.active) continue;
+    const progress = p.ageSec / Math.max(0.05, p.maxAgeSec);
+    if (progress >= 1) continue;
+
+    const fade = progress < 0.16 ? progress / 0.16 : Math.pow(1 - (progress - 0.16) / 0.84, 1.5);
+    const alpha = Math.max(0, Math.min(0.9, fade * 0.85));
+    const r = p.radius * (1 - progress * 0.3);
+
+    ctx.save();
+    ctx.globalAlpha = alpha * 0.38;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r * 2.4, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+/** 5. Render smooth quadratic-curve tapered comet voice trail + luminous double-halo head dot. */
 export function drawSingerTrail(
   ctx: CanvasRenderingContext2D,
   vp: PitchDrawViewport,
@@ -197,56 +325,99 @@ export function drawSingerTrail(
 ): void {
   if (trail.length === 0) return;
 
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
   for (let i = 1; i < trail.length; i++) {
     const prev = trail[i - 1];
     const curr = trail[i];
     if (!prev || !curr || curr.timeSec - prev.timeSec > 0.14) continue;
 
-    const alpha = Math.max(0, Math.min(1, 1 - (vp.songTimeSec - curr.timeSec) / trailMaxAgeSec));
-    if (alpha <= 0.02) continue;
+    const ageRatio = (vp.songTimeSec - curr.timeSec) / trailMaxAgeSec;
+    const life = Math.max(0, Math.min(1, 1 - ageRatio));
+    if (life <= 0.02) continue;
 
-    ctx.save();
-    ctx.globalAlpha = alpha * 0.9;
-    ctx.strokeStyle = gradeHexColor(curr.grade);
-    ctx.lineWidth = 3.5;
-    ctx.lineCap = 'round';
+    const x0 = vp.playheadX + (prev.timeSec - vp.songTimeSec) * vp.pxPerSec;
+    const y0 = midiToCanvasY(prev.displayMidi, vp.centerMidi, vp.height, vp.verticalSpanSemitones);
+    const x1 = vp.playheadX + (curr.timeSec - vp.songTimeSec) * vp.pxPerSec;
+    const y1 = midiToCanvasY(curr.displayMidi, vp.centerMidi, vp.height, vp.verticalSpanSemitones);
+
+    const next = trail[i + 1];
+    let endX = x1;
+    let endY = y1;
+    if (next && next.timeSec - curr.timeSec <= 0.14) {
+      const x2 = vp.playheadX + (next.timeSec - vp.songTimeSec) * vp.pxPerSec;
+      const y2 = midiToCanvasY(next.displayMidi, vp.centerMidi, vp.height, vp.verticalSpanSemitones);
+      endX = (x1 + x2) * 0.5;
+      endY = (y1 + y2) * 0.5;
+    }
+
+    const startX = i > 1 && trail[i - 2] && prev.timeSec - (trail[i - 2]?.timeSec ?? 0) <= 0.14
+      ? (x0 + x1) * 0.5
+      : x0;
+    const startY = i > 1 && trail[i - 2] && prev.timeSec - (trail[i - 2]?.timeSec ?? 0) <= 0.14
+      ? (y0 + y1) * 0.5
+      : y0;
+
+    const color = gradeHexColor(curr.grade);
+    const widthCore = 0.6 + Math.pow(life, 1.35) * 3.8;
+
+    // Soft outer comet bloom
+    ctx.globalAlpha = life * life * 0.28;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = widthCore * 2.3;
     ctx.beginPath();
-    ctx.moveTo(
-      vp.playheadX + (prev.timeSec - vp.songTimeSec) * vp.pxPerSec,
-      midiToCanvasY(prev.displayMidi, vp.centerMidi, vp.height, vp.verticalSpanSemitones),
-    );
-    ctx.lineTo(
-      vp.playheadX + (curr.timeSec - vp.songTimeSec) * vp.pxPerSec,
-      midiToCanvasY(curr.displayMidi, vp.centerMidi, vp.height, vp.verticalSpanSemitones),
-    );
+    ctx.moveTo(startX, startY);
+    ctx.quadraticCurveTo(x1, y1, endX, endY);
     ctx.stroke();
-    ctx.restore();
-  }
 
+    // Crisp luminous inner comet filament
+    ctx.globalAlpha = Math.pow(life, 1.15) * 0.94;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = widthCore;
+    ctx.beginPath();
+    ctx.moveTo(startX, startY);
+    ctx.quadraticCurveTo(x1, y1, endX, endY);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Luminous double-halo comet head dot at playhead
   const latest = trail[trail.length - 1];
   if (latest && Math.abs(vp.songTimeSec - latest.timeSec) <= 0.18) {
     const cy = midiToCanvasY(latest.displayMidi, vp.centerMidi, vp.height, vp.verticalSpanSemitones);
     const color = gradeHexColor(latest.grade);
 
-    const halo = ctx.createRadialGradient(vp.playheadX, cy, 2, vp.playheadX, cy, 16);
-    halo.addColorStop(0, color);
-    halo.addColorStop(1, 'rgba(0, 0, 0, 0)');
-    ctx.fillStyle = halo;
+    // Outer ambient halo
+    const outerHalo = ctx.createRadialGradient(vp.playheadX, cy, 2, vp.playheadX, cy, 20);
+    outerHalo.addColorStop(0, color);
+    outerHalo.addColorStop(0.45, color + '55');
+    outerHalo.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = outerHalo;
     ctx.beginPath();
-    ctx.arc(vp.playheadX, cy, 16, 0, Math.PI * 2);
+    ctx.arc(vp.playheadX, cy, 20, 0, Math.PI * 2);
     ctx.fill();
 
+    // Inner concentrated halo
+    const innerHalo = ctx.createRadialGradient(vp.playheadX, cy, 1, vp.playheadX, cy, 9);
+    innerHalo.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
+    innerHalo.addColorStop(0.55, color);
+    innerHalo.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = innerHalo;
+    ctx.beginPath();
+    ctx.arc(vp.playheadX, cy, 9, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Crisp bright white star core
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
-    ctx.arc(vp.playheadX, cy, 4.5, 0, Math.PI * 2);
+    ctx.arc(vp.playheadX, cy, 4.1, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 2;
-    ctx.stroke();
   }
 }
 
-/** Render drifting floating grade popups (`PERFECT`, `GOOD`, `OK`, `VIBRATO`, `RAP`). */
+/** Render subtle drifting grade micro-popups (`PERFECT`, `GOOD`, `VIBRATO`). */
 export function drawFloatingPopups(
   ctx: CanvasRenderingContext2D,
   vp: PitchDrawViewport,
@@ -259,18 +430,80 @@ export function drawFloatingPopups(
     if (progress < 0 || progress >= 1) continue;
 
     const alpha = progress < 0.2 ? progress / 0.2 : 1 - (progress - 0.2) / 0.8;
-    const y = popup.startYRatio * vp.height - progress * 34;
+    const y = popup.startYRatio * vp.height - progress * 30;
 
     ctx.save();
-    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
-    ctx.font = '800 12px Inter, system-ui, sans-serif';
+    ctx.globalAlpha = Math.max(0, Math.min(0.88, alpha * 0.88));
+    ctx.font = '700 11px Inter, system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.shadowColor = popup.color;
-    ctx.shadowBlur = 12;
+    ctx.shadowBlur = 10;
     ctx.fillStyle = popup.color;
-    ctx.fillText(popup.label, vp.playheadX + 26, Math.max(18, y));
+    ctx.fillText(popup.label, vp.playheadX + 26, Math.max(16, y));
     ctx.restore();
+  }
+}
+
+function drawSilkMelodyThread(
+  ctx: CanvasRenderingContext2D,
+  vp: PitchDrawViewport,
+  bars: readonly NoteBar[],
+): void {
+  let prevEndX = 0;
+  let prevY = 0;
+  let prevEndSec = -999;
+  let hasPrev = false;
+
+  ctx.save();
+  ctx.strokeStyle = 'rgba(167, 139, 250, 0.22)';
+  ctx.lineWidth = 1.4;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+
+  for (const bar of bars) {
+    if (bar.isRap) continue;
+    if (bar.endSec < vp.windowStartSec - 0.6) continue;
+    if (bar.startSec > vp.windowEndSec + 0.6) break;
+
+    const startX = vp.playheadX + (bar.startSec - vp.songTimeSec) * vp.pxPerSec;
+    const endX = vp.playheadX + (bar.endSec - vp.songTimeSec) * vp.pxPerSec;
+    const y = midiToCanvasY(
+      bar.midi + vp.transposeSemitones,
+      vp.centerMidi,
+      vp.height,
+      vp.verticalSpanSemitones,
+    );
+
+    if (hasPrev && bar.startSec - prevEndSec <= 0.85) {
+      const midX = (prevEndX + startX) * 0.5;
+      ctx.moveTo(prevEndX, prevY);
+      ctx.bezierCurveTo(midX, prevY, midX, y, startX, y);
+    }
+
+    prevEndX = endX;
+    prevY = y;
+    prevEndSec = bar.endSec;
+    hasPrev = true;
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function prismTintRgb(grade: ScoreGrade): string {
+  switch (grade) {
+    case 'perfect':
+      return '52, 211, 153';
+    case 'good':
+      return '56, 189, 248';
+    case 'ok':
+      return '251, 191, 36';
+    case 'miss':
+      return '251, 113, 133';
+    case 'rap-hit':
+      return '192, 132, 252';
+    case 'inactive':
+      return '167, 139, 250';
   }
 }
 
@@ -305,7 +538,7 @@ function drawDiagonalHatch(
   color: string,
 ): void {
   ctx.strokeStyle = color;
-  ctx.lineWidth = 1.5;
+  ctx.lineWidth = 1.4;
   ctx.beginPath();
   for (let dx = -h; dx < w + h; dx += 8) {
     ctx.moveTo(x + dx, y + h);

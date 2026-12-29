@@ -59,9 +59,17 @@ export class StageModalsController {
     }
     this.lyricsBackdrop.classList.remove('hidden');
     this.lyricsBackdrop.classList.add('flex');
+    this.autoSizeLyricsTextarea();
     if (this.currentCandidates.length === 0) {
       this.lyricsTextarea.focus();
     }
+  }
+
+  private autoSizeLyricsTextarea(): void {
+    const maxPx = Math.min(380, Math.max(180, Math.round(window.innerHeight * 0.45)));
+    this.lyricsTextarea.style.height = 'auto';
+    const nextHeight = Math.min(Math.max(this.lyricsTextarea.scrollHeight, 120), maxPx);
+    this.lyricsTextarea.style.height = `${nextHeight}px`;
   }
 
   public closeLyricsModal(): void {
@@ -221,6 +229,7 @@ export class StageModalsController {
     const closeCacheBtn = requireElement<HTMLButtonElement>(root, '[data-testid="cache-modal-close"]');
 
     closeLyricsBtn.addEventListener('click', () => this.closeLyricsModal());
+    this.lyricsTextarea.addEventListener('input', () => this.autoSizeLyricsTextarea());
     this.lyricsBackdrop.addEventListener('click', (e) => {
       if (e.target === this.lyricsBackdrop) this.closeLyricsModal();
     });

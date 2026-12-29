@@ -53,6 +53,7 @@ import {
   updateCaptureHud,
   updateLiveStatusPill,
   updatePitchCueBadge,
+  updatePlayPauseButton,
   updateScoreHud,
   updateTrackLyricsPill,
   type StageDomRefs,
@@ -137,6 +138,7 @@ export class KaraokeAppController {
   private hasStartedPlayback = false;
   private hasLoadedTrack = false;
   private hasLoadedLyrics = false;
+  private wasPlayingLastFrame = false;
   private lastRenderedPillKey = '';
   private lastRenderedCueKey = '';
 
@@ -212,8 +214,9 @@ export class KaraokeAppController {
         );
       },
       onStartEmbeddedYouTubeForCapture: async (videoId, startSec) => {
+        this.wasPlayingLastFrame = false;
         await this.playback.pause();
-        this.refs.playPauseBtn.textContent = '▶';
+        updatePlayPauseButton(this.refs, this.hasLoadedTrack ? 'ready' : 'idle');
         await this.mountYouTubeBackdrop(videoId, startSec ?? 0, true, false);
         this.ytPlayer.unmute();
         this.ytPlayer.play();
@@ -292,7 +295,8 @@ export class KaraokeAppController {
     this.ytPlayer.seekTo(0);
     this.hasStartedPlayback = false;
     this.hasLoadedTrack = true;
-    this.refs.playPauseBtn.textContent = '▶';
+    this.wasPlayingLastFrame = false;
+    updatePlayPauseButton(this.refs, 'ready');
     this.lyricsOverlay.update(0);
     this.refreshLiveStatusPill();
 
@@ -333,13 +337,14 @@ export class KaraokeAppController {
     this.activeModelId = modelId;
     this.hasStartedPlayback = false;
     this.hasLoadedTrack = true;
+    this.wasPlayingLastFrame = false;
     this.isLoadingTrack = false;
     this.lyricsOverlay.setHasActiveSong(true);
     this.refs.scrubSlider.max = duration.toFixed(2);
     this.refs.scrubSlider.value = '0';
     this.refs.currentTimeEl.textContent = '0:00';
     this.refs.durationEl.textContent = formatTime(duration);
-    this.refs.playPauseBtn.textContent = '▶';
+    updatePlayPauseButton(this.refs, 'ready');
 
     // Cache 16 kHz mono vocal stem for instant plain-lyrics auto-sync
     const left = buffers.vocals.getChannelData(0);
@@ -668,7 +673,6 @@ export class KaraokeAppController {
     this.scoring.setNoteBars(bars);
     this.simSinger.setNoteBars(bars);
     this.pitchCanvas.setNoteBars(bars, resetVisuals);
-    this.refs.pitchBarCountBadge.textContent = `${bars.length} bars`;
   }
 
   private async mountYouTubeBackdrop(
@@ -787,18 +791,23 @@ export class KaraokeAppController {
     await this.playback.play();
     this.ytPlayer.mute();
     this.ytPlayer.play();
-    this.refs.playPauseBtn.textContent = '❚❚';
+    this.wasPlayingLastFrame = true;
+    updatePlayPauseButton(this.refs, 'playing');
     this.refreshLiveStatusPill();
   }
 
   private async togglePlayPause(): Promise<void> {
     if (this.playback.getIsPlaying()) {
+      this.wasPlayingLastFrame = false;
       await this.playback.pause();
       this.ytPlayer.pause();
-      this.refs.playPauseBtn.textContent = '▶';
+      updatePlayPauseButton(this.refs, this.hasLoadedTrack ? 'ready' : 'idle');
       this.applyPitchCue(null);
       this.refreshLiveStatusPill();
     } else {
+      if (!this.hasLoadedTrack && this.playback.getDuration() <= 0) {
+        return;
+      }
       if (this.autoResumeMicOnPlay && !this.micSession.isActive() && !this.simSinger.isEnabled()) {
         this.autoResumeMicOnPlay = false;
         setMicReadyPromptVisible(this.refs, false);
@@ -1029,8 +1038,9 @@ export class KaraokeAppController {
         this.refs.currentTimeEl.textContent = formatTime(songTime);
         this.refs.scrubSlider.value = songTime.toFixed(2);
       }
-      if (!playing && this.refs.playPauseBtn.textContent === '❚❚') {
-        this.refs.playPauseBtn.textContent = '▶';
+      if (!playing && this.wasPlayingLastFrame) {
+        this.wasPlayingLastFrame = false;
+        updatePlayPauseButton(this.refs, this.hasLoadedTrack ? 'ready' : 'idle');
         this.ytPlayer.pause();
         this.applyPitchCue(null);
         if (this.micSession.isActive()) {
@@ -1043,6 +1053,8 @@ export class KaraokeAppController {
           );
         }
         this.refreshLiveStatusPill();
+      } else if (playing) {
+        this.wasPlayingLastFrame = true;
       }
 
       if (nowMs - this.lastYtSyncMs >= YT_SYNC_INTERVAL_MS) {

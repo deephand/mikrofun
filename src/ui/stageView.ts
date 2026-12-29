@@ -74,7 +74,6 @@ export interface StageDomRefs {
 
   readonly melodyPanel: HTMLElement;
   readonly pitchCanvas: HTMLCanvasElement;
-  readonly pitchBarCountBadge: HTMLElement;
   readonly pitchCueBadge: HTMLElement;
   readonly lyricsMount: HTMLElement;
   readonly toastContainer: HTMLElement;
@@ -185,7 +184,6 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
 
     melodyPanel: requireElement<HTMLElement>(root, '[data-testid="melody-panel"]'),
     pitchCanvas: requireElement<HTMLCanvasElement>(root, '[data-testid="pitch-canvas"]'),
-    pitchBarCountBadge: requireElement<HTMLElement>(root, '[data-testid="pitch-bar-count"]'),
     pitchCueBadge: requireElement<HTMLElement>(root, '[data-testid="pitch-cue-badge"]'),
     lyricsMount: requireElement<HTMLElement>(root, '[data-testid="lyrics-overlay"]'),
     toastContainer: requireElement<HTMLElement>(root, '[data-testid="toast-container"]'),
@@ -299,10 +297,45 @@ export function updateLiveStatusPill(refs: StageDomRefs, state: LiveStatusPillSt
   refs.liveStatusText.textContent = state.label;
 }
 
-/** Update the inline pitch cue badge inside the Melody Ribbon card. */
+const PLAY_ICON_SVG =
+  '<svg class="w-4 h-4 translate-x-[1px] shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l11.02-6.86a1 1 0 0 0 0-1.7L9.52 4.29A1 1 0 0 0 8 5.14Z" /></svg>';
+const PAUSE_ICON_SVG =
+  '<svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1.2" /><rect x="14" y="4" width="4" height="16" rx="1.2" /></svg>';
+
+/** Update the dock Play/Pause CTA with crisp inline SVG icons and a luminous ready-to-play pill. */
+export function updatePlayPauseButton(
+  refs: StageDomRefs,
+  state: 'idle' | 'ready' | 'playing',
+): void {
+  const btn = refs.playPauseBtn;
+  btn.dataset['playState'] = state;
+  if (state === 'ready') {
+    btn.className =
+      'px-5 h-11 rounded-full bg-gradient-to-r from-emerald-400 to-teal-300 hover:from-emerald-300 hover:to-teal-200 text-zinc-950 font-bold text-sm shadow-lg shadow-emerald-500/35 play-ready-pulse inline-flex items-center justify-center gap-2 transition cursor-pointer shrink-0';
+    btn.innerHTML = `${PLAY_ICON_SVG}<span>Play</span>`;
+    btn.setAttribute('aria-label', 'Play karaoke');
+    return;
+  }
+  if (state === 'playing') {
+    btn.className =
+      'px-4 h-11 rounded-full bg-white hover:bg-violet-100 text-zinc-950 font-semibold text-sm shadow-lg inline-flex items-center justify-center transition cursor-pointer shrink-0';
+    btn.innerHTML = PAUSE_ICON_SVG;
+    btn.setAttribute('aria-label', 'Pause karaoke');
+    return;
+  }
+  btn.className =
+    'w-11 h-11 rounded-full bg-white/15 hover:bg-white/25 text-zinc-300 border border-white/15 inline-flex items-center justify-center transition cursor-pointer shrink-0';
+  btn.innerHTML = PLAY_ICON_SVG;
+  btn.setAttribute('aria-label', 'Play or pause karaoke');
+}
+
+/** Update the floating pitch cue badge over the Aurora Melody Horizon (hidden when idle/Listening). */
 export function updatePitchCueBadge(refs: StageDomRefs, cue: PitchCueState): void {
+  const isActive = cue.label !== 'Listening';
   const toneStyles = pillToneClasses(cue.tone);
-  refs.pitchCueBadge.className = `inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-xs font-semibold tabular-nums transition-colors duration-150 ${toneStyles.pill}`;
+  refs.pitchCueBadge.className = `absolute top-1.5 right-4 z-10 pointer-events-none transition-opacity duration-300 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-xs font-semibold tabular-nums ${
+    isActive ? 'opacity-100' : 'opacity-0'
+  } ${toneStyles.pill}`;
   refs.pitchCueBadge.textContent = cue.label;
 }
 
