@@ -1400,4 +1400,59 @@ describe('plainAutoSync', () => {
     expect(emptyStemTrack.lines).toHaveLength(3);
     expect(emptyStemTrack.lines[0]?.start).toBeCloseTo(1.0, 2);
   });
+
+  it('ignores isolated piano intro & guitar-solo bleed blips while bridging 0.38 s ballad comma breaths', () => {
+    const sr = 16000;
+    const durSec = 120.0;
+    const vocal = new Float32Array(Math.round(durSec * sr));
+
+    const addTone = (startSec: number, endSec: number, amp: number, freqHz: number): void => {
+      const i0 = Math.max(0, Math.round(startSec * sr));
+      const i1 = Math.min(vocal.length, Math.round(endSec * sr));
+      const omega = (2 * Math.PI * freqHz) / sr;
+      for (let i = i0; i < i1; i++) {
+        vocal[i] = (vocal[i] ?? 0) + amp * Math.sin(omega * i);
+      }
+    };
+
+    // 27 s piano intro containing two faint 180 ms bleed blips at 5 s and 14 s
+    addTone(5.0, 5.18, 0.14, 260);
+    addTone(14.0, 14.18, 0.14, 290);
+    // Verse 1: 27..65 s with a 0.38 s comma/emotional breath at 44.0..44.38 s
+    addTone(27.0, 44.0, 0.6, 330);
+    addTone(44.38, 65.0, 0.6, 330);
+    // 15 s mid-song guitar solo (65..80 s) containing a 220 ms bleed blip at 72 s
+    addTone(72.0, 72.22, 0.2, 440);
+    // Verse 2: 80..115 s with a 0.38 s comma breath at 96.0..96.38 s
+    addTone(80.0, 96.0, 0.6, 330);
+    addTone(96.38, 115.0, 0.6, 330);
+
+    const spans = detectVocalSpans(vocal, sr, durSec);
+    expect(spans).toHaveLength(2);
+    expect(spans[0]?.start).toBeCloseTo(27.0, 1);
+    expect(spans[0]?.end).toBeCloseTo(65.0, 1);
+    expect(spans[1]?.start).toBeCloseTo(80.0, 1);
+    expect(spans[1]?.end).toBeCloseTo(115.0, 1);
+
+    const balladLyrics = [
+      '나는 내가 빛나는 별인 줄 알았어요',
+      '한 번도 의심한 적 없었죠',
+      '몰랐어요 난 내가 벌레라는 것을',
+      '그래도 괜찮아 난 눈부시니까',
+      '하늘에서 떨어져 내린 작은 빛',
+      '어두운 밤을 밝히는 반딧불',
+    ].join('\n');
+
+    const track = autoSyncPlainLyricsToVocals(balladLyrics, vocal, sr, durSec);
+    expect(track.lines).toHaveLength(6);
+    // Line 1 must start cleanly near 27 s (NOT stolen by the 5 s or 14 s piano bleed blips!)
+    expect(track.lines[0]?.start).toBeGreaterThanOrEqual(26.8);
+    expect(track.lines[0]?.start).toBeLessThanOrEqual(27.3);
+
+    // ZERO lines may fall inside or straddle the 65..80 s guitar solo break
+    for (const ln of track.lines) {
+      const overlapsSolo = ln.start < 79.5 && ln.end > 65.5;
+      expect(overlapsSolo).toBe(false);
+    }
+  });
 });

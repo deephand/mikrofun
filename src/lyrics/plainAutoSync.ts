@@ -13,15 +13,24 @@ import { interpolateLineWords } from './lrcParser';
 
 const FRAME_MS = 20;
 const HOP_MS = 10;
-const HANGOVER_MS = 250;
+const HANGOVER_MS = 420;
 const MIN_ACTIVE_MS = 120;
 const MIN_ABS_RMS = 0.005;
 const REL_DB_BELOW_P95 = 26;
+const ISOLATED_GAP_SEC = 1.5;
+const MIN_ISOLATED_SPAN_SEC = 0.45;
+const FAINT_SPAN_RATIO_OF_P95 = 0.28;
+const MAX_LEADING_BLIP_SEC = 0.55;
+const LEADING_BLIP_FOLLOW_GAP_SEC = 2.5;
 
 /** Contiguous detected vocal singing span in seconds. */
 export interface VocalSpan {
   readonly start: number;
   readonly end: number;
+}
+
+interface RawVocalSpan extends VocalSpan {
+  readonly meanRms: number;
 }
 
 /** Matches standalone bracketed section markers such as `[Verse 1]`, `[Chorus]`, `[Nakarat]`. */
@@ -85,9 +94,10 @@ function estimateLineWeight(text: string): number {
 /**
  * Detect contiguous active singing spans `[{ start, end }]` from a mono vocal stem.
  *
- * Uses `20 ms` RMS windows (`10 ms` hop), `p15` bleed-floor adaptation, and `250 ms`
- * hangover bridging so brief breaths inside a sung phrase stay contiguous while true
- * silent intros and instrumental interludes remain excluded.
+ * Uses `20 ms` RMS windows (`10 ms` hop), `p15` bleed-floor adaptation, `420 ms`
+ * hangover bridging (keeping emotional/comma breaths inside a ballad line glued),
+ * and isolated short/faint bleed-blip filtering so piano intros and guitar solos
+ * never steal lyric lines.
  */
 export function detectVocalSpans(
   vocalMono: Float32Array,
@@ -147,7 +157,7 @@ export function detectVocalSpans(
     mask[f] = (rms[f] ?? 0) >= threshold ? 1 : 0;
   }
 
-  // Smooth hangover (~250 ms) bridges short breath pauses within a sung phrase.
+  // Smooth hangover (~420 ms) bridges brief comma/emotional breaths inside ballad lines.
   const hangFrames = Math.max(0, Math.round(HANGOVER_MS / HOP_MS));
   let i = 0;
   while (i < nFrames) {
@@ -167,10 +177,10 @@ export function detectVocalSpans(
     i = j;
   }
 
-  // Extract contiguous active spans, dropping isolated blips shorter than MIN_ACTIVE_MS.
+  // Extract contiguous active spans with mean RMS, dropping tiny blips shorter than MIN_ACTIVE_MS.
   const minActiveFrames = Math.max(1, Math.round(MIN_ACTIVE_MS / HOP_MS));
   const frameSec = HOP_MS / 1000;
-  const spans: VocalSpan[] = [];
+  const rawSpans: RawVocalSpan[] = [];
   i = 0;
   while (i < nFrames) {
     if (mask[i] === 0) {
@@ -178,20 +188,63 @@ export function detectVocalSpans(
       continue;
     }
     let j = i;
+    let rmsSum = 0;
     while (j < nFrames && mask[j] === 1) {
+      rmsSum += rms[j] ?? 0;
       j++;
     }
     if (j - i >= minActiveFrames) {
       const start = roundSec(Math.max(0, Math.min(maxDur, i * frameSec)));
       const end = roundSec(Math.max(start, Math.min(maxDur, j * frameSec)));
       if (end > start) {
-        spans.push({ start, end });
+        rawSpans.push({ start, end, meanRms: rmsSum / (j - i) });
       }
     }
     i = j;
   }
 
-  return spans;
+  if (rawSpans.length <= 1) {
+    return rawSpans.map(({ start, end }) => ({ start, end }));
+  }
+
+  // Drop isolated short (< 0.45 s) or faint (< 0.28 * p95) instrumental bleed blips,
+  // preserving rawSpans if filtering would otherwise eliminate every span.
+  const faintThreshold = p95 * FAINT_SPAN_RATIO_OF_P95;
+  const strongSpans: RawVocalSpan[] = [];
+  for (let idx = 0; idx < rawSpans.length; idx++) {
+    const span = rawSpans[idx];
+    if (!span) continue;
+    const prev = rawSpans[idx - 1];
+    const next = rawSpans[idx + 1];
+    const gapBefore = prev ? span.start - prev.end : Number.POSITIVE_INFINITY;
+    const gapAfter = next ? next.start - span.end : Number.POSITIVE_INFINITY;
+    const dur = span.end - span.start;
+    const isIsolated = gapBefore > ISOLATED_GAP_SEC && gapAfter > ISOLATED_GAP_SEC;
+    if (isIsolated && (dur < MIN_ISOLATED_SPAN_SEC || span.meanRms < faintThreshold)) {
+      continue;
+    }
+    strongSpans.push(span);
+  }
+
+  const kept = strongSpans.length > 0 ? strongSpans : rawSpans;
+
+  // Also strip any short leading intro blip (< 0.55 s) followed by > 2.5 s of silence.
+  while (kept.length > 1) {
+    const first = kept[0];
+    const second = kept[1];
+    if (
+      first &&
+      second &&
+      first.end - first.start < MAX_LEADING_BLIP_SEC &&
+      second.start - first.end > LEADING_BLIP_FOLLOW_GAP_SEC
+    ) {
+      kept.shift();
+      continue;
+    }
+    break;
+  }
+
+  return kept.map(({ start, end }) => ({ start, end }));
 }
 
 function reduceSpansToAtMost(spans: readonly VocalSpan[], maxCount: number): VocalSpan[] {

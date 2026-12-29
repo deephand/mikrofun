@@ -37,7 +37,7 @@ export function buildFullStageMarkup(): string {
 
 function buildHeaderMarkup(): string {
   return `
-    <header class="sticky top-0 z-30 border-b border-white/10 bg-zinc-950/90 backdrop-blur-xl">
+    <header class="sticky top-0 z-40 border-b border-white/10 bg-zinc-950/90 backdrop-blur-xl">
       <div class="max-w-7xl mx-auto px-3 sm:px-4 py-2.5 flex flex-col gap-2.5 min-w-0">
         <div class="flex flex-wrap items-center gap-2.5 sm:gap-3 min-w-0">
           <div class="flex items-center gap-2.5 shrink-0">
@@ -142,7 +142,7 @@ function buildHeaderMarkup(): string {
                 data-testid="settings-menu"
                 role="dialog"
                 aria-label="Stage settings"
-                class="hidden absolute right-0 mt-2 z-40 w-[336px] max-w-[calc(100vw-1.5rem)] max-h-[calc(100vh-5rem)] overflow-y-auto stage-glass-strong rounded-2xl p-3.5 shadow-2xl border border-white/15 space-y-3 text-xs"
+                class="hidden absolute right-0 mt-2 z-40 w-[336px] max-w-[calc(100vw-1.5rem)] max-h-[calc(100dvh-9.5rem)] overflow-y-auto overscroll-contain settings-scroll stage-glass-strong rounded-2xl p-3.5 shadow-2xl border border-white/15 space-y-3 text-xs"
               >
                 <div class="flex items-center justify-between pb-1.5 border-b border-white/10">
                   <span class="text-sm font-bold text-white tracking-tight">Stage Settings</span>
