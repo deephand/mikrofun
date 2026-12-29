@@ -672,25 +672,48 @@ export class KaraokeAppController {
     this.setAmbientThumbnail(this.activeThumbnailUrl);
   }
 
+  private async startPlayback(): Promise<void> {
+    this.hasStartedPlayback = true;
+    await this.playback.play();
+    this.ytPlayer.mute();
+    this.ytPlayer.play();
+    this.refs.playPauseBtn.textContent = '❚❚';
+    this.refreshLiveStatusPill();
+  }
+
   private async togglePlayPause(): Promise<void> {
     if (this.playback.getIsPlaying()) {
       await this.playback.pause();
       this.ytPlayer.pause();
       this.refs.playPauseBtn.textContent = '▶';
       this.applyPitchCue(null);
+      this.refreshLiveStatusPill();
     } else {
       if (this.autoResumeMicOnPlay && !this.micSession.isActive() && !this.simSinger.isEnabled()) {
         this.autoResumeMicOnPlay = false;
         setMicReadyPromptVisible(this.refs, false);
         void this.micSession.toggle();
       }
-      this.hasStartedPlayback = true;
-      await this.playback.play();
-      this.ytPlayer.mute();
-      this.ytPlayer.play();
-      this.refs.playPauseBtn.textContent = '❚❚';
+      await this.startPlayback();
     }
-    this.refreshLiveStatusPill();
+  }
+
+  private async handleMicToggle(allowToggleOff: boolean): Promise<void> {
+    this.autoResumeMicOnPlay = false;
+    setMicReadyPromptVisible(this.refs, false);
+    if (!allowToggleOff && this.micSession.isActive()) {
+      return;
+    }
+    const micNowActive = await this.micSession.toggle();
+    if (
+      micNowActive &&
+      this.hasLoadedTrack &&
+      this.playback.getDuration() > 0 &&
+      !this.captureSnapshot.active &&
+      !this.playback.getIsPlaying()
+    ) {
+      await this.startPlayback();
+    }
   }
 
   private seekTo(timeSec: number): void {
@@ -751,11 +774,7 @@ export class KaraokeAppController {
       },
       onGuideVocalChange: (ratio) => this.playback.setGuideVocalLevel(ratio),
       onMonitorModeChange: (mode) => this.setMonitorMode(mode),
-      onToggleMic: () => {
-        this.autoResumeMicOnPlay = false;
-        setMicReadyPromptVisible(this.refs, false);
-        void this.micSession.toggle();
-      },
+      onToggleMic: () => void this.handleMicToggle(true),
       onToggleSimulatedSinging: () => {
         const next = !this.simSinger.isEnabled();
         this.simSinger.setEnabled(next);
@@ -851,12 +870,7 @@ export class KaraokeAppController {
         void this.refreshCacheUi(true);
       },
       onToggleSettings: () => this.setSettingsOpen(!this.settingsOpen),
-      onMicPromptEnable: () => {
-        setMicReadyPromptVisible(this.refs, false);
-        if (!this.micSession.isActive()) {
-          void this.micSession.toggle();
-        }
-      },
+      onMicPromptEnable: () => void this.handleMicToggle(false),
       onMicPromptDismiss: () => {
         setMicReadyPromptVisible(this.refs, false);
       },

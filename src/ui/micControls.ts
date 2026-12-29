@@ -37,11 +37,11 @@ export class MicSessionController {
     return Boolean(this.tracker?.isRunning());
   }
 
-  /** Toggle live microphone pitch tracking on or off. */
-  public async toggle(): Promise<void> {
+  /** Toggle live microphone pitch tracking on or off. Returns `true` when mic is now active. */
+  public async toggle(): Promise<boolean> {
     if (this.tracker?.isRunning()) {
       this.stop();
-      return;
+      return false;
     }
 
     try {
@@ -63,10 +63,12 @@ export class MicSessionController {
       this.refs.micDotEl.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
       this.refs.micLabelEl.textContent = label ? `Mic On · ${label.slice(0, 18)}` : 'Mic On';
       setTogglePillState(this.refs.micToggleBtn, true, 'emerald');
+      return true;
     } catch (err) {
       this.stop();
       const msg = err instanceof Error ? err.message : 'Unable to start microphone.';
       showStageToast(this.refs.toastContainer, msg, 'error');
+      return false;
     }
   }
 
