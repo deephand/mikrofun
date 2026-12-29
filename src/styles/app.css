@@ -47,6 +47,14 @@
     linear-gradient(180deg, #090810 0%, #0d0a16 52%, #07070b 100%);
 }
 
+/* Pure translucent mood glow rendered above stage-scrim so even 100% solid scrim retains warm cinema atmosphere */
+.cinema-ambient-glow {
+  background:
+    radial-gradient(ellipse 70% 52% at 18% 20%, rgba(139, 92, 246, 0.15), transparent 64%),
+    radial-gradient(ellipse 60% 46% at 84% 24%, rgba(14, 165, 233, 0.11), transparent 64%),
+    radial-gradient(ellipse 74% 52% at 50% 92%, rgba(236, 72, 153, 0.09), transparent 70%);
+}
+
 /* Ensure YouTube IFrame covers full stage bleed without letterbox bars */
 .yt-cover-container iframe {
   position: absolute;

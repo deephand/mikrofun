@@ -43,6 +43,7 @@ import { StageModalsController } from './modals';
 import { PitchStageCanvas } from './pitchCanvas';
 import { SimulatedSinger } from './simulatedSinger';
 import { bindStageControls } from './stageBindings';
+import { buildStageScrimBackground } from './stageTemplate';
 import {
   mountStageView,
   setLyricsConfirmPromptVisible,
@@ -970,7 +971,8 @@ export class KaraokeAppController {
         this.lyricsOverlay.update(this.playback.getCurrentTime());
       },
       onScrimOpacityChange: (opacity) => {
-        this.refs.scrimLayer.style.opacity = opacity.toFixed(2);
+        this.refs.scrimLayer.style.background = buildStageScrimBackground(opacity);
+        this.refs.scrimLayer.style.opacity = '1';
       },
       onNudgeMicLatencyMs: (delta) => this.micSession.nudgeLatencyMs(delta),
       onNudgeLyricOffsetMs: (delta) => {

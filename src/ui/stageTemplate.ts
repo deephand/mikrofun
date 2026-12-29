@@ -6,6 +6,25 @@
  * and isolated from DOM bindings and runtime state.
  */
 
+/**
+ * Compute the true-alpha CSS `background` value for `[data-testid="stage-scrim"]`.
+ *
+ * At `scrimFraction >= 0.999` (`100%`), returns solid `'rgb(7, 7, 11)'` so mathematically
+ * 0% of the underlying video or thumbnail can bleed through. Below `100%`, smoothly
+ * scales the radial vignette stops so `center = p` converges cleanly to `1.0` at `p = 1`.
+ */
+export function buildStageScrimBackground(scrimFraction: number): string {
+  const safe = Number.isFinite(scrimFraction) ? scrimFraction : 0.9;
+  const p = Math.max(0, Math.min(1, safe));
+  if (p >= 0.999) {
+    return 'rgb(7, 7, 11)';
+  }
+  const center = p;
+  const mid = p + (1 - p) * 0.35;
+  const edge = p + (1 - p) * 0.65;
+  return `radial-gradient(ellipse at 50% 42%, rgba(7,7,11,${center.toFixed(3)}) 0%, rgba(7,7,11,${mid.toFixed(3)}) 68%, rgba(6,6,10,${edge.toFixed(3)}) 100%)`;
+}
+
 /** Compose the complete MikroFun Karaoke Stage document shell. */
 export function buildFullStageMarkup(): string {
   return [
@@ -258,7 +277,11 @@ function buildStageMarkup(): string {
       <div
         data-testid="stage-scrim"
         class="absolute inset-0 pointer-events-none transition-colors duration-200"
-        style="background: radial-gradient(ellipse at 50% 42%, rgba(7,7,11,0.44) 0%, rgba(7,7,11,0.72) 68%, rgba(6,6,10,0.92) 100%); opacity: 0.9;"
+        style="background: ${buildStageScrimBackground(0.9)}; opacity: 1;"
+      ></div>
+      <div
+        data-testid="cinema-ambient-glow"
+        class="absolute inset-0 cinema-ambient-glow pointer-events-none"
       ></div>
 
       <div class="relative z-10 max-w-7xl w-full mx-auto px-3 sm:px-5 py-4 flex-1 flex flex-col justify-between gap-4 min-w-0">

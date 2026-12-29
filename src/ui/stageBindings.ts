@@ -83,7 +83,8 @@ export function bindStageControls(refs: StageDomRefs, actions: StageControlActio
   refs.romanizationBtn.addEventListener('click', () => actions.onToggleRomanization());
 
   refs.scrimSlider.addEventListener('input', () => {
-    const pct = Number.parseInt(refs.scrimSlider.value, 10) || 72;
+    const parsed = Number(refs.scrimSlider.value);
+    const pct = Number.isFinite(parsed) ? parsed : 90;
     refs.scrimValueEl.textContent = `${pct}%`;
     actions.onScrimOpacityChange(pct / 100);
   });

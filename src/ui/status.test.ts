@@ -13,6 +13,7 @@ import {
   computeWordFillPercent,
   resolveLyricsWindowState,
 } from './lyricsOverlay';
+import { buildStageScrimBackground } from './stageTemplate';
 import {
   buildPipelineSteps,
   computeSessionAccuracyPercent,
@@ -487,5 +488,21 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
       label: 'On Pitch',
       tone: 'emerald',
     });
+  });
+
+  it('computes true-alpha stage scrim backgrounds converging to solid opaque rgb(7, 7, 11) at 100%', () => {
+    expect(buildStageScrimBackground(1.0)).toBe('rgb(7, 7, 11)');
+    expect(buildStageScrimBackground(0.9995)).toBe('rgb(7, 7, 11)');
+    expect(buildStageScrimBackground(1.5)).toBe('rgb(7, 7, 11)');
+
+    expect(buildStageScrimBackground(0.9)).toBe(
+      'radial-gradient(ellipse at 50% 42%, rgba(7,7,11,0.900) 0%, rgba(7,7,11,0.935) 68%, rgba(6,6,10,0.965) 100%)',
+    );
+    expect(buildStageScrimBackground(0.4)).toBe(
+      'radial-gradient(ellipse at 50% 42%, rgba(7,7,11,0.400) 0%, rgba(7,7,11,0.610) 68%, rgba(6,6,10,0.790) 100%)',
+    );
+    expect(buildStageScrimBackground(-0.2)).toBe(
+      'radial-gradient(ellipse at 50% 42%, rgba(7,7,11,0.000) 0%, rgba(7,7,11,0.350) 68%, rgba(6,6,10,0.650) 100%)',
+    );
   });
 });
