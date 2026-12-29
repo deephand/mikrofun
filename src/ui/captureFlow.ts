@@ -38,6 +38,7 @@ import {
   detectLyricsDrift,
   findFirstVocalOnsetSec,
   shouldApplyAutoDriftShift,
+  trimTrailingWordTailsToVocalActivity,
   type CtcAlignProgress,
 } from '../lyrics';
 import { DEFAULT_OFFLINE_CLARITY_MIN, extractMelodyFromVocalStem } from '../pitch';
@@ -66,6 +67,75 @@ import {
 const CHUNK_DURATION_SEC = 8.0;
 const CHUNK_OVERLAP_SEC = 1.5;
 const INITIAL_BUFFER_SEC = 10.0;
+
+/** Consumer-friendly message shown whenever tab audio capture is unavailable or unsupported. */
+export const CHROME_DESKTOP_REQUIRED_MESSAGE = 'MikroFun requires Chrome on Desktop';
+
+/** Return true when the current runtime exposes `navigator.mediaDevices.getDisplayMedia`. */
+export function isDesktopChromeCaptureSupported(): boolean {
+  return (
+    typeof navigator !== 'undefined' &&
+    typeof navigator.mediaDevices !== 'undefined' &&
+    typeof navigator.mediaDevices.getDisplayMedia === 'function'
+  );
+}
+
+/**
+ * Map raw browser / WebKit / Safari capture errors to clean, jargon-free user messages.
+ * Never leaks raw DOMException or engine error strings into the UI.
+ */
+export function formatCaptureErrorMessage(err: unknown): string {
+  const name =
+    err instanceof DOMException || err instanceof Error
+      ? err.name
+      : typeof err === 'object' && err !== null && 'name' in err
+        ? String((err as { name: unknown }).name)
+        : '';
+  const rawMessage =
+    typeof err === 'string'
+      ? err
+      : err instanceof Error
+        ? err.message
+        : typeof err === 'object' && err !== null && 'message' in err
+          ? String((err as { message: unknown }).message)
+          : '';
+
+  if (name === 'NotAllowedError' || /cancelled|canceled|blocked|permission denied/i.test(rawMessage)) {
+    return 'Tab capture was canceled. Click Start and choose this Chrome tab with "Also share tab audio" checked.';
+  }
+  if (/no tab audio track|also share tab audio/i.test(rawMessage)) {
+    return 'No tab audio was shared. Choose this Chrome tab and keep "Also share tab audio" checked.';
+  }
+  if (
+    name === 'NotSupportedError' ||
+    name === 'TypeError' ||
+    name === 'InvalidStateError' ||
+    /user gesture|getDisplayMedia|not support|safari|firefox|desktop chrome|mobile browser/i.test(
+      rawMessage,
+    )
+  ) {
+    return CHROME_DESKTOP_REQUIRED_MESSAGE;
+  }
+  return CHROME_DESKTOP_REQUIRED_MESSAGE;
+}
+
+/**
+ * Partition incremental chunk melody bars by bar midpoint `(startSec + endSec) / 2`
+ * so held notes straddling the chunk overlap boundary are never dropped by both chunks.
+ */
+export function mergeIncrementalBarsList(
+  existing: readonly NoteBar[],
+  incoming: readonly NoteBar[],
+  chunkStartSec: number,
+  overlapSec = CHUNK_OVERLAP_SEC,
+): NoteBar[] {
+  const cutoff = chunkStartSec > 0 ? chunkStartSec + overlapSec * 0.5 : 0;
+  const kept = existing.filter((b) => (b.startSec + b.endSec) * 0.5 < cutoff);
+  const additions = incoming.filter((b) => (b.startSec + b.endSec) * 0.5 >= cutoff);
+  return [...kept, ...additions]
+    .sort((a, b) => a.startSec - b.startSec)
+    .map((bar, id) => ({ ...bar, id }));
+}
 
 /** Observable UI snapshot for the 5-step Capture & Separation HUD. */
 export interface CaptureFlowSnapshot {
@@ -319,7 +389,7 @@ export class RollingCaptureController {
       return;
     }
 
-    await this.abortActiveCapture();
+    this.resetActiveCaptureSync();
     const mySession = ++this.sessionSeq;
     this.manualLyricsOverride = null;
     this.pendingPlainLyrics = null;
@@ -356,6 +426,15 @@ export class RollingCaptureController {
           },
         );
       }
+      return;
+    }
+
+    if (!isDesktopChromeCaptureSupported()) {
+      this.callbacks.onToast(CHROME_DESKTOP_REQUIRED_MESSAGE, 'error');
+      this.emitStatus('error', CHROME_DESKTOP_REQUIRED_MESSAGE, 0, {
+        stageStep: 3,
+        errorMessage: CHROME_DESKTOP_REQUIRED_MESSAGE,
+      });
       return;
     }
 
@@ -511,18 +590,27 @@ export class RollingCaptureController {
         }
       }
 
-      let finalBars: readonly NoteBar[] = this.accumulatedBars;
-      if (this.isPreviewDsp) {
-        const refreshed = extractMelodyFromVocalStem(vocalMono16k, 16000, 0, {
-          includeRapBars: false,
-          clarityMin: this.melodyClarityMin,
-          ...(syncedLyrics?.isSynced && syncedLyrics.lines.length > 0
-            ? { activeIntervals: syncedLyrics.lines }
-            : {}),
-        });
-        finalBars = refreshed.bars;
-        this.accumulatedBars = [...finalBars];
+      if (
+        syncedLyrics &&
+        syncedLyrics.isSynced &&
+        syncedLyrics.lines.length > 0 &&
+        vocalMono16k.length > 0
+      ) {
+        syncedLyrics = trimTrailingWordTailsToVocalActivity(syncedLyrics, vocalMono16k);
+        this.activeLyrics = syncedLyrics;
       }
+
+      // Re-extract full-stem melody bars for ALL modes (MDX, RoFormer, and Fast Mode)
+      // so chunk-boundary overlaps never leave dropped-note holes in saved songs.
+      const refreshed = extractMelodyFromVocalStem(vocalMono16k, 16000, 0, {
+        includeRapBars: !this.isPreviewDsp,
+        clarityMin: this.melodyClarityMin,
+        ...(this.isPreviewDsp && syncedLyrics?.isSynced && syncedLyrics.lines.length > 0
+          ? { activeIntervals: syncedLyrics.lines }
+          : {}),
+      });
+      const finalBars: readonly NoteBar[] = refreshed.bars;
+      this.accumulatedBars = [...finalBars];
 
       const savedEntry = await this.cache.saveSong({
         metadata: updatedMeta,
@@ -561,7 +649,15 @@ export class RollingCaptureController {
     }
   }
 
-  public async abortActiveCapture(): Promise<void> {
+  private resetActiveCaptureSync(): void {
+    const hadActive =
+      this.isRecordingSingleTab ||
+      this.isFinalizing ||
+      this.tabCapture !== null ||
+      this.step5AiSyncAbort !== null ||
+      this.lastEmittedStatus !== 'idle';
+    if (!hadActive) return;
+
     this.sessionSeq += 1;
     if (this.step5AiSyncAbort) {
       this.step5AiSyncAbort.abort();
@@ -579,6 +675,10 @@ export class RollingCaptureController {
     this.ytRecordingStatus = 'idle';
     this.lyricsReady = false;
     this.emitIdle();
+  }
+
+  public async abortActiveCapture(): Promise<void> {
+    this.resetActiveCaptureSync();
   }
 
   public async loadFromCache(videoIdOrKey: string): Promise<void> {
@@ -901,6 +1001,9 @@ export class RollingCaptureController {
           pendingChunks: this.pendingChunks,
           separatedSec: this.separatedDurationSec,
         });
+        const safeErrorMessage = state.errorMessage
+          ? formatCaptureErrorMessage(state.errorMessage)
+          : undefined;
         const bufferAheadSec = this.playbackEngine.getBufferAheadSec();
         this.emitStatus(
           state.status,
@@ -915,12 +1018,12 @@ export class RollingCaptureController {
             isRecording: this.isRecordingSingleTab,
             ...(this.targetSongDurationSec > 0 ? { totalDurationSec: this.targetSongDurationSec } : {}),
             ytRecordingStatus: this.ytRecordingStatus,
-            ...(state.errorMessage ? { errorMessage: state.errorMessage } : {}),
+            ...(safeErrorMessage ? { errorMessage: safeErrorMessage } : {}),
           }),
           state.capturedDurationSec,
           {
             stageStep,
-            ...(state.errorMessage ? { errorMessage: state.errorMessage } : {}),
+            ...(safeErrorMessage ? { errorMessage: safeErrorMessage } : {}),
           },
         );
       },
@@ -930,7 +1033,7 @@ export class RollingCaptureController {
     try {
       await capture.start();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to start single-tab audio capture.';
+      const msg = formatCaptureErrorMessage(err);
       this.callbacks.onToast(msg, 'error');
       this.emitStatus('error', msg, 0, { stageStep: 3, errorMessage: msg });
       return;
@@ -1034,12 +1137,12 @@ export class RollingCaptureController {
   }
 
   private mergeIncrementalBars(newBars: readonly NoteBar[], chunkStartSec: number): void {
-    const cutoff = chunkStartSec > 0 ? chunkStartSec + CHUNK_OVERLAP_SEC * 0.5 : 0;
-    const kept = this.accumulatedBars.filter((b) => b.endSec <= cutoff + 0.05);
-    const additions = newBars.filter((b) => b.startSec >= cutoff);
-    this.accumulatedBars = [...kept, ...additions]
-      .sort((a, b) => a.startSec - b.startSec)
-      .map((bar, id) => ({ ...bar, id }));
+    this.accumulatedBars = mergeIncrementalBarsList(
+      this.accumulatedBars,
+      newBars,
+      chunkStartSec,
+      CHUNK_OVERLAP_SEC,
+    );
     this.callbacks.onNoteBarsUpdated(this.accumulatedBars);
   }
 

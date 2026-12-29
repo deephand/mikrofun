@@ -31,6 +31,7 @@ import {
   isCtcModelCached,
   lookupLyrics,
   rerankCandidatesForVideoDuration,
+  trimTrailingWordTailsToVocalActivity,
   type CtcAlignProgress,
 } from '../lyrics';
 import {
@@ -486,6 +487,20 @@ export class KaraokeAppController {
         effectiveLyrics = repaired;
         lyricsUpdated = true;
       }
+      if (
+        effectiveLyrics.isSynced &&
+        effectiveLyrics.lines.length > 0 &&
+        this.activeVocalMono16k.samples.length > 0
+      ) {
+        const trimmed = trimTrailingWordTailsToVocalActivity(
+          effectiveLyrics,
+          this.activeVocalMono16k.samples,
+        );
+        if (trimmed !== effectiveLyrics) {
+          effectiveLyrics = trimmed;
+          lyricsUpdated = true;
+        }
+      }
     }
 
     if (resetLyrics) {
@@ -659,6 +674,10 @@ export class KaraokeAppController {
         this.captureFlow.setPendingPlainLyrics(this.pendingPlainLyrics);
       }
     } else {
+      const vocal = this.getActiveVocalMono16k();
+      if (chosenTrack.isSynced && chosenTrack.lines.length > 0 && vocal && vocal.samples.length > 0) {
+        chosenTrack = trimTrailingWordTailsToVocalActivity(chosenTrack, vocal.samples);
+      }
       this.pendingPlainLyrics = null;
       this.captureFlow.setPendingPlainLyrics(null);
       this.captureFlow.setManualLyricsOverride(chosenTrack);
@@ -747,20 +766,28 @@ export class KaraokeAppController {
       return;
     }
 
+    const vocalForTrim = this.getActiveVocalMono16k();
+    const effectiveTrack =
+      track.isSynced && track.lines.length > 0 && vocalForTrim && vocalForTrim.samples.length > 0
+        ? trimTrailingWordTailsToVocalActivity(track, vocalForTrim.samples)
+        : track;
+
     this.pendingPlainLyrics = null;
     this.captureFlow.setPendingPlainLyrics(null);
-    this.captureFlow.setManualLyricsOverride(track);
-    this.activeLyricsTrack = track;
-    this.activeLyricsPlain = track.plainLyrics;
-    this.lyricsOverlay.setTrack(track, 0);
-    this.updateLyricsPresenceUi(track.lines.length > 0 || track.plainLyrics.trim().length > 0);
-    this.refreshFastModeBarsForLyrics(track);
+    this.captureFlow.setManualLyricsOverride(effectiveTrack);
+    this.activeLyricsTrack = effectiveTrack;
+    this.activeLyricsPlain = effectiveTrack.plainLyrics;
+    this.lyricsOverlay.setTrack(effectiveTrack, 0);
+    this.updateLyricsPresenceUi(
+      effectiveTrack.lines.length > 0 || effectiveTrack.plainLyrics.trim().length > 0,
+    );
+    this.refreshFastModeBarsForLyrics(effectiveTrack);
     this.applyEffectiveNoteBars(false);
-    void this.persistActiveTrackLyrics(track);
-    this.maybeEnrichJapaneseRomaji(track);
+    void this.persistActiveTrackLyrics(effectiveTrack);
+    this.maybeEnrichJapaneseRomaji(effectiveTrack);
     showStageToast(
       this.refs.toastContainer,
-      `Applied ${track.lines.length} synced lyric lines.`,
+      `Applied ${effectiveTrack.lines.length} synced lyric lines.`,
       'success',
     );
   }

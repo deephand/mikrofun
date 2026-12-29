@@ -7,8 +7,14 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import type { KaraokePlaybackEngine, SongOpfsCache } from '../audio';
-import type { LyricsTrack } from '../types/karaoke';
-import { RollingCaptureController, type CaptureFlowSnapshot } from './captureFlow';
+import type { LyricsTrack, NoteBar } from '../types/karaoke';
+import {
+  CHROME_DESKTOP_REQUIRED_MESSAGE,
+  RollingCaptureController,
+  formatCaptureErrorMessage,
+  mergeIncrementalBarsList,
+  type CaptureFlowSnapshot,
+} from './captureFlow';
 import * as captureLookup from './captureLookup';
 
 function makeMockPlayback(): KaraokePlaybackEngine {
@@ -53,6 +59,8 @@ describe('RollingCaptureController.startFromYouTubeUrl regressions', () => {
     ).toBe(true);
     expect(snapshots[snapshots.length - 1]?.status).not.toBe('idle');
     expect(toasts.some((t) => /Paste a valid YouTube/i.test(t))).toBe(false);
+    // In Node/Vitest where navigator.mediaDevices.getDisplayMedia is missing, show friendly Chrome Desktop message
+    expect(toasts).toContain(CHROME_DESKTOP_REQUIRED_MESSAGE);
 
     await controller.dispose();
   });
@@ -82,7 +90,22 @@ describe('RollingCaptureController.startFromYouTubeUrl regressions', () => {
         lyricCandidates: [],
       });
 
+    // Stub getDisplayMedia so startFromYouTubeUrl enters launchSingleTabCapture and runs metadata lookup
+    const originalMediaDevices = globalThis.navigator?.mediaDevices;
+    Object.defineProperty(globalThis.navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getDisplayMedia: vi.fn(async () => {
+          throw new DOMException(
+            'getDisplayMedia must be called from a user gesture handler.',
+            'InvalidStateError',
+          );
+        }),
+      },
+    });
+
     try {
+      const toasts: string[] = [];
       const controller = new RollingCaptureController(
         makeMockPlayback(),
         makeMockCache(vi.fn(async () => null)),
@@ -94,7 +117,7 @@ describe('RollingCaptureController.startFromYouTubeUrl regressions', () => {
           getEmbeddedYouTubeDurationSec: () => 0,
           onFinalizeSingleTabKaraoke: vi.fn(),
           onNoteBarsUpdated: vi.fn(),
-          onToast: vi.fn(),
+          onToast: (msg) => toasts.push(msg),
         },
       );
 
@@ -110,20 +133,67 @@ describe('RollingCaptureController.startFromYouTubeUrl regressions', () => {
       controller.setManualLyricsOverride(song1Override);
       controller.setPendingPlainLyrics('Old Song 1 Plain Text');
 
-      // Start Song #2 -> must NOT carry over Song #1's lyrics!
+      // Start Song #2 -> must NOT carry over Song #1's lyrics, and Safari/WebKit gesture error must map cleanly!
       await controller.startFromYouTubeUrl('https://www.youtube.com/watch?v=SongTwoId02');
-      // Allow parallel resolveYouTubeMetadataAndLyrics microtask to settle
       await Promise.resolve();
       await Promise.resolve();
 
       expect(receivedLyrics).toHaveLength(1);
       expect(receivedLyrics[0]?.plainLyrics).toBe('Fresh Song 2 Line');
       expect(receivedLyrics[0]?.plainLyrics).not.toContain('Old Song 1');
+      expect(toasts).toContain(CHROME_DESKTOP_REQUIRED_MESSAGE);
+      expect(toasts.some((t) => /user gesture/i.test(t))).toBe(false);
 
       await controller.dispose();
     } finally {
       lookupSpy.mockRestore();
+      Object.defineProperty(globalThis.navigator, 'mediaDevices', {
+        configurable: true,
+        value: originalMediaDevices,
+      });
     }
+  });
+
+  it('partitions incremental chunk bars by midpoint so held notes straddling the cutoff are never dropped', () => {
+    const makeBar = (id: number, startSec: number, endSec: number): NoteBar => ({
+      id,
+      startSec,
+      endSec,
+      midi: 67,
+      noteName: 'G4',
+      isRap: false,
+    });
+
+    // chunkStartSec = 32.5, overlapSec = 1.5 -> cutoff = 33.25
+    // Straddling note [32.8, 33.8] has midpoint 33.30 >= 33.25 -> must be kept from incoming!
+    // Earlier straddling note [32.6, 33.4] has midpoint 33.00 < 33.25 -> must be kept from existing!
+    const existing = [makeBar(0, 31.0, 32.0), makeBar(1, 32.6, 33.4)];
+    const incoming = [makeBar(0, 32.8, 33.8), makeBar(1, 34.0, 35.0)];
+    const merged = mergeIncrementalBarsList(existing, incoming, 32.5, 1.5);
+
+    expect(merged.map((b) => [b.startSec, b.endSec])).toEqual([
+      [31.0, 32.0],
+      [32.6, 33.4],
+      [32.8, 33.8],
+      [34.0, 35.0],
+    ]);
+  });
+
+  it('maps Safari/WebKit/NotSupportedError/TypeError capture failures to friendly Chrome Desktop copy', () => {
+    expect(
+      formatCaptureErrorMessage(
+        new DOMException('getDisplayMedia must be called from a user gesture handler.', 'InvalidStateError'),
+      ),
+    ).toBe(CHROME_DESKTOP_REQUIRED_MESSAGE);
+    expect(formatCaptureErrorMessage(new DOMException('Unsupported', 'NotSupportedError'))).toBe(
+      CHROME_DESKTOP_REQUIRED_MESSAGE,
+    );
+    expect(formatCaptureErrorMessage(new TypeError('getDisplayMedia is not a function'))).toBe(
+      CHROME_DESKTOP_REQUIRED_MESSAGE,
+    );
+    expect(formatCaptureErrorMessage(new DOMException('Permission denied', 'NotAllowedError'))).toMatch(
+      /Tab capture was canceled/i,
+    );
   });
 
   it('rejects invalid URLs with an error toast and stays idle', async () => {
