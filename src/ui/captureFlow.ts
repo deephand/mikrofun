@@ -319,8 +319,8 @@ export class RollingCaptureController {
       return;
     }
 
-    const mySession = ++this.sessionSeq;
     await this.abortActiveCapture();
+    const mySession = ++this.sessionSeq;
 
     // Fast local OPFS lookup (< 5 ms on disk, zero remote fetch before user-activation)
     const cached = await this.cache.loadSong(ref.videoId);
