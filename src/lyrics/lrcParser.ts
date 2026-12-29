@@ -354,11 +354,12 @@ function estimateWordWeight(word: string): number {
 
 /**
  * Distribute readable word-level karaoke timings proportionally across a line's `[start, end]`
- * window when only line-level LRC timestamps are available.
+ * window when only line-level LRC timestamps are available, reserving a natural end-of-line
+ * breath margin so the final word does not stretch all the way into the next line's start.
  *
  * Returns `line` unchanged if it already carries word-level timestamps.
  */
-export function interpolateLineWords(line: LyricLine): LyricLine {
+export function interpolateLineWords(line: LyricLine, breathMarginSec?: number): LyricLine {
   if (line.words.length > 0) {
     return line;
   }
@@ -367,10 +368,18 @@ export function interpolateLineWords(line: LyricLine): LyricLine {
     return line;
   }
 
-  // Cap effective singing span on lines followed by long instrumental breaks.
+  // Reserve a natural breath margin at the end of line-only LRC spans and cap singing span
+  // on lines followed by long instrumental breaks so the last word releases before the breath.
   const rawSpan = Math.max(0.2, line.end - line.start);
-  const maxSingingSpan = Math.max(2.5, tokens.length * 0.85);
-  const span = Math.min(rawSpan, maxSingingSpan);
+  const margin =
+    breathMarginSec !== undefined
+      ? Math.max(0, breathMarginSec)
+      : rawSpan > 1.2
+        ? Math.min(0.35, rawSpan * 0.12)
+        : 0;
+  const usableSpan = Math.max(0.2, rawSpan - margin);
+  const maxSingingSpan = Math.max(2.2, tokens.length * 0.65);
+  const span = Math.min(usableSpan, maxSingingSpan);
 
   const weights = tokens.map(estimateWordWeight);
   const totalWeight = weights.reduce((sum, w) => sum + w, 0);

@@ -65,6 +65,7 @@ export {
   planAudioChunks,
   shouldApplyAutoDriftShift,
   stitchChunkLogProbs,
+  trimTrailingWordTailsToVocalActivity,
   viterbiCtcAlign,
   type AlignedCtcToken,
   type AutoDriftShiftGuardParams,

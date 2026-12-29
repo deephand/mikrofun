@@ -3,7 +3,7 @@
  * and exact expanded-state CTC Viterbi forced alignment in pure TypeScript.
  */
 
-import type { AlignmentMode, DriftAnalysis, LyricLine, LyricWord } from '../types/karaoke';
+import type { AlignmentMode, DriftAnalysis, LyricLine, LyricsTrack, LyricWord } from '../types/karaoke';
 import { romanizeForCtc } from './romanize';
 
 const SAMPLE_RATE_16K = 16000;
@@ -389,6 +389,154 @@ export function shouldApplyAutoDriftShift(params: AutoDriftShiftGuardParams): bo
   }
 
   return true;
+}
+
+const LONG_TRAILING_WORD_SEC = 0.9;
+const ADJACENT_LINE_EPS_SEC = 0.05;
+const MIN_TRAILING_WORD_HOLD_SEC = 0.2;
+const RELEASE_SILENCE_SEC = 0.3;
+const MIN_TRIM_DELTA_SEC = 0.05;
+
+/**
+ * Trim over-stretched trailing word tails (e.g. LRCLIB v2 YAML `lyricsfile` final words
+ * whose `end` defaults to `line.end_ms`, or line-only LRC where `line.end === nextLine.start`)
+ * back to the actual vocal release detected by `computeVocalActivityMask`.
+ *
+ * Applies to a line's final word when that word lasts `> 0.9 s` OR when `line.end` meets the
+ * next line's `start` (`|line.end - nextLine.start| <= 0.05 s`), searching within
+ * `[lastWord.start + 0.2, line.end]` and keeping `line.end` consistent.
+ */
+export function trimTrailingWordTailsToVocalActivity(
+  track: LyricsTrack,
+  vocalMono16k: Float32Array,
+): LyricsTrack {
+  if (!track.isSynced || track.lines.length === 0 || vocalMono16k.length === 0) {
+    return track;
+  }
+
+  const vad = computeVocalActivityMask(vocalMono16k);
+  const nFrames = vad.mask.length;
+  if (nFrames === 0 || vad.frameSec <= 0 || vad.activeRatio <= 0) {
+    return track;
+  }
+
+  const audioEndSec = nFrames * vad.frameSec;
+  const releaseSilenceFrames = Math.max(1, Math.round(RELEASE_SILENCE_SEC / vad.frameSec));
+  let anyChanged = false;
+
+  const updatedLines: LyricLine[] = track.lines.map((line, idx) => {
+    const nextLine = track.lines[idx + 1];
+    const abutsNextLine =
+      nextLine !== undefined && Math.abs(line.end - nextLine.start) <= ADJACENT_LINE_EPS_SEC;
+
+    if (line.words.length > 0) {
+      const lastWord = line.words[line.words.length - 1];
+      if (!lastWord) {
+        return line;
+      }
+
+      const wordDur = lastWord.end - lastWord.start;
+      if (wordDur <= LONG_TRAILING_WORD_SEC && !abutsNextLine) {
+        return line;
+      }
+
+      const searchStart = Math.min(line.end, lastWord.start + MIN_TRAILING_WORD_HOLD_SEC);
+      const searchEnd = Math.min(line.end, audioEndSec);
+      if (searchEnd <= searchStart + MIN_TRIM_DELTA_SEC) {
+        return line;
+      }
+
+      const wordStartFrame = Math.max(0, Math.floor(lastWord.start / vad.frameSec));
+      const fStart = Math.max(wordStartFrame, Math.floor(searchStart / vad.frameSec));
+      const fEnd = Math.min(nFrames - 1, Math.floor(searchEnd / vad.frameSec));
+      if (fEnd < fStart) {
+        return line;
+      }
+
+      let seenVoiced = false;
+      let lastVoicedFrame = -1;
+      let silenceRun = 0;
+
+      for (let f = wordStartFrame; f <= fEnd; f++) {
+        if (vad.mask[f] === 1) {
+          seenVoiced = true;
+          lastVoicedFrame = f;
+          silenceRun = 0;
+        } else if (seenVoiced) {
+          silenceRun++;
+          if (f >= fStart && silenceRun >= releaseSilenceFrames) {
+            break;
+          }
+        }
+      }
+
+      if (!seenVoiced || lastVoicedFrame < 0) {
+        return line;
+      }
+
+      const releaseSec = roundSec4(
+        Math.min(line.end, Math.max(searchStart, (lastVoicedFrame + 1) * vad.frameSec)),
+      );
+      if (releaseSec >= lastWord.end - MIN_TRIM_DELTA_SEC) {
+        return line;
+      }
+
+      anyChanged = true;
+      const updatedWords: LyricWord[] = line.words.slice(0, -1);
+      updatedWords.push({ ...lastWord, end: releaseSec });
+      return {
+        ...line,
+        end: Math.max(line.start, releaseSec),
+        words: updatedWords,
+      };
+    }
+
+    // Line-only LRC without word timestamps: trim line.end when it runs flush into nextLine.start.
+    if (!abutsNextLine) {
+      return line;
+    }
+
+    const searchStart = Math.min(line.end, line.start + MIN_TRAILING_WORD_HOLD_SEC);
+    const searchEnd = Math.min(line.end, audioEndSec);
+    if (searchEnd <= searchStart + MIN_TRIM_DELTA_SEC) {
+      return line;
+    }
+
+    const fStart = Math.max(0, Math.floor(searchStart / vad.frameSec));
+    const fEnd = Math.min(nFrames - 1, Math.floor((searchEnd - 0.03) / vad.frameSec));
+    let lastVoicedFrame = -1;
+    for (let f = fEnd; f >= fStart; f--) {
+      if (vad.mask[f] === 1) {
+        lastVoicedFrame = f;
+        break;
+      }
+    }
+    if (lastVoicedFrame < 0) {
+      return line;
+    }
+
+    const releaseSec = roundSec4(
+      Math.min(line.end, Math.max(searchStart, (lastVoicedFrame + 1) * vad.frameSec)),
+    );
+    if (releaseSec >= line.end - MIN_TRIM_DELTA_SEC) {
+      return line;
+    }
+
+    anyChanged = true;
+    return {
+      ...line,
+      end: Math.max(line.start, releaseSec),
+    };
+  });
+
+  if (!anyChanged) {
+    return track;
+  }
+
+  return {
+    ...track,
+    lines: updatedLines,
+  };
 }
 
 /**

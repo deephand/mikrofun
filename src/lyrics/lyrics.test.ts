@@ -38,6 +38,7 @@ import {
   shouldApplyAutoDriftShift,
   stitchChunkLogProbs,
   stringSimilarity,
+  trimTrailingWordTailsToVocalActivity,
   viterbiCtcAlign,
   type FetchLike,
 } from './index';
@@ -201,12 +202,26 @@ lines:
     expect(lines[0]?.words[2]?.end).toBeCloseTo(28.5, 3);
   });
 
-  it('interpolates proportional word timings and shifts tracks immutably', () => {
+  it('interpolates proportional word timings with breath margin and shifts tracks immutably', () => {
     const line: LyricLine = { start: 10, end: 13, text: 'Hey gidi koca dünya', words: [] };
     const withWords = interpolateLineWords(line);
     expect(withWords.words).toHaveLength(4);
     expect(withWords.words[0]?.start).toBeCloseTo(10, 3);
-    expect(withWords.words[3]?.end).toBeCloseTo(13, 3);
+    // Reserves a natural end-of-line breath margin so the final word finishes before line.end
+    expect(withWords.words[3]?.end).toBeLessThan(12.85);
+    expect(withWords.words[3]?.end).toBeGreaterThan(12.0);
+
+    // Mavi Boncuk line-only LRC case (34.58 -> 38.33): "ihtiyaç" finishes before the breath pause
+    const maviLine: LyricLine = {
+      start: 34.58,
+      end: 38.33,
+      text: 'Bu dünyada sevgi büyük ihtiyaç',
+      words: [],
+    };
+    const maviWords = interpolateLineWords(maviLine);
+    expect(maviWords.words).toHaveLength(5);
+    expect(maviWords.words[4]?.word).toBe('ihtiyaç');
+    expect(maviWords.words[4]?.end).toBeLessThanOrEqual(37.95);
 
     const track: LyricsTrack = {
       source: 'lrclib',
@@ -1270,6 +1285,109 @@ describe('ctcAligner', () => {
     for (let i = 1; i < lines.length; i++) {
       expect(lines[i]!.start).toBeGreaterThanOrEqual(lines[i - 1]!.end);
     }
+  });
+
+  it('trims stretched trailing word tails to actual vocal release while preserving short & silent-stem lines', () => {
+    // Synthesize a 15 s vocal stem modeling Mavi Boncuk (p22gH1-VvIs):
+    // - Line 0 (long final word "ihtiyaç" 3.94 -> 5.41, 1.47 s): voice releases at 4.45 s, then silent breath until 5.98 s
+    // - Line 1 (short final word "muhtaç" 7.71 -> 8.10, 0.39 s, gap before next line): MUST NOT be trimmed
+    // - Line 2 (abuts next line: end === nextLine.start = 11.50, voice releases at 10.60 s, early next-line pickup at 11.40 s)
+    // - Line 3 (line-only LRC with words: [], end === nextLine.start = 13.80, voice releases at 12.90 s)
+    // - Line 4 (final line 13.80 -> 14.50)
+    const stem = synthesizeBursts(
+      15.0,
+      [
+        [1.75, 4.45],
+        [5.98, 8.10],
+        [9.0, 10.60],
+        [11.40, 12.90],
+        [13.80, 14.40],
+      ],
+      18.0,
+    );
+
+    const track: LyricsTrack = {
+      source: 'lrclib',
+      isSynced: true,
+      hasWordSync: true,
+      offsetMs: 0,
+      lines: [
+        {
+          start: 1.75,
+          end: 5.41,
+          text: 'Bu dünyada sevgi büyük ihtiyaç',
+          words: [
+            { word: 'Bu', start: 1.75, end: 1.93 },
+            { word: 'dünyada', start: 1.93, end: 2.68 },
+            { word: 'sevgi', start: 2.68, end: 3.40 },
+            { word: 'büyük', start: 3.40, end: 3.94 },
+            { word: 'ihtiyaç', start: 3.94, end: 5.41 },
+          ],
+        },
+        {
+          start: 5.98,
+          end: 8.10,
+          text: 'Herkes sevmeye, sevilmeye muhtaç',
+          words: [
+            { word: 'Herkes', start: 5.98, end: 6.58 },
+            { word: 'sevmeye,', start: 6.58, end: 7.21 },
+            { word: 'sevilmeye', start: 7.21, end: 7.71 },
+            { word: 'muhtaç', start: 7.71, end: 8.10 },
+          ],
+        },
+        {
+          start: 9.0,
+          end: 11.50,
+          text: 'Adjacent line test',
+          words: [
+            { word: 'Adjacent', start: 9.0, end: 9.7 },
+            { word: 'line', start: 9.7, end: 10.1 },
+            { word: 'test', start: 10.1, end: 11.50 },
+          ],
+        },
+        {
+          start: 11.50,
+          end: 13.80,
+          text: 'Line only LRC breath',
+          words: [],
+        },
+        {
+          start: 13.80,
+          end: 14.50,
+          text: 'Final line',
+          words: [{ word: 'Final', start: 13.80, end: 14.50 }],
+        },
+      ],
+      plainLyrics: 'test',
+    };
+
+    const trimmed = trimTrailingWordTailsToVocalActivity(track, stem);
+
+    // Line 0 ("ihtiyaç"): trimmed from 5.41 s down to ~4.45 s, and line.end stays consistent!
+    const l0 = trimmed.lines[0];
+    const l0Last = l0?.words[l0.words.length - 1];
+    expect(l0Last?.word).toBe('ihtiyaç');
+    expect(l0Last?.end).toBeGreaterThanOrEqual(4.35);
+    expect(l0Last?.end).toBeLessThanOrEqual(4.65);
+    expect(l0?.end).toBe(l0Last?.end);
+
+    // Line 1 ("muhtaç", 0.39 s <= 0.9 s and non-adjacent): untouched!
+    expect(trimmed.lines[1]?.end).toBe(8.10);
+    expect(trimmed.lines[1]?.words[3]?.end).toBe(8.10);
+
+    // Line 2 (abuts nextLine.start = 11.50 with early pickup at 11.40): trimmed at ~10.60 s!
+    const l2 = trimmed.lines[2];
+    const l2Last = l2?.words[l2.words.length - 1];
+    expect(l2Last?.end).toBeGreaterThanOrEqual(10.50);
+    expect(l2Last?.end).toBeLessThanOrEqual(10.75);
+    expect(l2?.end).toBe(l2Last?.end);
+
+    // Line 3 (line-only LRC abutting nextLine.start = 13.80): line.end trimmed to ~12.90 s!
+    expect(trimmed.lines[3]?.end).toBeGreaterThanOrEqual(12.80);
+    expect(trimmed.lines[3]?.end).toBeLessThanOrEqual(13.05);
+
+    // Empty vocal stem returns track unchanged
+    expect(trimTrailingWordTailsToVocalActivity(track, new Float32Array(0))).toBe(track);
   });
 });
 
