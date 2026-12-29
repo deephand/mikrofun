@@ -54,9 +54,7 @@ export class StageModalsController {
     this.currentCandidates = candidates.slice(0, 5);
     this.renderLyricsCandidates(this.currentCandidates, activeLrclibId);
 
-    if (initialText) {
-      this.lyricsTextarea.value = initialText;
-    }
+    this.lyricsTextarea.value = initialText;
     this.lyricsBackdrop.classList.remove('hidden');
     this.lyricsBackdrop.classList.add('flex');
     this.autoSizeLyricsTextarea();

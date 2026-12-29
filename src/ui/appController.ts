@@ -15,6 +15,7 @@ import {
   YouTubeBackgroundPlayer,
   downsampleStereoTo16kMono,
   mapYouTubePlayerState,
+  parseYouTubeUrl,
   type PlaybackMonitorMode,
   type TrackAudioBuffers,
 } from '../audio';
@@ -257,6 +258,7 @@ export class KaraokeAppController {
         this.applyMetadataAndLyrics(meta, lyrics, note, confidence, candidates),
       onCachedSongLoaded: (meta, buffers, lyrics, bars, modelId) => {
         this.cancelAiPrecisionSync(false);
+        this.pendingPlainLyrics = null;
         const hasSavedLyrics = Boolean(
           lyrics && (lyrics.lines.length > 0 || lyrics.plainLyrics.trim().length > 0),
         );
@@ -1329,15 +1331,34 @@ export class KaraokeAppController {
     bindStageControls(this.refs, {
       onSubmitYouTubeUrl: (url) => {
         this.setSettingsOpen(false);
-        this.cancelAiPrecisionSync(false);
-        this.activeLyricCandidates = [];
-        this.activeLyricConfidence = 'none';
-        this.activeLyricDurationSec = undefined;
-        this.activeLyricDurationMismatchReason = null;
-        this.knownVideoDurationSec = 0;
-        this.lyricsConfirmedByUser = false;
-        setMicReadyPromptVisible(this.refs, false);
-        setLyricsConfirmPromptVisible(this.refs, false);
+        if (parseYouTubeUrl(url)) {
+          this.cancelAiPrecisionSync(false);
+          if (this.playback.getIsPlaying()) {
+            this.wasPlayingLastFrame = false;
+            void this.playback.pause();
+            this.ytPlayer.pause();
+            updatePlayPauseButton(this.refs, 'idle');
+          }
+          this.pendingPlainLyrics = null;
+          this.activeLyricsTrack = null;
+          this.activeLyricsPlain = '';
+          this.romajiEnrichmentSeq += 1;
+          this.activeLyricCandidates = [];
+          this.activeLyricConfidence = 'none';
+          this.activeLyricDurationSec = undefined;
+          this.activeLyricDurationMismatchReason = null;
+          this.knownVideoDurationSec = 0;
+          this.lyricsConfirmedByUser = false;
+          this.lyricUserOffsetMs = 0;
+          this.syncLyricOffsetUi();
+          this.captureFlow.setManualLyricsOverride(null);
+          this.captureFlow.setPendingPlainLyrics(null);
+          this.lyricsOverlay.setTrack(null, 0);
+          this.updateLyricsPresenceUi(false);
+          this.syncAiPrecisionSettingsUi();
+          setMicReadyPromptVisible(this.refs, false);
+          setLyricsConfirmPromptVisible(this.refs, false);
+        }
         void this.captureFlow.startFromYouTubeUrl(url, this.resolveActiveModelUrl(), this.advancedSeparation);
       },
       onTogglePlayPause: () => void this.togglePlayPause(),

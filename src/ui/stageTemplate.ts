@@ -237,8 +237,8 @@ function buildHeaderMarkup(): string {
                       <button type="button" data-testid="lyric-offset-inc" aria-label="0.1 seconds later" class="w-6 h-6 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-200 inline-flex items-center justify-center shrink-0 cursor-pointer">+</button>
                     </div>
                     <div class="flex justify-between text-[11px] text-zinc-400 px-0.5">
-                      <span>← Earlier</span>
-                      <span>Later →</span>
+                      <span>← Lyrics earlier</span>
+                      <span>Lyrics later →</span>
                     </div>
                   </div>
                   <div class="space-y-1">

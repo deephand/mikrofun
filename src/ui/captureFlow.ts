@@ -321,6 +321,9 @@ export class RollingCaptureController {
 
     await this.abortActiveCapture();
     const mySession = ++this.sessionSeq;
+    this.manualLyricsOverride = null;
+    this.pendingPlainLyrics = null;
+    this.activeLyrics = null;
 
     // Fast local OPFS lookup (< 5 ms on disk, zero remote fetch before user-activation)
     const cached = await this.cache.loadSong(ref.videoId);
@@ -585,6 +588,9 @@ export class RollingCaptureController {
       return;
     }
     await this.abortActiveCapture();
+    this.manualLyricsOverride = null;
+    this.pendingPlainLyrics = null;
+    this.activeLyrics = cached.lyrics ?? null;
     const buffers = await materializeCachedBuffers(cached);
     this.callbacks.onCachedSongLoaded(
       cached.entry.metadata,
@@ -603,6 +609,9 @@ export class RollingCaptureController {
     }
     this.isRecordingSingleTab = false;
     this.isFinalizing = false;
+    this.manualLyricsOverride = null;
+    this.pendingPlainLyrics = null;
+    this.activeLyrics = null;
     this.tabCapture?.stop();
     this.tabCapture = null;
     this.initializedModelKey = null;
