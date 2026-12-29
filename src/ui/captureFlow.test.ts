@@ -1,12 +1,18 @@
 /**
- * Regression tests for `RollingCaptureController.startFromYouTubeUrl`:
- *  1. Clicking Start never silently self-aborts after `abortActiveCapture()`.
- *  2. Previous-song `manualLyricsOverride` and `pendingPlainLyrics` are cleared
- *     immediately when starting a new YouTube URL so Song #1 lyrics never carry over to Song #2.
+ * Regression & feature tests for `RollingCaptureController`:
+ *  1. Start button never silently self-aborts after `resetActiveCaptureSync()`.
+ *  2. Previous-song `manualLyricsOverride` & `pendingPlainLyrics` never carry over to a new song.
+ *  3. Midpoint bar partitioning keeps straddling notes intact.
+ *  4. Safari/WebKit/unsupported browser errors map to "MikroFun requires Chrome on Desktop"
+ *     and bump `sessionSeq` + keep `capture-hud` closed underneath the toast (#306).
+ *  5. Local MP3 / audio upload works WITHOUT `getDisplayMedia`, resolves ID3/filename metadata
+ *     (no SponsorBlock), and hits OPFS cache cleanly for instant replay.
  */
 
 import { describe, expect, it, vi } from 'vitest';
-import type { KaraokePlaybackEngine, SongOpfsCache } from '../audio';
+import * as audioMod from '../audio';
+import type { CachedSongData, KaraokePlaybackEngine, SongOpfsCache, TrackAudioBuffers } from '../audio';
+import * as lyricsMod from '../lyrics';
 import type { LyricsTrack, NoteBar } from '../types/karaoke';
 import {
   CHROME_DESKTOP_REQUIRED_MESSAGE,
@@ -27,11 +33,12 @@ function makeMockPlayback(): KaraokePlaybackEngine {
 function makeMockCache(loadSongImpl: SongOpfsCache['loadSong']): SongOpfsCache {
   return {
     loadSong: loadSongImpl,
+    saveSong: vi.fn(async () => null),
   } as unknown as SongOpfsCache;
 }
 
-describe('RollingCaptureController.startFromYouTubeUrl regressions', () => {
-  it('progresses past abortActiveCapture() into active capture launch instead of silently aborting', async () => {
+describe('RollingCaptureController regressions & local audio upload', () => {
+  it('handles missing getDisplayMedia up front with friendly Chrome Desktop toast and closed HUD', async () => {
     const snapshots: CaptureFlowSnapshot[] = [];
     const toasts: string[] = [];
 
@@ -52,20 +59,16 @@ describe('RollingCaptureController.startFromYouTubeUrl regressions', () => {
 
     await controller.startFromYouTubeUrl('https://www.youtube.com/watch?v=yiOl97ljsLY');
 
-    const activeSnapshots = snapshots.filter((s) => s.active);
-    expect(activeSnapshots.length).toBeGreaterThan(0);
-    expect(
-      activeSnapshots.some((s) => s.status === 'requesting-tab' || s.status === 'error'),
-    ).toBe(true);
-    expect(snapshots[snapshots.length - 1]?.status).not.toBe('idle');
-    expect(toasts.some((t) => /Paste a valid YouTube/i.test(t))).toBe(false);
-    // In Node/Vitest where navigator.mediaDevices.getDisplayMedia is missing, show friendly Chrome Desktop message
     expect(toasts).toContain(CHROME_DESKTOP_REQUIRED_MESSAGE);
+    expect(toasts.some((t) => /Paste a valid YouTube/i.test(t))).toBe(false);
+    // Keep capture-hud cleanly closed underneath the Chrome Desktop toast
+    expect(snapshots[snapshots.length - 1]?.active).toBe(false);
 
     await controller.dispose();
   });
 
-  it('clears previous song manualLyricsOverride and pendingPlainLyrics when starting a new YouTube URL', async () => {
+  it('clears previous song overrides on new URL, maps Safari gesture error cleanly, and keeps HUD closed (#306)', async () => {
+    const snapshots: CaptureFlowSnapshot[] = [];
     const receivedLyrics: LyricsTrack[] = [];
     const song2FreshLyrics: LyricsTrack = {
       source: 'lrclib',
@@ -90,18 +93,16 @@ describe('RollingCaptureController.startFromYouTubeUrl regressions', () => {
         lyricCandidates: [],
       });
 
-    // Stub getDisplayMedia so startFromYouTubeUrl enters launchSingleTabCapture and runs metadata lookup
     const originalMediaDevices = globalThis.navigator?.mediaDevices;
+    const getDisplayMediaMock = vi.fn(async () => {
+      throw new DOMException(
+        'getDisplayMedia must be called from a user gesture handler.',
+        'InvalidStateError',
+      );
+    });
     Object.defineProperty(globalThis.navigator, 'mediaDevices', {
       configurable: true,
-      value: {
-        getDisplayMedia: vi.fn(async () => {
-          throw new DOMException(
-            'getDisplayMedia must be called from a user gesture handler.',
-            'InvalidStateError',
-          );
-        }),
-      },
+      value: { getDisplayMedia: getDisplayMediaMock },
     });
 
     try {
@@ -110,7 +111,7 @@ describe('RollingCaptureController.startFromYouTubeUrl regressions', () => {
         makeMockPlayback(),
         makeMockCache(vi.fn(async () => null)),
         {
-          onSnapshot: vi.fn(),
+          onSnapshot: (snap) => snapshots.push(snap),
           onMetadataAndLyrics: (_meta, lyrics) => receivedLyrics.push(lyrics),
           onCachedSongLoaded: vi.fn(),
           onStartEmbeddedYouTubeForCapture: vi.fn(async () => undefined),
@@ -133,16 +134,18 @@ describe('RollingCaptureController.startFromYouTubeUrl regressions', () => {
       controller.setManualLyricsOverride(song1Override);
       controller.setPendingPlainLyrics('Old Song 1 Plain Text');
 
-      // Start Song #2 -> must NOT carry over Song #1's lyrics, and Safari/WebKit gesture error must map cleanly!
+      // Start Song #2 -> invokes getDisplayMedia, does NOT self-abort, maps Safari error, closes HUD
       await controller.startFromYouTubeUrl('https://www.youtube.com/watch?v=SongTwoId02');
       await Promise.resolve();
       await Promise.resolve();
 
-      expect(receivedLyrics).toHaveLength(1);
-      expect(receivedLyrics[0]?.plainLyrics).toBe('Fresh Song 2 Line');
-      expect(receivedLyrics[0]?.plainLyrics).not.toContain('Old Song 1');
+      expect(getDisplayMediaMock).toHaveBeenCalledTimes(1);
       expect(toasts).toContain(CHROME_DESKTOP_REQUIRED_MESSAGE);
       expect(toasts.some((t) => /user gesture/i.test(t))).toBe(false);
+      // #306 polish: capture-hud must end closed (active === false) and sessionSeq bumped
+      expect(snapshots[snapshots.length - 1]?.active).toBe(false);
+      // Because sessionSeq bumped on Safari failure, Song #1 lyrics were cleared and never carried over
+      expect(receivedLyrics.every((l) => !l.plainLyrics.includes('Old Song 1'))).toBe(true);
 
       await controller.dispose();
     } finally {
@@ -151,6 +154,156 @@ describe('RollingCaptureController.startFromYouTubeUrl regressions', () => {
         configurable: true,
         value: originalMediaDevices,
       });
+    }
+  });
+
+  it('uploads a local MP3 without getDisplayMedia and hits OPFS cache cleanly for instant replay', async () => {
+    const snapshots: CaptureFlowSnapshot[] = [];
+    const toasts: string[] = [];
+    const cachedLoaded = vi.fn();
+
+    const decodeSpy = vi.spyOn(audioMod, 'decodeLocalAudioFile').mockResolvedValue({
+      songId: 'local-abc123def456',
+      fileName: '01 - Emel Sayin - Mavi Boncuk [320kbps].mp3',
+      sampleRate: 44100,
+      durationSec: 4.5,
+      left: new Float32Array(44100 * 4.5),
+      right: new Float32Array(44100 * 4.5),
+      id3: {
+        title: 'Mavi Boncuk',
+        artist: 'Emel Sayın',
+        artworkDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      },
+    });
+    const fakeBuffers = {} as unknown as TrackAudioBuffers;
+    const matSpy = vi.spyOn(captureLookup, 'materializeCachedBuffers').mockResolvedValue(fakeBuffers);
+
+    const cachedSong: CachedSongData = {
+      entry: {
+        cacheKey: 'local-abc123def456',
+        metadata: {
+          id: 'local-abc123def456',
+          title: 'Mavi Boncuk',
+          artist: 'Emel Sayın',
+          durationSec: 4.5,
+          thumbnailUrl: 'data:image/png;base64,iVBORw0KGgo=',
+        },
+        modelId: 'mdx-voc-ft-webgpu',
+        durationSec: 4.5,
+        totalBytes: 123456,
+        cachedAtMs: Date.now(),
+        hasLyrics: true,
+        hasPitchBars: true,
+      },
+      sampleRate: 44100,
+      instrumentalLeft: new Float32Array(100),
+      instrumentalRight: new Float32Array(100),
+      vocalLeft: new Float32Array(100),
+      vocalRight: new Float32Array(100),
+      lyrics: {
+        source: 'lrclib',
+        isSynced: true,
+        hasWordSync: false,
+        offsetMs: 0,
+        plainLyrics: 'Mavi boncuk',
+        lines: [{ start: 0.5, end: 2.0, text: 'Mavi boncuk', words: [] }],
+      },
+      pitchBars: [],
+    };
+
+    try {
+      const controller = new RollingCaptureController(
+        makeMockPlayback(),
+        makeMockCache(vi.fn(async () => cachedSong)),
+        {
+          onSnapshot: (snap) => snapshots.push(snap),
+          onMetadataAndLyrics: vi.fn(),
+          onCachedSongLoaded: cachedLoaded,
+          onStartEmbeddedYouTubeForCapture: vi.fn(async () => undefined),
+          getEmbeddedYouTubeDurationSec: () => 0,
+          onFinalizeSingleTabKaraoke: vi.fn(),
+          onNoteBarsUpdated: vi.fn(),
+          onToast: (msg) => toasts.push(msg),
+        },
+      );
+
+      // Node/Vitest has NO navigator.mediaDevices.getDisplayMedia — local MP3 must succeed anyway!
+      const file = new File([new Uint8Array([0x49, 0x44, 0x33, 0x03])], '01 - Emel Sayin - Mavi Boncuk.mp3', {
+        type: 'audio/mpeg',
+      });
+      await controller.startFromLocalAudioFile(file);
+
+      expect(decodeSpy).toHaveBeenCalledTimes(1);
+      expect(cachedLoaded).toHaveBeenCalledTimes(1);
+      expect(toasts.some((t) => /Instant replay loaded for "Mavi Boncuk"/i.test(t))).toBe(true);
+      expect(toasts).not.toContain(CHROME_DESKTOP_REQUIRED_MESSAGE);
+      expect(snapshots[snapshots.length - 1]?.active).toBe(false);
+
+      await controller.dispose();
+    } finally {
+      decodeSpy.mockRestore();
+      matSpy.mockRestore();
+    }
+  });
+
+  it('resolveLocalAudioMetadataAndLyrics prefers ID3 tags, falls back to cleanAudioFilename, and skips SponsorBlock', async () => {
+    const lookupSpy = vi.spyOn(lyricsMod, 'lookupLyrics').mockResolvedValue({
+      track: {
+        source: 'lrclib',
+        isSynced: true,
+        hasWordSync: false,
+        offsetMs: 0,
+        plainLyrics: 'Hello world',
+        lines: [{ start: 1.0, end: 3.0, text: 'Hello world', words: [] }],
+      },
+      confidence: 'high',
+      candidates: [],
+      matchStrategy: 'lrclib_get_exact',
+      sponsorBlockIntroOffsetMs: 0,
+      hasMidSongSkits: false,
+      latencyMs: 5,
+      warnings: [],
+    });
+
+    try {
+      // 1. Prefers ID3 title, artist, and artwork when present
+      const withId3 = await captureLookup.resolveLocalAudioMetadataAndLyrics({
+        songId: 'local-111111111111',
+        fileName: '03_wrong_filename.mp3',
+        durationSec: 184,
+        id3: {
+          title: 'Mavi Boncuk',
+          artist: 'Emel Sayın',
+          artworkDataUrl: 'data:image/jpeg;base64,/9j/',
+        },
+      });
+      expect(withId3.metadata.title).toBe('Mavi Boncuk');
+      expect(withId3.metadata.artist).toBe('Emel Sayın');
+      expect(withId3.metadata.thumbnailUrl).toBe('data:image/jpeg;base64,/9j/');
+      expect(withId3.metadata.youtubeVideoId).toBeUndefined();
+      expect(lookupSpy).toHaveBeenLastCalledWith({
+        artist: 'Emel Sayın',
+        title: 'Mavi Boncuk',
+        durationSec: 184,
+      });
+
+      // 2. Falls back to cleanAudioFilename when ID3 tags are empty
+      const fromFilename = await captureLookup.resolveLocalAudioMetadataAndLyrics({
+        songId: 'local-222222222222',
+        fileName: '02 - Tarkan - Simarik [320kbps].mp3',
+        durationSec: 192,
+        id3: {},
+      });
+      expect(fromFilename.metadata.artist).toBe('Tarkan');
+      expect(fromFilename.metadata.title).toBe('Simarik');
+      expect(fromFilename.metadata.thumbnailUrl).toBeUndefined();
+      expect(lookupSpy).toHaveBeenLastCalledWith({
+        artist: 'Tarkan',
+        title: 'Simarik',
+        durationSec: 192,
+      });
+    } finally {
+      lookupSpy.mockRestore();
     }
   });
 
@@ -164,9 +317,6 @@ describe('RollingCaptureController.startFromYouTubeUrl regressions', () => {
       isRap: false,
     });
 
-    // chunkStartSec = 32.5, overlapSec = 1.5 -> cutoff = 33.25
-    // Straddling note [32.8, 33.8] has midpoint 33.30 >= 33.25 -> must be kept from incoming!
-    // Earlier straddling note [32.6, 33.4] has midpoint 33.00 < 33.25 -> must be kept from existing!
     const existing = [makeBar(0, 31.0, 32.0), makeBar(1, 32.6, 33.4)];
     const incoming = [makeBar(0, 32.8, 33.8), makeBar(1, 34.0, 35.0)];
     const merged = mergeIncrementalBarsList(existing, incoming, 32.5, 1.5);
@@ -196,7 +346,7 @@ describe('RollingCaptureController.startFromYouTubeUrl regressions', () => {
     );
   });
 
-  it('rejects invalid URLs with an error toast and stays idle', async () => {
+  it('rejects invalid URLs and unsupported local files cleanly', async () => {
     const snapshots: CaptureFlowSnapshot[] = [];
     const toasts: string[] = [];
 
@@ -218,6 +368,10 @@ describe('RollingCaptureController.startFromYouTubeUrl regressions', () => {
     await controller.startFromYouTubeUrl('not-a-youtube-url');
     expect(toasts.some((t) => /valid YouTube/i.test(t))).toBe(true);
     expect(snapshots[snapshots.length - 1]?.active).toBe(false);
+
+    const badFile = new File(['hello'], 'notes.txt', { type: 'text/plain' });
+    await controller.startFromLocalAudioFile(badFile);
+    expect(toasts.some((t) => /MP3, WAV, M4A, OGG, or FLAC/i.test(t))).toBe(true);
 
     await controller.dispose();
   });

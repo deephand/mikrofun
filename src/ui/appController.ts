@@ -387,10 +387,15 @@ export class KaraokeAppController {
       false,
     );
 
-    // Mute, pause, and rewind the embedded YouTube backdrop cleanly to 0:00 ready for Play
-    this.ytPlayer.mute();
-    this.ytPlayer.pause();
-    this.ytPlayer.seekTo(0);
+    if (result.metadata.youtubeVideoId) {
+      // Mute, pause, and rewind the embedded YouTube backdrop cleanly to 0:00 ready for Play
+      this.ytPlayer.mute();
+      this.ytPlayer.pause();
+      this.ytPlayer.seekTo(0);
+    } else {
+      this.refs.ytBackdropLayer.style.opacity = '0';
+      this.handleYouTubeStatusChange('ambient-fallback');
+    }
     this.hasStartedPlayback = false;
     this.hasLoadedTrack = true;
     this.wasPlayingLastFrame = false;
@@ -1248,6 +1253,9 @@ export class KaraokeAppController {
     this.activeThumbnailUrl = url;
     if (!url || !this.videoBackgroundVisible) {
       this.refs.ambientThumbnail.style.opacity = '0';
+      if (!url) {
+        this.refs.ambientThumbnail.removeAttribute('src');
+      }
       return;
     }
     this.refs.ambientThumbnail.src = url;
@@ -1255,6 +1263,7 @@ export class KaraokeAppController {
   }
 
   private applyVideoBackgroundVisibility(): void {
+    const hasYouTube = Boolean(this.activeSongMetadata?.youtubeVideoId);
     this.refs.ytBackdropLayer.classList.toggle('hidden', !this.videoBackgroundVisible);
     this.refs.ambientThumbnail.classList.toggle('hidden', !this.videoBackgroundVisible);
     if (!this.videoBackgroundVisible) {
@@ -1262,7 +1271,8 @@ export class KaraokeAppController {
       this.refs.ambientThumbnail.style.opacity = '0';
       return;
     }
-    this.refs.ytBackdropLayer.style.opacity = this.ytPlayer.isAdOrUnsynced() ? '0' : '1';
+    this.refs.ytBackdropLayer.style.opacity =
+      hasYouTube && !this.ytPlayer.isAdOrUnsynced() ? '1' : '0';
     this.setAmbientThumbnail(this.activeThumbnailUrl);
   }
 
@@ -1354,39 +1364,59 @@ export class KaraokeAppController {
     else this.modals.renderCacheEntries(entries, available);
   }
 
+  private resetStageForNewSource(destroyYouTube = false): void {
+    this.cancelAiPrecisionSync(false);
+    if (this.playback.getIsPlaying()) {
+      this.wasPlayingLastFrame = false;
+      void this.playback.pause();
+      this.ytPlayer.pause();
+      updatePlayPauseButton(this.refs, 'idle');
+    }
+    if (destroyYouTube) {
+      this.clearYtFallbackTimer();
+      this.ytPlayer.destroy();
+      this.refs.ytBackdropLayer.style.opacity = '0';
+      this.handleYouTubeStatusChange('ambient-fallback');
+    }
+    this.pendingPlainLyrics = null;
+    this.activeLyricsTrack = null;
+    this.activeLyricsPlain = '';
+    this.romajiEnrichmentSeq += 1;
+    this.activeLyricCandidates = [];
+    this.activeLyricConfidence = 'none';
+    this.activeLyricDurationSec = undefined;
+    this.activeLyricDurationMismatchReason = null;
+    this.knownVideoDurationSec = 0;
+    this.lyricsConfirmedByUser = false;
+    this.lyricUserOffsetMs = 0;
+    this.syncLyricOffsetUi();
+    this.captureFlow.setManualLyricsOverride(null);
+    this.captureFlow.setPendingPlainLyrics(null);
+    this.lyricsOverlay.setTrack(null, 0);
+    this.updateLyricsPresenceUi(false);
+    this.syncAiPrecisionSettingsUi();
+    setMicReadyPromptVisible(this.refs, false);
+    setLyricsConfirmPromptVisible(this.refs, false);
+  }
+
   private wireControls(): void {
     bindStageControls(this.refs, {
       onSubmitYouTubeUrl: (url) => {
         this.setSettingsOpen(false);
         if (parseYouTubeUrl(url)) {
-          this.cancelAiPrecisionSync(false);
-          if (this.playback.getIsPlaying()) {
-            this.wasPlayingLastFrame = false;
-            void this.playback.pause();
-            this.ytPlayer.pause();
-            updatePlayPauseButton(this.refs, 'idle');
-          }
-          this.pendingPlainLyrics = null;
-          this.activeLyricsTrack = null;
-          this.activeLyricsPlain = '';
-          this.romajiEnrichmentSeq += 1;
-          this.activeLyricCandidates = [];
-          this.activeLyricConfidence = 'none';
-          this.activeLyricDurationSec = undefined;
-          this.activeLyricDurationMismatchReason = null;
-          this.knownVideoDurationSec = 0;
-          this.lyricsConfirmedByUser = false;
-          this.lyricUserOffsetMs = 0;
-          this.syncLyricOffsetUi();
-          this.captureFlow.setManualLyricsOverride(null);
-          this.captureFlow.setPendingPlainLyrics(null);
-          this.lyricsOverlay.setTrack(null, 0);
-          this.updateLyricsPresenceUi(false);
-          this.syncAiPrecisionSettingsUi();
-          setMicReadyPromptVisible(this.refs, false);
-          setLyricsConfirmPromptVisible(this.refs, false);
+          this.resetStageForNewSource(false);
         }
         void this.captureFlow.startFromYouTubeUrl(url, this.resolveActiveModelUrl(), this.advancedSeparation);
+      },
+      onUploadLocalAudioFile: (file) => {
+        this.setSettingsOpen(false);
+        this.refs.youtubeInput.value = file.name;
+        this.resetStageForNewSource(true);
+        void this.captureFlow.startFromLocalAudioFile(
+          file,
+          this.resolveActiveModelUrl(),
+          this.advancedSeparation,
+        );
       },
       onTogglePlayPause: () => void this.togglePlayPause(),
       onJumpToVocals: () => this.seekTo(Math.max(0, this.activeVocalEntrySec - 0.8)),
@@ -1597,8 +1627,9 @@ export class KaraokeAppController {
         if (ytDur > 0 && Math.abs(ytDur - this.knownVideoDurationSec) >= 1) {
           this.evaluateActiveLyricsForVideoDuration(ytDur);
         }
+        const hasYouTube = Boolean(this.activeSongMetadata?.youtubeVideoId);
         this.refs.ytBackdropLayer.style.opacity =
-          this.videoBackgroundVisible && !this.ytPlayer.isAdOrUnsynced() ? '1' : '0';
+          hasYouTube && this.videoBackgroundVisible && !this.ytPlayer.isAdOrUnsynced() ? '1' : '0';
         this.refreshLiveStatusPill();
       }
 

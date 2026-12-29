@@ -25,9 +25,12 @@ import {
   OverlapAddStitcher,
   RollingTabCapture,
   SongOpfsCache,
+  decodeLocalAudioFile,
   downsampleStereoTo16kMono,
+  isSupportedLocalAudioFile,
   isWebGpuAvailable,
   parseYouTubeUrl,
+  sliceStereoBufferToChunks,
   type SeparatorStatus,
   type TrackAudioBuffers,
 } from '../audio';
@@ -35,6 +38,7 @@ import {
   alignLyricsTrackWithCtcModel,
   applyOffsetToTrack,
   autoSyncPlainLyricsToVocals,
+  cleanAudioFilename,
   detectLyricsDrift,
   findFirstVocalOnsetSec,
   shouldApplyAutoDriftShift,
@@ -56,7 +60,11 @@ import type {
   YouTubePlaybackStatus,
   YouTubeVideoRef,
 } from '../types/karaoke';
-import { materializeCachedBuffers, resolveYouTubeMetadataAndLyrics } from './captureLookup';
+import {
+  materializeCachedBuffers,
+  resolveLocalAudioMetadataAndLyrics,
+  resolveYouTubeMetadataAndLyrics,
+} from './captureLookup';
 import {
   describeCaptureFlowMessage,
   resolveCaptureStageStep,
@@ -157,6 +165,7 @@ export interface CaptureFlowSnapshot {
   readonly totalDurationSec?: number;
   readonly ytRecordingStatus?: YouTubePlaybackStatus;
   readonly advancedSeparation?: boolean;
+  readonly isLocalFile?: boolean;
   readonly errorMessage?: string;
   readonly aiSyncProgress?: {
     readonly message: string;
@@ -240,6 +249,8 @@ export class RollingCaptureController {
   private targetSongDurationSec = 0;
   private ytRecordingStatus: YouTubePlaybackStatus = 'idle';
   private isRecordingSingleTab = false;
+  private isLocalFileSession = false;
+  private localStopRequested = false;
   private isFinalizing = false;
   private separationQueue: Promise<void> = Promise.resolve();
   private sessionSeq = 0;
@@ -431,14 +442,273 @@ export class RollingCaptureController {
 
     if (!isDesktopChromeCaptureSupported()) {
       this.callbacks.onToast(CHROME_DESKTOP_REQUIRED_MESSAGE, 'error');
-      this.emitStatus('error', CHROME_DESKTOP_REQUIRED_MESSAGE, 0, {
-        stageStep: 3,
-        errorMessage: CHROME_DESKTOP_REQUIRED_MESSAGE,
-      });
+      this.emitIdle();
       return;
     }
 
     await this.launchSingleTabCapture(ref, optionalOnnxModelUrl, mySession);
+  }
+
+  /**
+   * Decode and separate a locally uploaded MP3 / audio file at full speed without
+   * `getDisplayMedia` (works on Chrome, Safari, and Firefox).
+   */
+  public async startFromLocalAudioFile(
+    file: File,
+    optionalOnnxModelUrl?: string,
+    advancedSeparation = false,
+  ): Promise<void> {
+    if (!isSupportedLocalAudioFile(file)) {
+      this.callbacks.onToast('Please choose an MP3, WAV, M4A, OGG, or FLAC audio file.', 'error');
+      return;
+    }
+
+    this.advancedSeparationEnabled = advancedSeparation;
+    this.resetActiveCaptureSync();
+    const mySession = ++this.sessionSeq;
+    this.isLocalFileSession = true;
+    this.localStopRequested = false;
+    this.manualLyricsOverride = null;
+    this.pendingPlainLyrics = null;
+    this.activeLyrics = null;
+
+    const { requestedModelId, modelKey } = this.resolveModelSelection(
+      optionalOnnxModelUrl,
+      advancedSeparation,
+    );
+    this.modelReady = this.initializedModelKey === modelKey && this.separator.getStatus().initialized;
+    this.lyricsReady = false;
+
+    this.emitStatus('requesting-tab', 'Reading audio file…', 0, { stageStep: 3 });
+
+    let decoded: Awaited<ReturnType<typeof decodeLocalAudioFile>>;
+    try {
+      decoded = await decodeLocalAudioFile(file);
+    } catch (err) {
+      if (mySession !== this.sessionSeq) return;
+      this.sessionSeq += 1;
+      const msg =
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : 'Could not decode this audio file. Try another MP3 or WAV file.';
+      this.callbacks.onToast(msg, 'error');
+      this.emitStatus('error', msg, 0, { stageStep: 3, errorMessage: msg });
+      this.isLocalFileSession = false;
+      return;
+    }
+
+    if (mySession !== this.sessionSeq) return;
+
+    // Fast OPFS cache hit if this exact file was already separated with the requested model
+    const cached = await this.cache.loadSong(decoded.songId);
+    if (mySession !== this.sessionSeq) return;
+
+    if (cached && (!advancedSeparation || cached.entry.modelId === requestedModelId)) {
+      const buffers = await materializeCachedBuffers(cached);
+      if (mySession !== this.sessionSeq) return;
+      this.isLocalFileSession = false;
+      this.emitIdle();
+      this.callbacks.onCachedSongLoaded(
+        cached.entry.metadata,
+        buffers,
+        cached.lyrics ?? null,
+        cached.pitchBars ?? [],
+        cached.entry.modelId,
+      );
+      this.callbacks.onToast(`Instant replay loaded for "${cached.entry.metadata.title}".`, 'success');
+      if (!cached.lyrics) {
+        void resolveLocalAudioMetadataAndLyrics({
+          songId: decoded.songId,
+          fileName: decoded.fileName,
+          durationSec: cached.entry.durationSec,
+          id3: decoded.id3,
+        }).then((resolved) => {
+          if (mySession === this.sessionSeq) {
+            this.callbacks.onMetadataAndLyrics(
+              resolved.metadata,
+              resolved.lyrics,
+              resolved.sponsorBlockNote,
+              resolved.lyricConfidence,
+              resolved.lyricCandidates,
+            );
+          }
+        });
+      }
+      return;
+    }
+
+    const cleanedName = cleanAudioFilename(decoded.fileName);
+    const initialTitle =
+      decoded.id3.title?.trim() || cleanedName.title || decoded.fileName.trim() || 'Local Audio';
+    const initialArtist = decoded.id3.artist?.trim() || cleanedName.artist || 'Local Audio';
+    this.activeMetadata = {
+      id: decoded.songId,
+      title: initialTitle,
+      artist: initialArtist,
+      durationSec: decoded.durationSec,
+      ...(decoded.id3.artworkDataUrl ? { thumbnailUrl: decoded.id3.artworkDataUrl } : {}),
+    };
+    this.targetSongDurationSec = decoded.durationSec;
+    this.lastCapturedSec = decoded.durationSec;
+    this.separatedDurationSec = 0;
+    this.accumulatedBars = [];
+    this.stitcher = null;
+
+    // 1. Resolve lyrics in parallel (no SponsorBlock for local files)
+    const lyricsPromise = resolveLocalAudioMetadataAndLyrics({
+      songId: decoded.songId,
+      fileName: decoded.fileName,
+      durationSec: decoded.durationSec,
+      id3: decoded.id3,
+    })
+      .then((resolved) => {
+        if (mySession !== this.sessionSeq) return;
+        this.activeMetadata = resolved.metadata;
+        const effectiveLyrics = this.manualLyricsOverride ?? resolved.lyrics;
+        if (!this.pendingPlainLyrics) {
+          this.activeLyrics = effectiveLyrics;
+        }
+        this.lyricsReady = true;
+        this.callbacks.onMetadataAndLyrics(
+          resolved.metadata,
+          effectiveLyrics,
+          resolved.sponsorBlockNote,
+          resolved.lyricConfidence,
+          resolved.lyricCandidates,
+        );
+        if (this.lastEmittedStatus !== 'idle') {
+          this.reemitCurrentSnapshot();
+        }
+      })
+      .catch(() => {
+        if (mySession !== this.sessionSeq) return;
+        this.lyricsReady = true;
+        if (this.lastEmittedStatus !== 'idle') {
+          this.reemitCurrentSnapshot();
+        }
+      });
+
+    // 2. Ensure AI separation model is ready (0 ms if already preloaded)
+    try {
+      await this.ensureSeparatorInitialized(optionalOnnxModelUrl, !this.modelReady, mySession);
+    } catch (err) {
+      if (mySession !== this.sessionSeq) return;
+      this.sessionSeq += 1;
+      this.isLocalFileSession = false;
+      const msg =
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : 'Unable to initialize vocal separation right now.';
+      this.callbacks.onToast(msg, 'error');
+      this.emitStatus('error', msg, 0, { stageStep: 1, errorMessage: msg });
+      return;
+    }
+
+    if (mySession !== this.sessionSeq) return;
+
+    // 3. Slice stereo PCM into overlapping chunks and separate sequentially at full speed
+    const chunks = sliceStereoBufferToChunks(
+      decoded.left,
+      decoded.right,
+      decoded.sampleRate,
+      CHUNK_DURATION_SEC,
+      CHUNK_OVERLAP_SEC,
+    );
+    const maxCapacitySec = Math.max(60, Math.ceil(decoded.durationSec) + 30);
+
+    for (let i = 0; i < chunks.length; i++) {
+      if (mySession !== this.sessionSeq) return;
+      if (this.localStopRequested && this.separatedDurationSec > 0) {
+        break;
+      }
+      const chunk = chunks[i];
+      if (!chunk) continue;
+
+      this.pendingChunks = chunks.length - i;
+      const pctBefore =
+        this.separatedDurationSec > 0
+          ? Math.min(
+              99,
+              Math.max(1, Math.round((this.separatedDurationSec / Math.max(0.1, decoded.durationSec)) * 100)),
+            )
+          : 0;
+      this.emitStatus(
+        'buffering-initial',
+        pctBefore > 0 ? `Separating vocals… ${pctBefore}%` : 'Separating vocals…',
+        decoded.durationSec,
+        { stageStep: 4 },
+      );
+
+      try {
+        const separated = await this.separator.separate(chunk);
+        if (mySession !== this.sessionSeq) return;
+
+        if (!this.stitcher) {
+          this.stitcher = new OverlapAddStitcher(
+            separated.sampleRate,
+            CHUNK_OVERLAP_SEC,
+            maxCapacitySec,
+          );
+        }
+        this.stitcher.appendChunk(separated);
+
+        const activeLyrics = this.getActiveLyricsSnapshot();
+        const melody = extractMelodyFromVocalStem(separated.vocalMono16k, 16000, separated.startSec, {
+          includeRapBars: !this.isPreviewDsp,
+          clarityMin: this.melodyClarityMin,
+          ...(this.isPreviewDsp && activeLyrics?.isSynced && activeLyrics.lines.length > 0
+            ? { activeIntervals: activeLyrics.lines }
+            : {}),
+        });
+        this.mergeIncrementalBars(melody.bars, separated.startSec);
+
+        this.separatedDurationSec = Math.min(
+          decoded.durationSec,
+          Math.max(this.separatedDurationSec, chunk.startSec + chunk.durationSec),
+        );
+        this.pendingChunks = Math.max(0, chunks.length - (i + 1));
+
+        const pctAfter = Math.min(
+          99,
+          Math.max(1, Math.round((this.separatedDurationSec / Math.max(0.1, decoded.durationSec)) * 100)),
+        );
+        this.emitStatus(
+          'buffering-initial',
+          `Separating vocals… ${pctAfter}%`,
+          decoded.durationSec,
+          { stageStep: 4 },
+        );
+
+        // Yield one tick so Cancel / Stop & Sing Now clicks process immediately between chunks
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      } catch (err) {
+        if (mySession !== this.sessionSeq) return;
+        this.sessionSeq += 1;
+        this.isLocalFileSession = false;
+        this.pendingChunks = 0;
+        const msg =
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : 'Unable to separate vocals from this audio file.';
+        this.callbacks.onToast(msg, 'error');
+        this.emitStatus('error', msg, 0, { stageStep: 4, errorMessage: msg });
+        return;
+      }
+    }
+
+    if (mySession !== this.sessionSeq) return;
+
+    // Allow in-flight lyrics lookup a brief window to settle before saving into OPFS
+    if (!this.lyricsReady) {
+      await Promise.race([
+        lyricsPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+      ]);
+    }
+    if (mySession !== this.sessionSeq) return;
+
+    this.pendingChunks = 0;
+    await this.stopAndSaveToCache();
   }
 
   /**
@@ -450,8 +720,14 @@ export class RollingCaptureController {
     if (this.isFinalizing) {
       return;
     }
+    if (this.isLocalFileSession && this.pendingChunks > 0) {
+      this.localStopRequested = true;
+      return;
+    }
     this.isFinalizing = true;
     this.isRecordingSingleTab = false;
+    this.isLocalFileSession = false;
+    this.localStopRequested = false;
 
     try {
       if (this.tabCapture) {
@@ -652,6 +928,7 @@ export class RollingCaptureController {
   private resetActiveCaptureSync(): void {
     const hadActive =
       this.isRecordingSingleTab ||
+      this.isLocalFileSession ||
       this.isFinalizing ||
       this.tabCapture !== null ||
       this.step5AiSyncAbort !== null ||
@@ -664,6 +941,8 @@ export class RollingCaptureController {
       this.step5AiSyncAbort = null;
     }
     this.isRecordingSingleTab = false;
+    this.isLocalFileSession = false;
+    this.localStopRequested = false;
     this.isFinalizing = false;
     this.tabCapture?.stop();
     this.tabCapture = null;
@@ -708,6 +987,8 @@ export class RollingCaptureController {
       this.step5AiSyncAbort = null;
     }
     this.isRecordingSingleTab = false;
+    this.isLocalFileSession = false;
+    this.localStopRequested = false;
     this.isFinalizing = false;
     this.manualLyricsOverride = null;
     this.pendingPlainLyrics = null;
@@ -719,6 +1000,10 @@ export class RollingCaptureController {
     this.inFlightModelPromise = null;
     this.modelReady = false;
     await this.separator.dispose();
+  }
+
+  private getActiveLyricsSnapshot(): LyricsTrack | null {
+    return this.activeLyrics;
   }
 
   private resolveModelSelection(
@@ -1033,9 +1318,10 @@ export class RollingCaptureController {
     try {
       await capture.start();
     } catch (err) {
+      this.sessionSeq += 1;
       const msg = formatCaptureErrorMessage(err);
       this.callbacks.onToast(msg, 'error');
-      this.emitStatus('error', msg, 0, { stageStep: 3, errorMessage: msg });
+      this.emitIdle();
       return;
     }
 
@@ -1192,6 +1478,7 @@ export class RollingCaptureController {
       ...(isActive && this.targetSongDurationSec > 0 ? { totalDurationSec: this.targetSongDurationSec } : {}),
       ...(isActive && this.isRecordingSingleTab ? { ytRecordingStatus: this.ytRecordingStatus } : {}),
       ...(isActive ? { advancedSeparation: this.advancedSeparationEnabled } : {}),
+      ...(isActive && this.isLocalFileSession ? { isLocalFile: true } : {}),
       ...(options?.modelProgress ? { modelProgress: options.modelProgress } : {}),
       stageStep: resolvedStep,
       ...(options?.errorMessage ? { errorMessage: options.errorMessage } : {}),

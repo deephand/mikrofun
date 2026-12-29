@@ -76,14 +76,38 @@ function buildHeaderMarkup(): string {
             <div class="text-base font-extrabold tracking-tight text-white">MikroFun</div>
           </div>
 
-          <form data-testid="youtube-form" class="flex-1 min-w-[220px] flex items-center gap-2">
-            <input
-              data-testid="youtube-url-input"
-              type="text"
-              placeholder="Paste YouTube URL or video ID…"
-              aria-label="YouTube URL"
-              class="flex-1 min-w-0 px-3 py-1.5 rounded-xl bg-zinc-900/90 border border-white/12 text-xs sm:text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-violet-400/70 transition"
-            />
+          <form data-testid="youtube-form" class="flex-1 min-w-[260px] flex items-center gap-2">
+            <div
+              data-testid="source-input-shell"
+              class="flex-1 min-w-0 flex items-center rounded-xl bg-zinc-900/90 border border-white/12 focus-within:border-violet-400/70 transition"
+            >
+              <input
+                data-testid="youtube-url-input"
+                type="text"
+                placeholder="Paste YouTube URL or MP3 file…"
+                aria-label="YouTube URL or MP3 file"
+                class="flex-1 min-w-0 bg-transparent px-3 py-1.5 text-xs sm:text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                data-testid="upload-mp3-btn"
+                title="Upload an MP3 or audio file (MP3, WAV, M4A, OGG, FLAC)"
+                class="shrink-0 mr-1 px-2.5 py-1 rounded-lg bg-white/8 hover:bg-violet-500/25 border border-white/10 hover:border-violet-400/50 text-xs font-medium text-zinc-200 hover:text-white inline-flex items-center gap-1.5 transition cursor-pointer"
+              >
+                <svg class="w-3.5 h-3.5 shrink-0 text-violet-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="17 8 12 3 7 8"></polyline>
+                  <line x1="12" y1="3" x2="12" y2="15"></line>
+                </svg>
+                <span>Upload MP3</span>
+              </button>
+              <input
+                type="file"
+                data-testid="local-audio-input"
+                accept=".mp3,audio/mpeg,audio/wav,audio/mp4,audio/ogg,audio/flac,audio/aac,audio/x-m4a,audio/*"
+                class="hidden"
+              />
+            </div>
             <button
               type="submit"
               data-testid="start-karaoke-btn"

@@ -417,3 +417,14 @@ input[type="range"].studio-slider::-moz-range-thumb {
 .settings-scroll::-webkit-scrollbar-thumb:hover {
   background: rgba(167, 139, 250, 0.65);
 }
+
+/* Subtle violet drop-target highlight while dragging a local audio file */
+.audio-drop-active {
+  border-color: rgba(167, 139, 250, 0.85) !important;
+  box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.35), 0 0 24px rgba(139, 92, 246, 0.25);
+  background-color: rgba(139, 92, 246, 0.12) !important;
+}
+
+.stage-drop-active {
+  box-shadow: inset 0 0 0 2px rgba(167, 139, 250, 0.65), inset 0 0 48px rgba(139, 92, 246, 0.18);
+}

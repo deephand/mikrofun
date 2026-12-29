@@ -19,7 +19,11 @@ const ACCURACY_RING_CIRCUMFERENCE = 138.23;
 /** Strongly-typed handles to every interactive control and readout on the stage. */
 export interface StageDomRefs {
   readonly youtubeForm: HTMLFormElement;
+  readonly sourceInputShell: HTMLElement;
   readonly youtubeInput: HTMLInputElement;
+  readonly uploadMp3Btn: HTMLButtonElement;
+  readonly localAudioInput: HTMLInputElement;
+  readonly stageDropZone: HTMLElement;
   readonly openLyricsBtn: HTMLButtonElement;
   readonly trackLyricsPillLabel: HTMLElement;
   readonly trackLyricsPillHover: HTMLElement;
@@ -131,7 +135,11 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
 
   return {
     youtubeForm: requireElement<HTMLFormElement>(root, '[data-testid="youtube-form"]'),
+    sourceInputShell: requireElement<HTMLElement>(root, '[data-testid="source-input-shell"]'),
     youtubeInput: requireElement<HTMLInputElement>(root, '[data-testid="youtube-url-input"]'),
+    uploadMp3Btn: requireElement<HTMLButtonElement>(root, '[data-testid="upload-mp3-btn"]'),
+    localAudioInput: requireElement<HTMLInputElement>(root, '[data-testid="local-audio-input"]'),
+    stageDropZone: requireElement<HTMLElement>(root, 'main'),
     openLyricsBtn: requireElement<HTMLButtonElement>(root, '[data-testid="open-lyrics-modal"]'),
     trackLyricsPillLabel: requireElement<HTMLElement>(root, '[data-testid="track-lyrics-pill-label"]'),
     trackLyricsPillHover: requireElement<HTMLElement>(root, '[data-testid="track-lyrics-pill-hover"]'),

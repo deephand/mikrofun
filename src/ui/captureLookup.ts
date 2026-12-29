@@ -8,9 +8,16 @@ import {
   fetchYouTubeOEmbed,
   parseYouTubeUrl,
   type CachedSongData,
+  type ParsedAudioTags,
   type TrackAudioBuffers,
 } from '../audio';
-import { cleanChannelName, cleanYouTubeTitle, detectScriptLanguageHint, lookupLyrics } from '../lyrics';
+import {
+  cleanAudioFilename,
+  cleanChannelName,
+  cleanYouTubeTitle,
+  detectScriptLanguageHint,
+  lookupLyrics,
+} from '../lyrics';
 import type {
   LyricMatchCandidate,
   LyricMatchConfidence,
@@ -80,6 +87,51 @@ export async function resolveYouTubeMetadataAndLyrics(
   };
 
   // SponsorBlock intro offset (if any) is already applied silently inside `lyricsLookup.track`.
+  return {
+    metadata,
+    lyrics: lyricsLookup.track,
+    lyricConfidence: lyricsLookup.confidence,
+    lyricCandidates: lyricsLookup.candidates,
+  };
+}
+
+/** Input descriptor for resolving local audio file metadata & LRCLIB lyrics (no SponsorBlock). */
+export interface LocalAudioLookupInput {
+  readonly songId: string;
+  readonly fileName: string;
+  readonly durationSec: number;
+  readonly id3: ParsedAudioTags;
+}
+
+/**
+ * Resolve clean display metadata + LRCLIB synced lyrics for a locally uploaded audio file.
+ * Prefers embedded ID3 tags and falls back to `cleanAudioFilename(fileName)`.
+ * Never queries SponsorBlock since local audio has no YouTube video ID.
+ */
+export async function resolveLocalAudioMetadataAndLyrics(
+  input: LocalAudioLookupInput,
+): Promise<ResolvedMetadataAndLyrics> {
+  const cleaned = cleanAudioFilename(input.fileName);
+  const queryArtist = input.id3.artist?.trim() || cleaned.artist;
+  const title = input.id3.title?.trim() || cleaned.title || input.fileName.trim() || 'Local Audio';
+  const displayArtist = queryArtist || 'Local Audio';
+
+  const lyricsLookup = await lookupLyrics({
+    artist: queryArtist,
+    title,
+    ...(input.durationSec > 0 ? { durationSec: input.durationSec } : {}),
+  });
+
+  const sampleText = lyricsLookup.track.lines.map((l) => l.text).join(' ') || title;
+  const metadata: SongMetadata = {
+    id: input.songId,
+    title,
+    artist: displayArtist,
+    language: detectScriptLanguageHint(sampleText),
+    durationSec: input.durationSec,
+    ...(input.id3.artworkDataUrl ? { thumbnailUrl: input.id3.artworkDataUrl } : {}),
+  };
+
   return {
     metadata,
     lyrics: lyricsLookup.track,

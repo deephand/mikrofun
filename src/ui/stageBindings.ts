@@ -11,6 +11,7 @@ import type { StageDomRefs } from './stageView';
 
 export interface StageControlActions {
   readonly onSubmitYouTubeUrl: (url: string) => void;
+  readonly onUploadLocalAudioFile: (file: File) => void;
   readonly onTogglePlayPause: () => void;
   readonly onJumpToVocals: () => void;
   readonly onScrubStart: () => void;
@@ -54,6 +55,50 @@ export function bindStageControls(refs: StageDomRefs, actions: StageControlActio
     const url = refs.youtubeInput.value.trim();
     if (url) actions.onSubmitYouTubeUrl(url);
   });
+
+  refs.uploadMp3Btn.addEventListener('click', () => {
+    refs.localAudioInput.click();
+  });
+
+  refs.localAudioInput.addEventListener('change', () => {
+    const file = refs.localAudioInput.files?.[0];
+    refs.localAudioInput.value = '';
+    if (file) actions.onUploadLocalAudioFile(file);
+  });
+
+  const bindFileDropTarget = (el: HTMLElement, activeClass: string): void => {
+    let dragDepth = 0;
+    const hasFiles = (e: DragEvent): boolean =>
+      Boolean(e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files'));
+
+    el.addEventListener('dragenter', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepth += 1;
+      el.classList.add(activeClass);
+    });
+    el.addEventListener('dragover', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      el.classList.add(activeClass);
+    });
+    el.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) el.classList.remove(activeClass);
+    });
+    el.addEventListener('drop', (e) => {
+      dragDepth = 0;
+      el.classList.remove(activeClass);
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+      e.preventDefault();
+      actions.onUploadLocalAudioFile(file);
+    });
+  };
+
+  bindFileDropTarget(refs.sourceInputShell, 'audio-drop-active');
+  bindFileDropTarget(refs.stageDropZone, 'stage-drop-active');
 
   refs.playPauseBtn.addEventListener('click', () => actions.onTogglePlayPause());
   refs.jumpVocalsBtn.addEventListener('click', () => actions.onJumpToVocals());

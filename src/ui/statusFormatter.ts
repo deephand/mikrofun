@@ -49,6 +49,7 @@ export interface CaptureStatusViewInput {
   readonly totalDurationSec?: number;
   readonly ytRecordingStatus?: YouTubePlaybackStatus;
   readonly advancedSeparation?: boolean;
+  readonly isLocalFile?: boolean;
   readonly errorMessage?: string;
   /** Optional Step-5 word-by-word lyric alignment progress rendered inside the unified 5-step HUD. */
   readonly aiSyncProgress?: {
@@ -372,9 +373,11 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
   let progressPercent = 10;
   let indeterminate = false;
   let statsText =
-    snap.totalDurationSec !== undefined && snap.totalDurationSec > 0
-      ? `Recorded ${formatTime(snap.capturedSec)} / ${formatTime(snap.totalDurationSec)} · Separated ${snap.separatedSec.toFixed(1)}s`
-      : `Captured ${snap.capturedSec.toFixed(1)}s · Separated ${snap.separatedSec.toFixed(1)}s`;
+    snap.isLocalFile && snap.totalDurationSec !== undefined && snap.totalDurationSec > 0
+      ? `Separated ${formatTime(snap.separatedSec)} / ${formatTime(snap.totalDurationSec)}`
+      : snap.totalDurationSec !== undefined && snap.totalDurationSec > 0
+        ? `Recorded ${formatTime(snap.capturedSec)} / ${formatTime(snap.totalDurationSec)} · Separated ${snap.separatedSec.toFixed(1)}s`
+        : `Captured ${snap.capturedSec.toFixed(1)}s · Separated ${snap.separatedSec.toFixed(1)}s`;
   let indicatorTone: LiveStatusTone = 'violet';
   let indicatorPulse = true;
   let spinning = true;
@@ -411,8 +414,9 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
     progressPercent = 100;
     indeterminate = true;
     spinning = true;
-    statsText =
-      stageStep === 2
+    statsText = snap.isLocalFile
+      ? 'Decoding audio file…'
+      : stageStep === 2
         ? 'Looking up song title & synced lyrics…'
         : 'Confirm tab audio share on this MikroFun tab (speakers auto-muted during capture)…';
   } else if (snap.status === 'buffering-initial') {
@@ -420,7 +424,7 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
     spinning = true;
     const hasDuration = snap.totalDurationSec !== undefined && snap.totalDurationSec > 0;
     const denom = hasDuration ? (snap.totalDurationSec ?? 1) : Math.max(1, snap.targetInitialBufferSec);
-    const fillSec = Math.max(snap.capturedSec, snap.separatedSec);
+    const fillSec = snap.isLocalFile ? snap.separatedSec : Math.max(snap.capturedSec, snap.separatedSec);
     if (fillSec < 0.25) {
       progressPercent = 100;
       indeterminate = true;
@@ -430,17 +434,18 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
     }
   } else if (snap.status === 'streaming') {
     indicatorTone = snap.isRecording ? 'sky' : 'emerald';
-    spinning = Boolean(snap.isRecording || snap.pendingChunks > 0);
+    spinning = Boolean(snap.isRecording || snap.pendingChunks > 0 || snap.isLocalFile);
     if (
-      (snap.isRecording || snap.bufferAheadSec <= 0.05) &&
+      (snap.isRecording || snap.isLocalFile || snap.bufferAheadSec <= 0.05) &&
       snap.totalDurationSec !== undefined &&
       snap.totalDurationSec > 0
     ) {
+      const doneSec = snap.isLocalFile ? snap.separatedSec : snap.capturedSec;
       progressPercent = Math.max(
         4,
-        Math.min(100, Math.round((snap.capturedSec / snap.totalDurationSec) * 100)),
+        Math.min(100, Math.round((doneSec / snap.totalDurationSec) * 100)),
       );
-      indeterminate = snap.capturedSec < 0.25;
+      indeterminate = doneSec < 0.25;
     } else {
       progressPercent = 100;
       indeterminate = false;
@@ -451,7 +456,7 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
     spinning = false;
     progressPercent = 100;
     indeterminate = false;
-    statsText = snap.errorMessage || 'Capture stopped due to an error.';
+    statsText = snap.errorMessage || (snap.isLocalFile ? 'Unable to read this audio file.' : 'Capture stopped due to an error.');
   } else if (snap.status === 'paused') {
     const isBuffering =
       snap.ytRecordingStatus === 'buffering' || snap.ytRecordingStatus === 'loading';
@@ -501,6 +506,19 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
         pulse: true,
         spinning: true,
       };
+    }
+    if (capture.isLocalFile && capture.status !== 'loading-model') {
+      if (capture.status === 'error') {
+        return { label: 'Upload Error', tone: 'rose', pulse: false, spinning: false };
+      }
+      if (capture.status === 'requesting-tab') {
+        return { label: 'Reading Audio…', tone: 'sky', pulse: true, spinning: true };
+      }
+      if (capture.totalDurationSec && capture.totalDurationSec > 0 && capture.separatedSec > 0) {
+        const pct = Math.min(99, Math.max(1, Math.round((capture.separatedSec / capture.totalDurationSec) * 100)));
+        return { label: `Separating Vocals (${pct}%)…`, tone: 'sky', pulse: true, spinning: true };
+      }
+      return { label: 'Separating Vocals…', tone: 'sky', pulse: true, spinning: true };
     }
     const step = resolveCaptureStageStep(capture.status, capture.stageStep, {
       pendingChunks: capture.pendingChunks,

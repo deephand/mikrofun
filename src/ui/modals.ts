@@ -153,36 +153,56 @@ export class StageModalsController {
     if (entries.length === 0) {
       this.cacheList.innerHTML = `
         <div class="p-5 rounded-xl bg-zinc-900/70 border border-white/10 text-center text-sm text-zinc-400">
-          No saved songs yet. Paste a YouTube link above—once prepared, it's saved here so you can sing it again anytime.
+          No saved songs yet. Paste a YouTube link or upload an MP3 above—once prepared, it's saved here so you can sing it again anytime.
         </div>`;
       return;
     }
 
     this.cacheList.innerHTML = entries
-      .map(
-        (entry) => `
+      .map((entry) => {
+        const isLocal = !entry.metadata.youtubeVideoId;
+        const safeThumb =
+          entry.metadata.thumbnailUrl &&
+          (entry.metadata.thumbnailUrl.startsWith('data:image/') ||
+            entry.metadata.thumbnailUrl.startsWith('https://'))
+            ? entry.metadata.thumbnailUrl
+            : '';
+        const thumbHtml = safeThumb
+          ? `<img src="${escapeHtml(safeThumb)}" alt="" class="w-10 h-10 rounded-lg object-cover border border-white/10 shrink-0 bg-zinc-950" loading="lazy" />`
+          : `<div class="w-10 h-10 rounded-lg bg-zinc-950 border border-white/10 flex items-center justify-center shrink-0 text-violet-300" aria-hidden="true">
+               <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                 <path d="M9 18V5l12-2v13"></path>
+                 <circle cx="6" cy="18" r="3"></circle>
+                 <circle cx="18" cy="16" r="3"></circle>
+               </svg>
+             </div>`;
+        return `
           <div class="flex items-center justify-between gap-3 p-3 rounded-xl bg-zinc-900/80 border border-white/10 hover:border-violet-400/40 transition">
-            <div class="min-w-0">
-              <div class="text-sm font-semibold text-zinc-100 truncate">${escapeHtml(entry.metadata.title)}</div>
-              <div class="text-xs text-zinc-400 truncate">
-                ${escapeHtml(entry.metadata.artist)} · ${formatTime(entry.durationSec)} · ${formatBytes(entry.totalBytes)}
-              </div>
-              <div class="mt-1 flex items-center gap-1.5">
-                <span class="px-2 py-0.5 rounded-full text-xs font-semibold ${
-                  entry.modelId === 'dsp-midside'
-                    ? 'bg-amber-500/20 text-amber-300 border border-amber-400/30'
-                    : entry.modelId === 'roformer-webgpu'
-                      ? 'bg-violet-500/20 text-violet-200 border border-violet-400/35'
-                      : 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
-                }">${
-                  entry.modelId === 'dsp-midside'
-                    ? 'Fast'
-                    : entry.modelId === 'roformer-webgpu'
-                      ? 'Advanced'
-                      : 'AI'
-                }</span>
-                ${entry.hasPitchBars ? '<span class="text-xs text-sky-300">Melody</span>' : ''}
-                ${entry.hasLyrics ? '<span class="text-xs text-violet-300">Lyrics</span>' : ''}
+            <div class="flex items-center gap-3 min-w-0">
+              ${thumbHtml}
+              <div class="min-w-0">
+                <div class="text-sm font-semibold text-zinc-100 truncate">${escapeHtml(entry.metadata.title)}</div>
+                <div class="text-xs text-zinc-400 truncate">
+                  ${escapeHtml(entry.metadata.artist)} · ${formatTime(entry.durationSec)} · ${formatBytes(entry.totalBytes)}
+                </div>
+                <div class="mt-1 flex items-center gap-1.5">
+                  <span class="px-2 py-0.5 rounded-full text-xs font-semibold ${
+                    entry.modelId === 'dsp-midside'
+                      ? 'bg-amber-500/20 text-amber-300 border border-amber-400/30'
+                      : entry.modelId === 'roformer-webgpu'
+                        ? 'bg-violet-500/20 text-violet-200 border border-violet-400/35'
+                        : 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                  }">${
+                    entry.modelId === 'dsp-midside'
+                      ? 'Fast'
+                      : entry.modelId === 'roformer-webgpu'
+                        ? 'Advanced'
+                        : 'AI'
+                  }</span>
+                  ${isLocal ? '<span class="px-2 py-0.5 rounded-full text-xs font-medium bg-white/10 text-zinc-200 border border-white/15">File</span>' : ''}
+                  ${entry.hasPitchBars ? '<span class="text-xs text-sky-300">Melody</span>' : ''}
+                  ${entry.hasLyrics ? '<span class="text-xs text-violet-300">Lyrics</span>' : ''}
+                </div>
               </div>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
@@ -200,8 +220,8 @@ export class StageModalsController {
                 aria-label="Delete saved song"
               >Delete</button>
             </div>
-          </div>`,
-      )
+          </div>`;
+      })
       .join('');
   }
 
