@@ -59,6 +59,10 @@ export interface StageDomRefs {
   readonly lyricsConfirmMessageEl: HTMLElement;
   readonly lyricsPromptChooseBtn: HTMLButtonElement;
   readonly lyricsPromptKeepBtn: HTMLButtonElement;
+  readonly aiSyncBanner: HTMLElement;
+  readonly aiSyncProgressText: HTMLElement;
+  readonly aiSyncProgressFill: HTMLElement;
+  readonly aiSyncCancelBtn: HTMLButtonElement;
 
   readonly captureHud: HTMLElement;
   readonly captureSpinner: SVGSVGElement;
@@ -164,6 +168,10 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     lyricsConfirmMessageEl: requireElement<HTMLElement>(root, '[data-testid="lyrics-confirm-message"]'),
     lyricsPromptChooseBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-prompt-choose"]'),
     lyricsPromptKeepBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-prompt-keep"]'),
+    aiSyncBanner: requireElement<HTMLElement>(root, '[data-testid="ai-sync-progress-banner"]'),
+    aiSyncProgressText: requireElement<HTMLElement>(root, '[data-testid="ai-sync-progress-text"]'),
+    aiSyncProgressFill: requireElement<HTMLElement>(root, '[data-testid="ai-sync-progress-fill"]'),
+    aiSyncCancelBtn: requireElement<HTMLButtonElement>(root, '[data-testid="ai-sync-cancel-btn"]'),
 
     captureHud: requireElement<HTMLElement>(root, '[data-testid="capture-hud"]'),
     captureSpinner: requireElement<SVGSVGElement>(root, '[data-testid="capture-spinner"]'),
@@ -270,6 +278,30 @@ export function setLyricsConfirmPromptVisible(
   }
   refs.lyricsConfirmPrompt.classList.toggle('hidden', !visible);
   refs.lyricsConfirmPrompt.classList.toggle('flex', visible);
+}
+
+/** Update or hide the cancelable AI Precision Sync progress banner on the stage. */
+export function updateAiSyncBanner(
+  refs: StageDomRefs,
+  state: {
+    readonly visible: boolean;
+    readonly message?: string;
+    readonly percent?: number;
+    readonly indeterminate?: boolean;
+  },
+): void {
+  refs.aiSyncBanner.classList.toggle('hidden', !state.visible);
+  refs.aiSyncBanner.classList.toggle('flex', state.visible);
+  if (!state.visible) return;
+
+  if (state.message !== undefined) {
+    refs.aiSyncProgressText.textContent = state.message;
+  }
+  const pct = Math.max(4, Math.min(100, Math.round(state.percent ?? 10)));
+  refs.aiSyncProgressFill.style.width = state.indeterminate ? '100%' : `${pct}%`;
+  refs.aiSyncProgressFill.className = state.indeterminate
+    ? 'h-full rounded-full progress-indeterminate transition-all duration-200'
+    : 'h-full rounded-full bg-gradient-to-r from-emerald-400 to-teal-300 transition-all duration-200';
 }
 
 /** Update the top-right Live Score (0-10,000), Circular SVG Accuracy Ring, Streak & S/A/B/C/D Rank HUD. */

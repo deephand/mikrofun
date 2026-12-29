@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest';
 import type { LyricLine, LyricMatchCandidate, LyricsTrack } from '../types/karaoke';
 import {
   LYRIC_DURATION_MISMATCH_THRESHOLD_SEC,
+  MMS_FA_BLANK_ID,
+  MMS_FA_EMISSION_VOCAB_SIZE,
+  MMS_FA_STAR_ID,
+  MMS_FA_VOCAB,
+  alignPreparedLinesWithCtc,
   alignWordsWithCtc,
   applyOffsetToTrack,
   autoSyncPlainLyricsToVocals,
@@ -15,6 +20,7 @@ import {
   detectScriptLanguageHint,
   detectVocalSpans,
   enrichLyricsTrackWithJapaneseRomaji,
+  extractCleanLinesForCtc,
   findFirstVocalOnsetSec,
   foldToAscii,
   interpolateLineWords,
@@ -23,11 +29,14 @@ import {
   parseLrc,
   parseLyricsfileYaml,
   parseSponsorBlockSegments,
+  planAudioChunks,
+  prepareLyricsLinesForCtc,
   rerankCandidatesForVideoDuration,
   romanizeForCtc,
   romanizeJapaneseText,
   scoreLrclibCandidate,
   shouldApplyAutoDriftShift,
+  stitchChunkLogProbs,
   stringSimilarity,
   viterbiCtcAlign,
   type FetchLike,
@@ -1156,6 +1165,111 @@ describe('ctcAligner', () => {
     expect(koWords[0]?.end).toBeCloseTo(0.16, 3);
     expect(koWords[1]?.start).toBeCloseTo(0.2, 3);
     expect(koWords[1]?.end).toBeCloseTo(0.38, 3);
+  });
+
+  it('validates MMS_FA_VOCAB, plans/stitches overlapped chunks cleanly, and aligns multilingual Turkish/Korean/Japanese Kanji lines', async () => {
+    // 1. Exact 29-token MMS_FA vocab contract
+    expect(Object.keys(MMS_FA_VOCAB)).toHaveLength(29);
+    expect(MMS_FA_VOCAB['-']).toBe(MMS_FA_BLANK_ID);
+    expect(MMS_FA_VOCAB['a']).toBe(1);
+    expect(MMS_FA_VOCAB["'"]).toBe(25);
+    expect(MMS_FA_VOCAB['*']).toBe(MMS_FA_STAR_ID);
+    expect(MMS_FA_EMISSION_VOCAB_SIZE).toBe(28);
+
+    // 2. Chunk planning & overlap-trimmed stitching (both already-log_probs with star col 28 and raw logits)
+    const slices = planAudioChunks(60 * 16000, 16000, 28, 2);
+    expect(slices).toHaveLength(3);
+    expect(slices[0]).toEqual({ index: 0, startSample: 0, endSample: 28 * 16000, trimLeftSec: 0, trimRightSec: 1 });
+    expect(slices[1]).toEqual({ index: 1, startSample: 26 * 16000, endSample: 54 * 16000, trimLeftSec: 1, trimRightSec: 1 });
+    expect(slices[2]).toEqual({ index: 2, startSample: 52 * 16000, endSample: 60 * 16000, trimLeftSec: 1, trimRightSec: 0 });
+
+    const makeMmsLogProbChunk = (numFrames: number, activeId: number): Float32Array => {
+      const data = new Float32Array(numFrames * 29);
+      const pHigh = 0.9;
+      const pOther = (1 - pHigh) / 27;
+      for (let f = 0; f < numFrames; f++) {
+        for (let v = 0; v < 28; v++) {
+          data[f * 29 + v] = Math.log(v === activeId ? pHigh : pOther);
+        }
+        data[f * 29 + 28] = 0.0; // MMS_FA constant star token
+      }
+      return data;
+    };
+
+    const rawLogitChunk = new Float32Array(10 * 29);
+    for (let f = 0; f < 10; f++) {
+      rawLogitChunk[f * 29 + 1] = 5.0; // raw positive logit -> requires log_softmax!
+    }
+
+    const stitched = stitchChunkLogProbs(
+      [
+        {
+          data: makeMmsLogProbChunk(20, 1), // 0..0.40s, trim 0.10s right -> 15 frames
+          numFrames: 20,
+          vocabSize: 29,
+          chunkDurationSec: 0.4,
+          trimLeftSec: 0,
+          trimRightSec: 0.1,
+        },
+        {
+          data: rawLogitChunk, // 10 frames (0.20s), trim 0.10s left -> 5 frames
+          numFrames: 10,
+          vocabSize: 29,
+          chunkDurationSec: 0.2,
+          trimLeftSec: 0.1,
+          trimRightSec: 0,
+        },
+      ],
+      0.4,
+    );
+    expect(stitched.frames).toHaveLength(20);
+    expect(stitched.frames[0]?.length).toBe(28); // star col 28 stripped
+    expect(stitched.frameDurationSec).toBeCloseTo(0.02, 4);
+    // Verify raw logit chunk was converted to valid log-probabilities summing to 1.0
+    const sumExpTail = Array.from(stitched.frames[19] ?? []).reduce((s, lp) => s + Math.exp(lp), 0);
+    expect(sumExpTail).toBeCloseTo(1.0, 3);
+
+    // 3. LRC/header stripping + multilingual preparation (Turkish, Korean, Japanese Kanji, hyphenated word)
+    expect(
+      extractCleanLinesForCtc(
+        '[ti:Demo]\n[Nakarat]\n[00:03.16]Tut şunun\n[00:05.00]Spider-Man',
+      ),
+    ).toEqual(['Tut şunun', 'Spider-Man']);
+
+    const prepared = await prepareLyricsLinesForCtc(
+      '[Chorus]\nTut şunun\n나는 별\n先端を握り',
+    );
+    expect(prepared).toHaveLength(3);
+    expect(prepared[2]?.words.map((w) => w.displayWord)).toEqual(['先端を', '握り']);
+    expect(prepared[2]?.words.map((w) => w.romanized)).toEqual(['sentan o', 'nigiri']);
+
+    // Build synthetic MMS_FA emission matrix matching: tutsunun | naneunbyeol | sentanonigiri
+    const targetSeq = [
+      '-', '-',
+      't', 'u', 't', '-', 's', 'u', 'n', 'u', 'n', '-', '-',
+      'n', 'a', 'n', 'e', 'u', 'n', '-', 'b', 'y', 'e', 'o', 'l', '-', '-',
+      's', 'e', 'n', 't', 'a', 'n', 'o', '-', 'n', 'i', 'g', 'i', 'r', 'i', '-', '-',
+    ];
+    const frames: Float32Array[] = targetSeq.map((ch) => {
+      const arr = new Float32Array(28).fill(Math.log(0.1 / 27));
+      const idx = MMS_FA_VOCAB[ch] ?? 0;
+      arr[idx] = Math.log(0.9);
+      return arr;
+    });
+
+    const lines = alignPreparedLinesWithCtc(frames, prepared, MMS_FA_VOCAB, 0.02, MMS_FA_BLANK_ID);
+    expect(lines).toHaveLength(3);
+    expect(lines[0]?.text).toBe('Tut şunun');
+    expect(lines[0]?.words.map((w) => w.word)).toEqual(['Tut', 'şunun']);
+    expect(lines[1]?.words.map((w) => w.word)).toEqual(['나는', '별']);
+    expect(lines[1]?.words[0]?.romanized).toBe('naneun');
+    expect(lines[2]?.words.map((w) => w.word)).toEqual(['先端を', '握り']);
+    expect(lines[2]?.words.map((w) => w.romanized)).toEqual(['sentan o', 'nigiri']);
+
+    // Strictly monotonic non-overlapping line and word timestamps
+    for (let i = 1; i < lines.length; i++) {
+      expect(lines[i]!.start).toBeGreaterThanOrEqual(lines[i - 1]!.end);
+    }
   });
 });
 

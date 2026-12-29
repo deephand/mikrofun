@@ -413,6 +413,36 @@ function buildStageMarkup(): string {
           </div>
         </div>
 
+        <!-- Cancelable AI Precision Sync Progress Banner -->
+        <div
+          data-testid="ai-sync-progress-banner"
+          class="hidden flex-col gap-2 stage-glass-strong rounded-2xl px-4 py-2.5 border-emerald-400/35 max-w-2xl w-full mx-auto"
+        >
+          <div class="flex items-center justify-between gap-3 min-w-0">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <svg
+                data-testid="ai-sync-spinner"
+                class="w-4 h-4 animate-spin text-emerald-300 shrink-0"
+                viewBox="0 0 24 24"
+                fill="none"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.5" stroke-opacity="0.25"></circle>
+                <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"></path>
+              </svg>
+              <span data-testid="ai-sync-progress-text" class="text-xs sm:text-sm font-semibold text-zinc-100 truncate">Syncing lyrics…</span>
+            </div>
+            <button
+              type="button"
+              data-testid="ai-sync-cancel-btn"
+              class="px-2.5 py-1 rounded-lg bg-zinc-800/90 hover:bg-zinc-700 text-xs font-medium text-zinc-300 transition cursor-pointer shrink-0"
+            >Cancel</button>
+          </div>
+          <div class="h-1.5 rounded-full bg-white/10 overflow-hidden">
+            <div data-testid="ai-sync-progress-fill" class="h-full rounded-full bg-gradient-to-r from-emerald-400 to-teal-300 transition-all duration-200" style="width: 8%"></div>
+          </div>
+        </div>
+
         <!-- Honest 5-Step Capture / Model Loading / Separation HUD -->
         <div
           data-testid="capture-hud"
@@ -562,8 +592,20 @@ function buildModalsMarkup(): string {
           Paste timed <code class="text-violet-300">.lrc</code> lyrics — or plain text (e.g. from a YouTube comment) to auto-sync to the vocals.
         </p>
         <textarea data-testid="lyrics-modal-textarea" rows="5" placeholder="[00:01.00] Paste timed .lrc lyrics — or plain text to auto-sync to the vocals…" class="w-full min-h-[120px] p-3 rounded-xl bg-zinc-950/90 border border-white/15 text-xs sm:text-sm text-zinc-100 font-mono leading-relaxed overflow-y-auto resize-none focus:outline-none focus:border-violet-400"></textarea>
-        <div class="flex justify-end gap-2 shrink-0">
-          <button type="button" data-testid="lyrics-modal-apply" class="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white transition cursor-pointer">Apply Lyrics</button>
+        <div class="flex flex-col gap-1.5 shrink-0">
+          <div class="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              data-testid="lyrics-ai-sync-btn"
+              disabled
+              aria-disabled="true"
+              class="px-4 py-2 rounded-xl border border-emerald-400/50 bg-emerald-500/15 hover:bg-emerald-500/25 text-xs font-semibold text-emerald-100 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-emerald-500/15"
+            >AI Precision Sync</button>
+            <button type="button" data-testid="lyrics-modal-apply" class="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white transition cursor-pointer">Apply Lyrics</button>
+          </div>
+          <p data-testid="lyrics-ai-sync-hint" class="text-xs text-zinc-400 text-right leading-snug">
+            AI Precision Sync aligns every word to the vocals · one-time ~303 MB download (uses extra RAM)
+          </p>
         </div>
       </div>
     </div>

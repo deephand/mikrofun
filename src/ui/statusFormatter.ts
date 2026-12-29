@@ -100,6 +100,7 @@ export interface LiveStatusPillInput {
   readonly hasLoadedTrack?: boolean;
   readonly ytStatus: YouTubePlaybackStatus;
   readonly backgroundModel?: BackgroundModelStatus | null;
+  readonly aiSyncLabel?: string | null;
 }
 
 /** Resolved display state for `[data-testid="live-status-pill"]`. */
@@ -575,6 +576,15 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
       default:
         break;
     }
+  }
+
+  if (input.aiSyncLabel && input.aiSyncLabel.trim()) {
+    return {
+      label: input.aiSyncLabel.trim(),
+      tone: 'amber',
+      pulse: true,
+      spinning: true,
+    };
   }
 
   if (isLoadingTrack) {

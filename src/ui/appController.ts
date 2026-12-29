@@ -20,14 +20,17 @@ import {
 } from '../audio';
 import {
   LYRIC_DURATION_MISMATCH_THRESHOLD_SEC,
+  alignLyricsTrackWithCtcModel,
   applyOffsetToTrack,
   autoSyncPlainLyricsToVocals,
   checkLyricsDurationMatch,
   containsJapaneseScript,
   containsKanji,
   enrichLyricsTrackWithJapaneseRomaji,
+  isCtcModelCached,
   lookupLyrics,
   rerankCandidatesForVideoDuration,
+  type CtcAlignProgress,
 } from '../lyrics';
 import {
   DEFAULT_OFFLINE_CLARITY_MIN,
@@ -66,6 +69,7 @@ import {
   setSignedMsText,
   setTogglePillState,
   showStageToast,
+  updateAiSyncBanner,
   updateCaptureHud,
   updateLiveStatusPill,
   updatePitchCueBadge,
@@ -163,6 +167,9 @@ export class KaraokeAppController {
   private rawNoteBars: readonly NoteBar[] = [];
   private activeNoteBars: readonly NoteBar[] = [];
   private romajiEnrichmentSeq = 0;
+  private aiSyncAbort: AbortController | null = null;
+  private aiSyncStatusText: string | null = null;
+  private aiSyncSeq = 0;
   private activeVocalMono16k: { readonly samples: Float32Array; readonly sampleRate: number } | null = null;
   private pendingPlainLyrics: string | null = null;
   private autoResumeMicOnPlay = false;
@@ -218,6 +225,7 @@ export class KaraokeAppController {
       getDurationSec: () => this.activeDurationSec || this.playback.getDuration(),
       onApplyLyrics: (track) => this.applyManualLyrics(track),
       onSelectCandidate: (candidate) => this.applySelectedCandidate(candidate),
+      onAiPrecisionSync: (rawText) => void this.startAiPrecisionSync(rawText),
       onPlayCachedSong: (key) => void this.captureFlow.loadFromCache(key),
       onDeleteCachedSong: async (key) => {
         await this.cache.deleteSong(key);
@@ -245,6 +253,7 @@ export class KaraokeAppController {
       onMetadataAndLyrics: (meta, lyrics, note, confidence, candidates) =>
         this.applyMetadataAndLyrics(meta, lyrics, note, confidence, candidates),
       onCachedSongLoaded: (meta, buffers, lyrics, bars, modelId) => {
+        this.cancelAiPrecisionSync(false);
         const hasSavedLyrics = Boolean(
           lyrics && (lyrics.lines.length > 0 || lyrics.plainLyrics.trim().length > 0),
         );
@@ -310,6 +319,7 @@ export class KaraokeAppController {
     document.removeEventListener('click', this.handleDocumentClick);
     document.removeEventListener('keydown', this.handleDocumentKeyDown);
     this.clearYtFallbackTimer();
+    this.cancelAiPrecisionSync(false);
     this.tutorialTour.destroy();
     this.micSession.stop();
     this.ytPlayer.destroy();
@@ -520,11 +530,20 @@ export class KaraokeAppController {
 
   private openLyricsPickerModal(): void {
     this.setSettingsOpen(false);
+    const hasVocalAudio = Boolean(this.getActiveVocalMono16k()?.samples.length);
+    const modalOptions = {
+      hasVocalAudio,
+      aiSyncBusy: this.aiSyncAbort !== null,
+    };
     this.modals.openLyricsModal(
       this.activeLyricsPlain,
       this.activeLyricCandidates,
       this.activeLyricsTrack?.lrclibId,
+      modalOptions,
     );
+    void isCtcModelCached()
+      .then((cached) => this.modals.setAiSyncModelCached(cached))
+      .catch(() => undefined);
 
     const meta = this.activeSongMetadata;
     if (this.activeLyricCandidates.length === 0 && meta) {
@@ -548,6 +567,10 @@ export class KaraokeAppController {
               this.activeLyricsPlain,
               this.activeLyricCandidates,
               this.activeLyricsTrack?.lrclibId,
+              {
+                hasVocalAudio: Boolean(this.getActiveVocalMono16k()?.samples.length),
+                aiSyncBusy: this.aiSyncAbort !== null,
+              },
             );
           }
         })
@@ -813,6 +836,132 @@ export class KaraokeAppController {
       });
   }
 
+  /** Run opt-in word-by-word AI lyric alignment against the active song's separated vocals. */
+  private async startAiPrecisionSync(rawText: string): Promise<void> {
+    const trimmed = rawText.trim();
+    if (!trimmed) return;
+
+    const vocal = this.getActiveVocalMono16k();
+    if (!vocal || vocal.samples.length === 0) {
+      showStageToast(this.refs.toastContainer, 'Load a song first to align lyrics to its vocals.', 'warning');
+      return;
+    }
+
+    this.cancelAiPrecisionSync(false);
+    const seq = ++this.aiSyncSeq;
+    const targetSongId = this.activeSongMetadata?.id ?? null;
+    const abort = new AbortController();
+    this.aiSyncAbort = abort;
+    this.aiSyncStatusText = 'Syncing lyrics…';
+    this.modals.setAiSyncBusy(true);
+    updateAiSyncBanner(this.refs, {
+      visible: true,
+      message: 'Preparing lyric sync…',
+      percent: 8,
+      indeterminate: true,
+    });
+    this.refreshLiveStatusPill();
+
+    const durationSec =
+      this.activeDurationSec > 0 ? this.activeDurationSec : vocal.samples.length / vocal.sampleRate;
+
+    try {
+      const aligned = await alignLyricsTrackWithCtcModel({
+        plainOrRawText: trimmed,
+        vocalMono16k: vocal.samples,
+        sampleRate: vocal.sampleRate,
+        durationSec,
+        signal: abort.signal,
+        onProgress: (p) => {
+          if (seq !== this.aiSyncSeq || abort.signal.aborted) return;
+          const ui = formatAiSyncProgress(p);
+          this.aiSyncStatusText = ui.pillLabel;
+          updateAiSyncBanner(this.refs, {
+            visible: true,
+            message: ui.message,
+            percent: ui.percent,
+            indeterminate: ui.indeterminate,
+          });
+          this.refreshLiveStatusPill();
+        },
+      });
+
+      if (seq !== this.aiSyncSeq || abort.signal.aborted) return;
+      if (targetSongId !== null && this.activeSongMetadata?.id !== targetSongId) return;
+
+      this.aiSyncAbort = null;
+      this.aiSyncStatusText = null;
+      this.modals.setAiSyncBusy(false);
+      this.modals.setAiSyncModelCached(true);
+      updateAiSyncBanner(this.refs, { visible: false });
+
+      this.lyricsConfirmedByUser = true;
+      this.activeLyricConfidence = 'high';
+      this.activeLyricDurationSec = undefined;
+      this.activeLyricDurationMismatchReason = null;
+      setLyricsConfirmPromptVisible(this.refs, false);
+      this.lyricUserOffsetMs = 0;
+      setSignedMsText(this.refs.lyricOffsetValueEl, 0);
+
+      const shouldRomanize = trackShouldAutoRomanize(aligned, this.activeSongMetadata?.language);
+      if (shouldRomanize) {
+        this.lyricsOverlay.setShowRomanization(true);
+        setTogglePillState(this.refs.romanizationBtn, true, 'sky');
+      }
+
+      this.pendingPlainLyrics = null;
+      this.captureFlow.setPendingPlainLyrics(null);
+      this.captureFlow.setManualLyricsOverride(aligned);
+      this.activeLyricsTrack = aligned;
+      this.activeLyricsPlain = aligned.plainLyrics;
+      this.lyricsOverlay.setTrack(aligned, 0);
+      this.lyricsOverlay.update(this.playback.getCurrentTime());
+      this.updateLyricsPresenceUi(aligned.lines.length > 0 || aligned.plainLyrics.trim().length > 0);
+      this.refreshFastModeBarsForLyrics(aligned);
+      this.applyEffectiveNoteBars(false);
+      void this.persistActiveTrackLyrics(aligned);
+      this.maybeEnrichJapaneseRomaji(aligned);
+      this.refreshLiveStatusPill();
+      showStageToast(this.refs.toastContainer, 'Word-by-word lyrics synced and saved!', 'success');
+    } catch (err) {
+      if (seq !== this.aiSyncSeq) return;
+      const isAbort =
+        abort.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError');
+      this.aiSyncAbort = null;
+      this.aiSyncStatusText = null;
+      this.modals.setAiSyncBusy(false);
+      updateAiSyncBanner(this.refs, { visible: false });
+      this.refreshLiveStatusPill();
+      if (!isAbort) {
+        const msg =
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : 'Could not sync lyrics right now. Your existing lyrics are untouched.';
+        showStageToast(this.refs.toastContainer, msg, 'error');
+      }
+    }
+  }
+
+  private cancelAiPrecisionSync(showToast: boolean): void {
+    const hadActive = this.aiSyncAbort !== null || this.aiSyncStatusText !== null;
+    this.aiSyncSeq += 1;
+    if (this.aiSyncAbort) {
+      this.aiSyncAbort.abort();
+      this.aiSyncAbort = null;
+    }
+    this.aiSyncStatusText = null;
+    this.modals.setAiSyncBusy(false);
+    updateAiSyncBanner(this.refs, { visible: false });
+    if (hadActive) {
+      this.refreshLiveStatusPill();
+      if (showToast) {
+        showStageToast(this.refs.toastContainer, 'Lyric sync canceled.', 'info');
+      }
+    }
+  }
+
   private syncAmbiguousLyricsPrompt(): void {
     const needsReview =
       !this.lyricsConfirmedByUser &&
@@ -987,6 +1136,7 @@ export class KaraokeAppController {
       hasLoadedTrack: this.hasLoadedTrack,
       ytStatus: effectiveYtStatus,
       backgroundModel: this.backgroundModelStatus,
+      aiSyncLabel: this.aiSyncStatusText,
     });
 
     const key = `${pillState.tone}|${pillState.pulse ? 1 : 0}|${pillState.spinning ? 1 : 0}|${pillState.label}`;
@@ -1121,6 +1271,7 @@ export class KaraokeAppController {
     bindStageControls(this.refs, {
       onSubmitYouTubeUrl: (url) => {
         this.setSettingsOpen(false);
+        this.cancelAiPrecisionSync(false);
         this.activeLyricCandidates = [];
         this.activeLyricConfidence = 'none';
         this.activeLyricDurationSec = undefined;
@@ -1257,6 +1408,7 @@ export class KaraokeAppController {
         setLyricsConfirmPromptVisible(this.refs, false);
         updateTrackLyricsPill(this.refs, this.hasLoadedLyrics, false);
       },
+      onCancelAiSync: () => this.cancelAiPrecisionSync(true),
       onCaptureSave: () => void this.captureFlow.stopAndSaveToCache(),
       onCaptureCancel: () => void this.captureFlow.abortActiveCapture(),
     });
@@ -1437,4 +1589,45 @@ export function repairOvershiftedLyricsTrack(
     };
   }
   return track;
+}
+
+function formatAiSyncProgress(p: CtcAlignProgress): {
+  readonly message: string;
+  readonly pillLabel: string;
+  readonly percent: number;
+  readonly indeterminate: boolean;
+} {
+  const pct = Math.max(0, Math.min(100, Math.round(p.percent ?? 0)));
+  if (p.phase === 'downloading') {
+    if (p.totalBytes && p.totalBytes > 0) {
+      const loadedMb = ((p.loadedBytes ?? 0) / 1048576).toFixed(0);
+      const totalMb = (p.totalBytes / 1048576).toFixed(0);
+      return {
+        message: `Downloading lyric sync model (${loadedMb} / ${totalMb} MB · ${pct}%)…`,
+        pillLabel: `Syncing lyrics (${pct}%)…`,
+        percent: Math.max(4, pct),
+        indeterminate: false,
+      };
+    }
+    return {
+      message: 'Downloading lyric sync model…',
+      pillLabel: 'Syncing lyrics…',
+      percent: 15,
+      indeterminate: true,
+    };
+  }
+  if (p.phase === 'compiling') {
+    return {
+      message: 'Preparing lyric sync model…',
+      pillLabel: 'Syncing lyrics…',
+      percent: 100,
+      indeterminate: true,
+    };
+  }
+  return {
+    message: `Aligning lyrics to vocals (${pct}%)…`,
+    pillLabel: `Syncing lyrics (${pct}%)…`,
+    percent: Math.max(6, pct),
+    indeterminate: false,
+  };
 }

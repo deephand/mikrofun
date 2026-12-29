@@ -433,8 +433,8 @@ export function viterbiCtcAlign(
     states[s] = s % 2 === 0 ? blankId : (targetTokens[s >> 1] ?? blankId);
   }
 
-  // Flat Int32Array backpointer table [t * nStates + s] avoids nested allocations.
-  const backptr = new Int32Array(nFrames * nStates);
+  // Flat Uint8Array backpointer table storing relative state delta (0, 1, or 2) uses 4x less RAM than Int32Array.
+  const backptr = new Uint8Array(nFrames * nStates);
   let prev = new Float64Array(nStates).fill(NEG_INF);
   let curr = new Float64Array(nStates);
 
@@ -455,13 +455,13 @@ export function viterbiCtcAlign(
 
     for (let s = 0; s < nStates; s++) {
       let bestScore = prev[s] ?? NEG_INF;
-      let bestPrev = s;
+      let bestDelta = 0;
 
       if (s >= 1) {
         const scoreAdv = prev[s - 1] ?? NEG_INF;
         if (scoreAdv > bestScore) {
           bestScore = scoreAdv;
-          bestPrev = s - 1;
+          bestDelta = 1;
         }
       }
 
@@ -469,14 +469,14 @@ export function viterbiCtcAlign(
         const scoreSkip = prev[s - 2] ?? NEG_INF;
         if (scoreSkip > bestScore) {
           bestScore = scoreSkip;
-          bestPrev = s - 2;
+          bestDelta = 2;
         }
       }
 
       if (bestScore > NEG_INF / 2) {
         const emit = row[states[s] ?? blankId] ?? NEG_INF;
         curr[s] = bestScore + emit;
-        backptr[bpOffset + s] = bestPrev;
+        backptr[bpOffset + s] = bestDelta;
       }
     }
 
@@ -495,7 +495,7 @@ export function viterbiCtcAlign(
   const path = new Int32Array(nFrames);
   for (let t = nFrames - 1; t >= 0; t--) {
     path[t] = state;
-    state = backptr[t * nStates + state] ?? 0;
+    state -= backptr[t * nStates + state] ?? 0;
   }
 
   // Group frame spans per target token index k (odd state 2k + 1).
@@ -541,6 +541,225 @@ export function viterbiCtcAlign(
 }
 
 /**
+ * Exact 29-token `torchaudio.pipelines.MMS_FA` vocabulary used by `xycld/lyric-align-mms-fa`
+ * (`mms_fa_uint8.onnx`). Token `0` (`"-"`) is CTC blank; token `28` (`"*"`) is the constant
+ * `0.0` star wildcard appended after the 28-class `log_softmax` (`0..27`).
+ */
+export const MMS_FA_VOCAB: Readonly<Record<string, number>> = {
+  '-': 0,
+  a: 1,
+  i: 2,
+  e: 3,
+  n: 4,
+  o: 5,
+  u: 6,
+  t: 7,
+  s: 8,
+  r: 9,
+  m: 10,
+  k: 11,
+  l: 12,
+  d: 13,
+  g: 14,
+  h: 15,
+  y: 16,
+  b: 17,
+  p: 18,
+  w: 19,
+  c: 20,
+  v: 21,
+  j: 22,
+  z: 23,
+  f: 24,
+  "'": 25,
+  q: 26,
+  x: 27,
+  '*': 28,
+};
+
+export const MMS_FA_BLANK_ID = 0;
+export const MMS_FA_STAR_ID = 28;
+export const MMS_FA_EMISSION_VOCAB_SIZE = 28;
+
+/** Planned audio slice for memory-safe chunked CTC ONNX inference. */
+export interface CtcChunkSlice {
+  readonly index: number;
+  readonly startSample: number;
+  readonly endSample: number;
+  readonly trimLeftSec: number;
+  readonly trimRightSec: number;
+}
+
+/** Raw per-chunk output tensor slice ready for overlap-trimmed stitching. */
+export interface CtcChunkEmission {
+  readonly data: Float32Array;
+  readonly numFrames: number;
+  readonly vocabSize: number;
+  readonly chunkDurationSec: number;
+  readonly trimLeftSec: number;
+  readonly trimRightSec: number;
+}
+
+/** Pre-tokenized word belonging to a lyric line, optionally carrying pre-romanized text (e.g. Japanese Kanji). */
+export interface PreparedCtcWord {
+  readonly displayWord: string;
+  readonly romanized?: string;
+}
+
+/** Pre-tokenized lyric line ready for full-song CTC forced alignment. */
+export interface PreparedCtcLine {
+  readonly text: string;
+  readonly words: readonly PreparedCtcWord[];
+}
+
+/**
+ * Partition a 16 kHz mono vocal stem into `~chunkSec` (default `28 s`) overlapping windows
+ * (`overlapSec = 2.0 s`, trimming `1.0 s` from interior boundaries) while absorbing short
+ * trailing tails (`<= overlapSec`) into the final chunk to avoid tiny sliver windows.
+ */
+export function planAudioChunks(
+  totalSamples: number,
+  sampleRate = SAMPLE_RATE_16K,
+  chunkSec = 28.0,
+  overlapSec = 2.0,
+): CtcChunkSlice[] {
+  if (totalSamples <= 0 || sampleRate <= 0) {
+    return [];
+  }
+  const chunkSamples = Math.max(sampleRate, Math.round(chunkSec * sampleRate));
+  const overlapSamples = Math.max(0, Math.min(Math.floor(chunkSamples / 4), Math.round(overlapSec * sampleRate)));
+  const hopSamples = Math.max(1, chunkSamples - overlapSamples);
+  const trimHalfSec = overlapSamples / (2 * sampleRate);
+
+  if (totalSamples <= chunkSamples + overlapSamples) {
+    return [
+      {
+        index: 0,
+        startSample: 0,
+        endSample: totalSamples,
+        trimLeftSec: 0,
+        trimRightSec: 0,
+      },
+    ];
+  }
+
+  const slices: CtcChunkSlice[] = [];
+  let start = 0;
+  let idx = 0;
+  while (start < totalSamples) {
+    const remaining = totalSamples - start;
+    const isLast = remaining <= chunkSamples + overlapSamples;
+    const end = isLast ? totalSamples : Math.min(totalSamples, start + chunkSamples);
+    slices.push({
+      index: idx,
+      startSample: start,
+      endSample: end,
+      trimLeftSec: idx === 0 ? 0 : trimHalfSec,
+      trimRightSec: isLast ? 0 : trimHalfSec,
+    });
+    if (isLast) {
+      break;
+    }
+    start += hopSamples;
+    idx++;
+  }
+  return slices;
+}
+
+function logSoftmaxRowInto(
+  src: Float32Array,
+  srcOffset: number,
+  len: number,
+  dst: Float32Array,
+): void {
+  let maxVal = -Infinity;
+  for (let v = 0; v < len; v++) {
+    const x = src[srcOffset + v] ?? -Infinity;
+    if (x > maxVal) maxVal = x;
+  }
+  let sumExp = 0;
+  for (let v = 0; v < len; v++) {
+    sumExp += Math.exp((src[srcOffset + v] ?? -Infinity) - maxVal);
+  }
+  const logZ = maxVal + Math.log(Math.max(1e-30, sumExp));
+  for (let v = 0; v < len; v++) {
+    dst[v] = (src[srcOffset + v] ?? -Infinity) - logZ;
+  }
+}
+
+function isRowAlreadyLogProbabilities(src: Float32Array, srcOffset: number, len: number): boolean {
+  let sumExp = 0;
+  for (let v = 0; v < len; v++) {
+    const x = src[srcOffset + v] ?? -Infinity;
+    if (x > 1e-3) {
+      return false;
+    }
+    sumExp += Math.exp(x);
+  }
+  return Math.abs(sumExp - 1.0) <= 0.05;
+}
+
+/**
+ * Stitch overlap-trimmed chunk emission tensors into a contiguous frame-major `[T, outVocab]`
+ * log-probability matrix. Automatically detects whether outputs are already `log_softmax`
+ * probabilities (like `mms_fa_uint8.onnx` over `0..27`) or raw logits needing `log_softmax`.
+ */
+export function stitchChunkLogProbs(
+  chunks: readonly CtcChunkEmission[],
+  totalDurationSec: number,
+  outVocabSize = MMS_FA_EMISSION_VOCAB_SIZE,
+): { readonly frames: Float32Array[]; readonly frameDurationSec: number } {
+  const frames: Float32Array[] = [];
+
+  for (const chunk of chunks) {
+    if (chunk.numFrames <= 0 || chunk.vocabSize <= 0) {
+      continue;
+    }
+    const effectiveVocab = Math.min(outVocabSize, chunk.vocabSize);
+    const frameDur = chunk.chunkDurationSec / Math.max(1, chunk.numFrames);
+    const trimLeft = Math.max(0, Math.round(chunk.trimLeftSec / frameDur));
+    const trimRight = Math.max(0, Math.round(chunk.trimRightSec / frameDur));
+    const fStart = Math.min(chunk.numFrames, trimLeft);
+    const fEnd = Math.max(fStart, chunk.numFrames - trimRight);
+    if (fEnd <= fStart) {
+      continue;
+    }
+
+    const sampleFrame = Math.min(fEnd - 1, Math.floor((fStart + fEnd) / 2));
+    const alreadyLogProbs = isRowAlreadyLogProbabilities(
+      chunk.data,
+      sampleFrame * chunk.vocabSize,
+      effectiveVocab,
+    );
+
+    for (let f = fStart; f < fEnd; f++) {
+      const srcOffset = f * chunk.vocabSize;
+      const row = new Float32Array(effectiveVocab);
+      if (alreadyLogProbs) {
+        for (let v = 0; v < effectiveVocab; v++) {
+          row[v] = chunk.data[srcOffset + v] ?? NEG_INF;
+        }
+      } else {
+        logSoftmaxRowInto(chunk.data, srcOffset, effectiveVocab, row);
+      }
+      frames.push(row);
+    }
+  }
+
+  const frameDurationSec =
+    frames.length > 0 && totalDurationSec > 0 ? totalDurationSec / frames.length : 0.02;
+  return { frames, frameDurationSec };
+}
+
+function roundSec4(sec: number): number {
+  return Math.round(sec * 10000) / 10000;
+}
+
+function hasNonLatinLetters(text: string): boolean {
+  return /[\u0370-\u03ff\u0400-\u04ff\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3]/.test(text);
+}
+
+/**
  * Convenience helper aligning multilingual display words (`words`) against a CTC emission matrix
  * using `romanizeForCtc` + `viterbiCtcAlign`, returning karaoke-ready `LyricWord[]`.
  */
@@ -560,7 +779,11 @@ export function alignWordsWithCtc(
 
   for (const displayWord of words) {
     const rom = romanizeForCtc(displayWord);
-    const chars = Array.from(rom).filter((ch) => vocab[ch] !== undefined);
+    const chars = Array.from(rom).filter((ch) => {
+      if (ch === '*') return false;
+      const id = vocab[ch];
+      return id !== undefined && id !== blankId;
+    });
     if (chars.length === 0) {
       continue;
     }
@@ -594,11 +817,134 @@ export function alignWordsWithCtc(
     const avgConf = slice.reduce((sum, tok) => sum + tok.confidence, 0) / slice.length;
     alignedWords.push({
       word: span.word,
-      start: Math.round((timeOffsetSec + first.startSec) * 10000) / 10000,
-      end: Math.round((timeOffsetSec + last.endSec) * 10000) / 10000,
-      confidence: Math.round(avgConf * 10000) / 10000,
+      start: roundSec4(timeOffsetSec + first.startSec),
+      end: roundSec4(timeOffsetSec + last.endSec),
+      confidence: roundSec4(avgConf),
       ...(span.romanized !== span.word.toLowerCase() ? { romanized: span.romanized } : {}),
     });
   }
   return alignedWords;
+}
+
+/**
+ * Align line-grouped multilingual words against a full-song CTC emission matrix, preserving
+ * line structure, pre-romanized Japanese Kanji / Hangul liaison readings, and monotonic
+ * non-overlapping karaoke timestamps clamped to `[0, durationSec]`.
+ */
+export function alignPreparedLinesWithCtc(
+  logProbs: readonly Float32Array[],
+  preparedLines: readonly PreparedCtcLine[],
+  vocab: Readonly<Record<string, number>> = MMS_FA_VOCAB,
+  frameDurationSec = 0.02,
+  blankId = MMS_FA_BLANK_ID,
+  durationSec?: number,
+): LyricLine[] {
+  if (logProbs.length === 0 || preparedLines.length === 0) {
+    return [];
+  }
+
+  const maxDur =
+    durationSec !== undefined && Number.isFinite(durationSec) && durationSec > 0
+      ? durationSec
+      : logProbs.length * frameDurationSec;
+
+  const tokens: number[] = [];
+  interface SpanEntry {
+    readonly lineIndex: number;
+    readonly displayWord: string;
+    readonly explicitRomanized?: string;
+    readonly computedRom: string;
+    readonly startIdx: number;
+    readonly endIdx: number;
+  }
+  const spans: SpanEntry[] = [];
+
+  for (let li = 0; li < preparedLines.length; li++) {
+    const line = preparedLines[li];
+    if (!line) continue;
+    for (const w of line.words) {
+      const rom = w.romanized !== undefined ? romanizeForCtc(w.romanized) : romanizeForCtc(w.displayWord);
+      const chars = Array.from(rom).filter((ch) => {
+        if (ch === '*') return false;
+        const id = vocab[ch];
+        return id !== undefined && id !== blankId;
+      });
+      if (chars.length === 0) {
+        continue;
+      }
+      const startIdx = tokens.length;
+      for (const ch of chars) {
+        const id = vocab[ch];
+        if (id !== undefined) {
+          tokens.push(id);
+        }
+      }
+      spans.push({
+        lineIndex: li,
+        displayWord: w.displayWord,
+        ...(w.romanized !== undefined ? { explicitRomanized: w.romanized } : {}),
+        computedRom: rom,
+        startIdx,
+        endIdx: tokens.length,
+      });
+    }
+  }
+
+  if (tokens.length === 0) {
+    return [];
+  }
+
+  const alignedTokens = viterbiCtcAlign(logProbs, tokens, blankId, frameDurationSec);
+  const wordsByLine = new Map<number, LyricWord[]>();
+  let prevEnd = 0;
+
+  for (const span of spans) {
+    const slice = alignedTokens.slice(span.startIdx, span.endIdx);
+    const first = slice[0];
+    const last = slice[slice.length - 1];
+    if (!first || !last) {
+      continue;
+    }
+    const avgConf = slice.reduce((sum, tok) => sum + tok.confidence, 0) / slice.length;
+    const rawStart = Math.max(prevEnd, Math.min(maxDur, first.startSec));
+    const rawEnd = Math.max(rawStart + 0.04, Math.min(maxDur, last.endSec));
+    const clampedEnd = Math.max(rawStart, Math.min(maxDur, rawEnd));
+    prevEnd = clampedEnd;
+
+    const romanized =
+      span.explicitRomanized ??
+      (hasNonLatinLetters(span.displayWord) && span.computedRom ? span.computedRom : undefined);
+
+    const bucket = wordsByLine.get(span.lineIndex) ?? [];
+    bucket.push({
+      word: span.displayWord,
+      start: roundSec4(rawStart),
+      end: roundSec4(clampedEnd),
+      confidence: roundSec4(avgConf),
+      ...(romanized ? { romanized } : {}),
+    });
+    wordsByLine.set(span.lineIndex, bucket);
+  }
+
+  const result: LyricLine[] = [];
+  for (let li = 0; li < preparedLines.length; li++) {
+    const prep = preparedLines[li];
+    const lineWords = wordsByLine.get(li);
+    if (!prep || !lineWords || lineWords.length === 0) {
+      continue;
+    }
+    const firstWord = lineWords[0];
+    const lastWord = lineWords[lineWords.length - 1];
+    if (!firstWord || !lastWord) {
+      continue;
+    }
+    result.push({
+      start: firstWord.start,
+      end: lastWord.end,
+      text: prep.text,
+      words: lineWords,
+    });
+  }
+
+  return result;
 }
