@@ -1,13 +1,14 @@
 /**
- * First-run Spotlight Walkthrough Tutorial for MikroFun.
+ * First-run 6-Card Spotlight Walkthrough Tutorial for MikroFun.
  *
  * Glides a luminous emerald spotlight ring around real live UI controls with a
- * frosted-glass coachmark card, dynamically aligned pointer caret, clickable step dots,
- * full keyboard navigation (`ArrowRight`, `ArrowLeft`, `Escape`), and safe `localStorage`
- * persistence (`mikrofun:tutorialSeen:v1`).
+ * frosted-glass coachmark card, dynamically aligned upward/downward pointer caret,
+ * clickable step dots, graceful centered fallback for hidden targets, full keyboard
+ * navigation (`ArrowRight`, `ArrowLeft`, `Escape`), and safe `localStorage` persistence
+ * (`mikrofun:tutorialSeen:v2`).
  */
 
-export const TUTORIAL_STORAGE_KEY = 'mikrofun:tutorialSeen:v1';
+export const TUTORIAL_STORAGE_KEY = 'mikrofun:tutorialSeen:v2';
 
 const SPOTLIGHT_PADDING_PX = 6;
 const CARD_GAP_PX = 14;
@@ -40,35 +41,49 @@ export interface TutorialLayoutResult {
   readonly placement: 'below' | 'above';
 }
 
-/** Ordered 4-step spotlight walkthrough referencing classic karaoke anthems (zero dev jargon). */
+/** Ordered 6-step spotlight walkthrough featuring classic lyric nods (zero dev jargon). */
 export const TUTORIAL_STEPS: readonly TutorialStep[] = [
   {
-    id: 'pick-anthem',
+    id: 'drop-a-link',
     targetSelector: '[data-testid="youtube-form"]',
-    badge: 'Pick Your Anthem',
-    title: "Don't stop believin' — paste a YouTube link here.",
-    body: 'Drop any YouTube music video link here and hit Start. When Chrome asks, pick "This Tab" so MikroFun can listen cleanly right inside this window — no uploads, no accounts.',
+    badge: 'Drop a Link',
+    title: "Tonight's gonna be a good night",
+    body: 'Paste any YouTube music video link here and hit Start to kick off your set. When Chrome asks, pick "This Tab" so MikroFun can listen cleanly inside the window — no uploads, no accounts.',
   },
   {
-    id: 'lyrics-sync',
+    id: 'synced-lyrics',
     targetSelector: '[data-testid="open-lyrics-modal"]',
-    badge: 'Lyrics & Sync',
-    title: 'Sweet Caroline... your lyrics live right here.',
-    body: 'MikroFun finds synced lyrics automatically and scrolls them across the stage below. Missing lyrics or wrong match? Click Lyrics anytime to pick another version or paste your own.',
+    badge: 'Synced Lyrics',
+    title: 'Every single day, every word you say',
+    body: 'Synced lyrics scroll across the stage automatically, so you never have to mumble through verse two. If a song is missing lyrics or grabs the wrong match, click Lyrics anytime to choose another version or paste your own.',
   },
   {
     id: 'saved-songs',
     targetSelector: '[data-testid="open-cache-modal"]',
     badge: 'Saved Songs',
-    title: 'Already got songs? Start right here, Dancing Queen.',
-    body: 'Every song you prepare stays saved right on your computer. Next time, click Saved to jump straight into singing — zero waiting.',
+    title: 'You can check out any time you like, but you can never leave',
+    body: 'Every song you prepare stays saved right on your computer, ready for an instant encore. If you already have songs here, click Saved to jump straight into singing with zero waiting.',
   },
   {
     id: 'take-your-time',
     targetSelector: '[data-testid="live-status-pill"]',
     badge: 'Take Your Time',
-    title: "Whoa, we're halfway there — your computer will go brrr!",
-    body: "Vocal removal runs 100% locally in your browser. It takes a little while — and your fans might go brrr while preparing the karaoke — so grab a drink, take your time, and watch progress here. Once it's ready, hit Play and I Will Survive the high notes!",
+    title: "And I think it's gonna be a long, long time",
+    body: 'Vocal removal runs right in your browser, so preparing a track takes a little while and your laptop fans might go brrr. Grab a drink, take your time, and watch your song come together right here.',
+  },
+  {
+    id: 'melody-guide',
+    targetSelector: '[data-testid="melody-panel"]',
+    badge: 'Melody Guide',
+    title: 'Lights will guide you home',
+    body: "These floating bars trace the song's melody across the screen — sing higher when they climb, and lower when they dip. As you sing, your voice leaves a glowing trail that lights the bars up emerald-to-gold whenever you're on pitch.",
+  },
+  {
+    id: 'live-mic',
+    targetSelector: '[data-testid="mic-toggle-btn"]',
+    badge: 'Live Mic',
+    title: 'Sing with me, sing for the year',
+    body: "Turn on your mic whenever you're ready to light up those bars and rack up points. Speaker Mode is already on (or pop in headphones for extra-crisp tracking), and your mic turns off automatically as soon as the song finishes.",
   },
 ];
 
@@ -129,7 +144,7 @@ export function computeTutorialLayout(
   };
 }
 
-/** Return `true` if the user has already completed or dismissed the first-run walkthrough. */
+/** Return `true` if the user has already completed or dismissed the walkthrough. */
 export function isTutorialSeen(storage?: Pick<Storage, 'getItem'> | null): boolean {
   try {
     const store = storage !== undefined ? storage : getDefaultStorage();
@@ -139,7 +154,7 @@ export function isTutorialSeen(storage?: Pick<Storage, 'getItem'> | null): boole
   }
 }
 
-/** Mark the first-run walkthrough as seen in local browser storage without throwing. */
+/** Mark the walkthrough as seen in local browser storage without throwing. */
 export function markTutorialSeen(storage?: Pick<Storage, 'setItem'> | null): void {
   try {
     const store = storage !== undefined ? storage : getDefaultStorage();
@@ -161,12 +176,13 @@ export interface TutorialTourOptions {
   readonly onFinish?: () => void;
 }
 
-/** Interactive DOM controller for the 4-step MikroFun Spotlight Walkthrough. */
+/** Interactive DOM controller for the 6-step MikroFun Spotlight Walkthrough. */
 export class TutorialTourController {
   private readonly root: HTMLElement;
   private readonly onFinish?: () => void;
 
   private readonly overlayEl: HTMLDivElement;
+  private readonly backdropCatcherEl: HTMLDivElement;
   private readonly spotlightRingEl: HTMLDivElement;
   private readonly cardEl: HTMLDivElement;
   private readonly caretEl: HTMLDivElement;
@@ -212,10 +228,10 @@ export class TutorialTourController {
     overlay.setAttribute('aria-label', 'MikroFun welcome tour');
     overlay.className = 'hidden fixed inset-0 z-[60]';
 
-    // Full-screen transparent click catcher outside the card to dismiss
+    // Full-screen click catcher outside the card (transparent when spotlight ring dims, shaded when centered fallback)
     const backdropCatcher = document.createElement('div');
     backdropCatcher.dataset['testid'] = 'tutorial-backdrop';
-    backdropCatcher.className = 'absolute inset-0';
+    backdropCatcher.className = 'absolute inset-0 transition-colors duration-200';
     backdropCatcher.addEventListener('click', () => this.close(false));
 
     const spotlightRing = document.createElement('div');
@@ -310,6 +326,7 @@ export class TutorialTourController {
     this.root.appendChild(overlay);
 
     this.overlayEl = overlay;
+    this.backdropCatcherEl = backdropCatcher;
     this.spotlightRingEl = spotlightRing;
     this.cardEl = card;
     this.caretEl = caret;
@@ -378,7 +395,7 @@ export class TutorialTourController {
     const isFirst = index === 0;
     const isLast = index === total - 1;
     this.prevBtn.classList.toggle('hidden', isFirst);
-    this.nextBtn.textContent = isLast ? "Let's Sing!" : 'Next';
+    this.nextBtn.textContent = isLast ? 'Grab the Mic!' : 'Next';
 
     const dots = this.dotsContainer.children;
     for (let i = 0; i < dots.length; i++) {
@@ -398,27 +415,33 @@ export class TutorialTourController {
     const step = TUTORIAL_STEPS[this.activeIndex];
     if (!step) return;
 
-    const target = this.root.querySelector<HTMLElement>(step.targetSelector);
     const vw = window.innerWidth || 1440;
     const vh = window.innerHeight || 900;
-
-    let targetRect: RectLike;
-    if (target) {
-      const r = target.getBoundingClientRect();
-      targetRect =
-        r.width > 0 && r.height > 0
-          ? { top: r.top, left: r.left, width: r.width, height: r.height }
-          : { top: 20, left: vw / 2 - 140, width: 280, height: 40 };
-    } else {
-      targetRect = { top: 20, left: vw / 2 - 140, width: 280, height: 40 };
-    }
-
     const cardRect = this.cardEl.getBoundingClientRect();
     const cardWidth = cardRect.width > 0 ? cardRect.width : Math.min(380, vw - 32);
     const cardHeight = cardRect.height > 0 ? cardRect.height : 220;
 
+    const target = this.root.querySelector<HTMLElement>(step.targetSelector);
+    const targetBox = target?.getBoundingClientRect();
+    const hasVisibleTarget = Boolean(targetBox && targetBox.width > 0 && targetBox.height > 0);
+
+    if (!hasVisibleTarget || !targetBox) {
+      // Graceful fallback when target is hidden (e.g. Melody Ribbon toggled off in Settings)
+      this.spotlightRingEl.classList.add('hidden');
+      this.caretEl.classList.add('hidden');
+      this.backdropCatcherEl.style.backgroundColor = 'rgba(4, 5, 10, 0.78)';
+      this.cardEl.dataset['placement'] = 'center';
+      this.cardEl.style.top = `${Math.max(VIEWPORT_MARGIN_PX, Math.round((vh - cardHeight) / 2))}px`;
+      this.cardEl.style.left = `${Math.max(VIEWPORT_MARGIN_PX, Math.round((vw - cardWidth) / 2))}px`;
+      return;
+    }
+
+    this.spotlightRingEl.classList.remove('hidden');
+    this.caretEl.classList.remove('hidden');
+    this.backdropCatcherEl.style.backgroundColor = 'transparent';
+
     const layout = computeTutorialLayout(
-      targetRect,
+      { top: targetBox.top, left: targetBox.left, width: targetBox.width, height: targetBox.height },
       { width: vw, height: vh },
       { width: cardWidth, height: cardHeight },
     );
@@ -428,6 +451,7 @@ export class TutorialTourController {
     this.spotlightRingEl.style.width = `${layout.spotlight.width}px`;
     this.spotlightRingEl.style.height = `${layout.spotlight.height}px`;
 
+    this.cardEl.dataset['placement'] = layout.placement;
     this.cardEl.style.top = `${layout.cardTop}px`;
     this.cardEl.style.left = `${layout.cardLeft}px`;
     this.caretEl.style.left = `${layout.caretLeft}px`;
