@@ -30,6 +30,7 @@ import {
   deriveCaptureHudViewModel,
   deriveLiveStatusPill,
   derivePitchCue,
+  formatHardwareAccelerationStatus,
   formatModelLoadStats,
   resolveCaptureStageStep,
   type CaptureStatusViewInput,
@@ -710,5 +711,69 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
         ytStatus: 'idle',
       }).label,
     ).toBe('Generating Lyrics (60%)…');
+  });
+
+  it('formats zero-jargon Hardware Acceleration badge labels for all providers and GPU STFT states', () => {
+    expect(formatHardwareAccelerationStatus(null)).toEqual({
+      label: 'Processing: Checking…',
+      tone: 'zinc',
+    });
+    expect(
+      formatHardwareAccelerationStatus({
+        progress: null,
+        ready: false,
+        provider: 'webgpu',
+        isPreviewDsp: false,
+      }),
+    ).toEqual({
+      label: 'Processing: Checking…',
+      tone: 'zinc',
+    });
+    expect(
+      formatHardwareAccelerationStatus({
+        progress: null,
+        ready: true,
+        provider: 'webgpu',
+        isPreviewDsp: false,
+        webgpuStftActive: true,
+      }),
+    ).toEqual({
+      label: 'GPU Acceleration: Active (Fast Audio Engine)',
+      tone: 'emerald',
+    });
+    expect(
+      formatHardwareAccelerationStatus({
+        progress: null,
+        ready: true,
+        provider: 'webgpu',
+        isPreviewDsp: false,
+        webgpuStftActive: false,
+      }),
+    ).toEqual({
+      label: 'GPU Acceleration: Active',
+      tone: 'emerald',
+    });
+    expect(
+      formatHardwareAccelerationStatus({
+        progress: null,
+        ready: true,
+        provider: 'wasm',
+        isPreviewDsp: false,
+      }),
+    ).toEqual({
+      label: 'Processing: Standard CPU',
+      tone: 'sky',
+    });
+    expect(
+      formatHardwareAccelerationStatus({
+        progress: null,
+        ready: true,
+        provider: 'dsp',
+        isPreviewDsp: true,
+      }),
+    ).toEqual({
+      label: 'Processing: Preview Mode',
+      tone: 'amber',
+    });
   });
 });

@@ -76,6 +76,7 @@ import {
   setTogglePillState,
   showStageToast,
   updateCaptureHud,
+  updateHardwareAccelerationBadge,
   updateLiveStatusPill,
   updatePitchCueBadge,
   updatePlayPauseButton,
@@ -264,6 +265,7 @@ export class KaraokeAppController {
       },
       onBackgroundModelStatus: (status) => {
         this.backgroundModelStatus = status;
+        updateHardwareAccelerationBadge(this.refs, status);
         this.refreshLiveStatusPill();
       },
       onMetadataAndLyrics: (meta, lyrics, note, confidence, candidates) =>

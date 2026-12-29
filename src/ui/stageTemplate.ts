@@ -76,7 +76,7 @@ function buildHeaderMarkup(): string {
             <div class="text-base font-extrabold tracking-tight text-white">MikroFun</div>
           </div>
 
-          <form data-testid="youtube-form" class="flex-1 min-w-[260px] flex items-center gap-2">
+          <form data-testid="youtube-form" class="w-full sm:w-auto sm:flex-1 min-w-0 sm:min-w-[260px] flex items-center gap-2">
             <div
               data-testid="source-input-shell"
               class="flex-1 min-w-0 flex items-center rounded-xl bg-zinc-900/90 border border-white/12 focus-within:border-violet-400/70 transition"
@@ -145,7 +145,7 @@ function buildHeaderMarkup(): string {
               <span data-testid="cache-count-badge" class="px-1.5 py-0.5 rounded-md bg-violet-500/25 text-violet-200 text-xs font-bold leading-none">0</span>
             </button>
 
-            <div class="relative">
+            <div class="sm:relative">
               <button
                 type="button"
                 data-testid="settings-btn"
@@ -166,7 +166,7 @@ function buildHeaderMarkup(): string {
                 data-testid="settings-menu"
                 role="dialog"
                 aria-label="Stage settings"
-                class="hidden absolute right-0 mt-2 z-40 w-[336px] max-w-[calc(100vw-1.5rem)] max-h-[calc(100dvh-9.5rem)] overflow-y-auto overscroll-contain settings-scroll stage-glass-strong rounded-2xl p-3.5 shadow-2xl border border-white/15 space-y-3 text-xs"
+                class="hidden absolute left-3 right-3 top-full mt-1.5 sm:top-auto sm:left-auto sm:right-0 sm:mt-2 z-40 sm:w-[336px] max-w-[calc(100vw-1.5rem)] max-h-[calc(100dvh-11rem)] sm:max-h-[calc(100dvh-9.5rem)] overflow-y-auto overscroll-contain settings-scroll stage-glass-strong rounded-2xl p-3.5 shadow-2xl border border-white/15 space-y-3 text-xs"
               >
                 <div class="flex items-center justify-between pb-1.5 border-b border-white/10">
                   <span class="text-sm font-bold text-white tracking-tight">Stage Settings</span>
@@ -282,6 +282,13 @@ function buildHeaderMarkup(): string {
                   <details data-testid="advanced-settings-section" class="pt-1.5 border-t border-white/10">
                     <summary class="text-xs font-bold uppercase tracking-wider text-zinc-400 hover:text-zinc-200 cursor-pointer select-none">Advanced</summary>
                     <div class="mt-2 space-y-2">
+                      <div
+                        data-testid="accel-status-badge"
+                        class="flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-white/10 bg-zinc-900/90 text-xs font-medium text-zinc-300"
+                      >
+                        <span data-testid="accel-status-dot" class="w-2 h-2 rounded-full bg-zinc-500 shrink-0"></span>
+                        <span data-testid="accel-status-text" class="truncate">Processing: Checking…</span>
+                      </div>
                       <div class="flex items-center justify-between gap-2">
                         <span class="text-zinc-200 font-medium">Advanced Audio Separation</span>
                         <button type="button" data-testid="advanced-separation-btn" aria-pressed="false" title="Switch from standard AI (~64 MB) to RoFormer (~166 MB)" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-zinc-900/80 border-white/10 text-zinc-300 hover:border-white/25 transition cursor-pointer">Off</button>

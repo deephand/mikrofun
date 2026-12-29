@@ -403,6 +403,7 @@ describe('RollingCaptureController regressions & local audio upload', () => {
         executionProvider: 'dsp',
         isPreviewDsp: true,
         webgpuAvailable: false,
+        webgpuStftActive: false,
       });
     const sepRunSpy = vi
       .spyOn(audioMod.ChunkSeparator.prototype, 'separate')
@@ -616,6 +617,7 @@ describe('RollingCaptureController regressions & local audio upload', () => {
         executionProvider: 'wasm',
         isPreviewDsp: false,
         webgpuAvailable: false,
+        webgpuStftActive: false,
       });
 
     const pitchMod = await import('../pitch');

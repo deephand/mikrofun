@@ -117,6 +117,7 @@ export interface BackgroundModelStatus {
   readonly provider: 'webgpu' | 'wasm' | 'dsp';
   readonly isPreviewDsp: boolean;
   readonly modelId?: SeparationModelId;
+  readonly webgpuStftActive?: boolean;
 }
 
 /** Inputs required to derive the always-visible `[data-testid="live-status-pill"]`. */
@@ -881,4 +882,25 @@ export function computeSessionAccuracyPercent(score: SessionScoreState): number 
   }
   const weighted = perfect * 1.0 + good * 0.8 + ok * 0.45;
   return Math.max(0, Math.min(100, Math.round((weighted / total) * 100)));
+}
+
+/** Consumer-friendly Hardware Acceleration status badge for `Settings → Advanced`. */
+export function formatHardwareAccelerationStatus(
+  status: BackgroundModelStatus | null,
+): { readonly label: string; readonly tone: LiveStatusTone } {
+  if (!status || !status.ready) {
+    return { label: 'Processing: Checking…', tone: 'zinc' };
+  }
+  if (status.provider === 'webgpu') {
+    return {
+      label: status.webgpuStftActive
+        ? 'GPU Acceleration: Active (Fast Audio Engine)'
+        : 'GPU Acceleration: Active',
+      tone: 'emerald',
+    };
+  }
+  if (status.provider === 'wasm') {
+    return { label: 'Processing: Standard CPU', tone: 'sky' };
+  }
+  return { label: 'Processing: Preview Mode', tone: 'amber' };
 }

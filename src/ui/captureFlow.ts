@@ -494,7 +494,7 @@ export class RollingCaptureController {
 
     this.emitStatus('requesting-tab', 'Reading audio file…', 0, { stageStep: 3 });
 
-    let decoded: Awaited<ReturnType<typeof decodeLocalAudioFile>>;
+    let decoded: Awaited<ReturnType<typeof decodeLocalAudioFile>> | null = null;
     try {
       decoded = await decodeLocalAudioFile(file);
     } catch (err) {
@@ -517,6 +517,10 @@ export class RollingCaptureController {
     if (mySession !== this.sessionSeq) return;
 
     if (cached && (!advancedSeparation || cached.entry.modelId === requestedModelId)) {
+      const songIdForLyrics = decoded.songId;
+      const fileNameForLyrics = decoded.fileName;
+      const id3ForLyrics = decoded.id3;
+      decoded = null; // Release raw decoded PCM immediately before materializing playback buffers
       const buffers = await materializeCachedBuffers(cached);
       if (mySession !== this.sessionSeq) return;
       this.isLocalFileSession = false;
@@ -531,10 +535,10 @@ export class RollingCaptureController {
       this.callbacks.onToast(`Instant replay loaded for "${cached.entry.metadata.title}".`, 'success');
       if (!cached.lyrics) {
         void resolveLocalAudioMetadataAndLyrics({
-          songId: decoded.songId,
-          fileName: decoded.fileName,
+          songId: songIdForLyrics,
+          fileName: fileNameForLyrics,
           durationSec: cached.entry.durationSec,
-          id3: decoded.id3,
+          id3: id3ForLyrics,
         }).then((resolved) => {
           if (mySession === this.sessionSeq) {
             this.callbacks.onMetadataAndLyrics(
@@ -554,15 +558,16 @@ export class RollingCaptureController {
     const initialTitle =
       decoded.id3.title?.trim() || cleanedName.title || decoded.fileName.trim() || 'Local Audio';
     const initialArtist = decoded.id3.artist?.trim() || cleanedName.artist || 'Local Audio';
+    const totalDurationSec = decoded.durationSec;
     this.activeMetadata = {
       id: decoded.songId,
       title: initialTitle,
       artist: initialArtist,
-      durationSec: decoded.durationSec,
+      durationSec: totalDurationSec,
       ...(decoded.id3.artworkDataUrl ? { thumbnailUrl: decoded.id3.artworkDataUrl } : {}),
     };
-    this.targetSongDurationSec = decoded.durationSec;
-    this.lastCapturedSec = decoded.durationSec;
+    this.targetSongDurationSec = totalDurationSec;
+    this.lastCapturedSec = totalDurationSec;
     this.separatedDurationSec = 0;
     this.accumulatedBars = [];
     this.stitcher = null;
@@ -571,7 +576,7 @@ export class RollingCaptureController {
     const lyricsPromise = resolveLocalAudioMetadataAndLyrics({
       songId: decoded.songId,
       fileName: decoded.fileName,
-      durationSec: decoded.durationSec,
+      durationSec: totalDurationSec,
       id3: decoded.id3,
     })
       .then((resolved) => {
@@ -605,6 +610,7 @@ export class RollingCaptureController {
     try {
       await this.ensureSeparatorInitialized(optionalOnnxModelUrl, !this.modelReady, mySession);
     } catch (err) {
+      decoded = null;
       if (mySession !== this.sessionSeq) return;
       this.sessionSeq += 1;
       this.isLocalFileSession = false;
@@ -617,14 +623,21 @@ export class RollingCaptureController {
       return;
     }
 
-    if (mySession !== this.sessionSeq) return;
+    if (mySession !== this.sessionSeq) {
+      decoded = null;
+      return;
+    }
 
-    // 3. Plan lazy MDX-native chunks (1 ONNX pass per chunk, low peak RAM on iPhone)
+    // 3. Plan lazy MDX-native chunks (1 ONNX pass per chunk, low peak RAM on iPhone).
+    // Start OverlapAddStitcher lean (~35 s max initial capacity) so it grows only as needed.
     const plan = getLocalChunkPlan(decoded.left.length, decoded.sampleRate, this.activeModelId);
-    const maxCapacitySec = Math.max(60, Math.ceil(decoded.durationSec) + 30);
+    const initialStitcherSec = Math.max(8, Math.min(35, Math.ceil(totalDurationSec) + 2));
 
     for (let i = 0; i < plan.totalChunks; i++) {
-      if (mySession !== this.sessionSeq) return;
+      if (mySession !== this.sessionSeq) {
+        decoded = null;
+        return;
+      }
       if (this.localStopRequested && this.separatedDurationSec > 0) {
         this.localStoppedEarly = true;
         break;
@@ -637,27 +650,30 @@ export class RollingCaptureController {
         this.separatedDurationSec > 0
           ? Math.min(
               99,
-              Math.max(1, Math.round((this.separatedDurationSec / Math.max(0.1, decoded.durationSec)) * 100)),
+              Math.max(1, Math.round((this.separatedDurationSec / Math.max(0.1, totalDurationSec)) * 100)),
             )
           : 0;
       if (!this.localStopRequested) {
         this.emitStatus(
           'buffering-initial',
           pctBefore > 0 ? `Separating vocals… ${pctBefore}%` : 'Separating vocals…',
-          decoded.durationSec,
+          totalDurationSec,
           { stageStep: 4 },
         );
       }
 
       try {
         const separated = await this.separator.separate(chunk);
-        if (mySession !== this.sessionSeq) return;
+        if (mySession !== this.sessionSeq) {
+          decoded = null;
+          return;
+        }
 
         if (!this.stitcher) {
           this.stitcher = new OverlapAddStitcher(
             separated.sampleRate,
             plan.overlapSec,
-            maxCapacitySec,
+            initialStitcherSec,
           );
         }
         const isLastChunk = i === plan.totalChunks - 1 || this.localStopRequested;
@@ -666,7 +682,7 @@ export class RollingCaptureController {
         // Skip redundant per-chunk melody extraction during local file separation:
         // stopAndSaveToCache() runs one clean full-stem extraction right at the end.
         this.separatedDurationSec = Math.min(
-          decoded.durationSec,
+          totalDurationSec,
           Math.max(this.separatedDurationSec, chunk.startSec + chunk.durationSec),
         );
         this.pendingChunks = Math.max(0, plan.totalChunks - (i + 1));
@@ -674,12 +690,12 @@ export class RollingCaptureController {
         if (!this.localStopRequested) {
           const pctAfter = Math.min(
             99,
-            Math.max(1, Math.round((this.separatedDurationSec / Math.max(0.1, decoded.durationSec)) * 100)),
+            Math.max(1, Math.round((this.separatedDurationSec / Math.max(0.1, totalDurationSec)) * 100)),
           );
           this.emitStatus(
             'buffering-initial',
             `Separating vocals… ${pctAfter}%`,
-            decoded.durationSec,
+            totalDurationSec,
             { stageStep: 4 },
           );
         } else {
@@ -690,6 +706,7 @@ export class RollingCaptureController {
         // Yield one tick so Cancel / Stop & Sing Now clicks process immediately between chunks
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
       } catch (err) {
+        decoded = null;
         if (mySession !== this.sessionSeq) return;
         this.sessionSeq += 1;
         this.isLocalFileSession = false;
@@ -705,6 +722,9 @@ export class RollingCaptureController {
         return;
       }
     }
+
+    // Release raw input PCM (~85 MB) for GC BEFORE melody extraction & playback AudioBuffer allocation!
+    decoded = null;
 
     if (mySession !== this.sessionSeq) return;
 
@@ -779,6 +799,7 @@ export class RollingCaptureController {
 
       const totalSamples = stitcher.getStitchedLength();
       const slice = stitcher.sliceRange(0, totalSamples);
+      this.stitcher = null; // Free stitcher scratch arrays immediately for iPhone Safari GC
       const durationSec = totalSamples / slice.sampleRate;
       const updatedMeta: SongMetadata = { ...metadata, durationSec };
 
@@ -1176,6 +1197,7 @@ export class RollingCaptureController {
         provider: current.executionProvider,
         isPreviewDsp: current.isPreviewDsp,
         modelId: current.activeModelId,
+        webgpuStftActive: current.webgpuStftActive,
       });
       return current;
     }
@@ -1253,6 +1275,7 @@ export class RollingCaptureController {
           provider: sepStatus.executionProvider,
           isPreviewDsp: sepStatus.isPreviewDsp,
           modelId: sepStatus.activeModelId,
+          webgpuStftActive: sepStatus.webgpuStftActive,
         });
         if (sepStatus.isPreviewDsp && reportToCaptureHud) {
           this.callbacks.onToast(
@@ -1282,6 +1305,7 @@ export class RollingCaptureController {
           provider: 'dsp',
           isPreviewDsp: true,
           modelId: 'dsp-midside',
+          webgpuStftActive: false,
         });
         if (reportToCaptureHud) {
           this.callbacks.onToast(

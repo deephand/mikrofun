@@ -9,6 +9,8 @@ import { buildFullStageMarkup } from './stageTemplate';
 import {
   computeSessionAccuracyPercent,
   deriveCaptureHudViewModel,
+  formatHardwareAccelerationStatus,
+  type BackgroundModelStatus,
   type LiveStatusPillState,
   type LiveStatusTone,
   type PitchCueState,
@@ -106,6 +108,9 @@ export interface StageDomRefs {
   readonly toggleScoreBtn: HTMLButtonElement;
   readonly toggleVideoBgBtn: HTMLButtonElement;
   readonly speakerModeBtn: HTMLButtonElement;
+  readonly accelStatusBadge: HTMLElement;
+  readonly accelStatusDot: HTMLElement;
+  readonly accelStatusText: HTMLElement;
   readonly advancedSeparationBtn: HTMLButtonElement;
   readonly advancedSeparationWarning: HTMLElement;
   readonly customModelGroup: HTMLElement;
@@ -233,6 +238,9 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     toggleScoreBtn: requireElement<HTMLButtonElement>(root, '[data-testid="toggle-score-btn"]'),
     toggleVideoBgBtn: requireElement<HTMLButtonElement>(root, '[data-testid="toggle-video-bg-btn"]'),
     speakerModeBtn: requireElement<HTMLButtonElement>(root, '[data-testid="speaker-mode-btn"]'),
+    accelStatusBadge: requireElement<HTMLElement>(root, '[data-testid="accel-status-badge"]'),
+    accelStatusDot: requireElement<HTMLElement>(root, '[data-testid="accel-status-dot"]'),
+    accelStatusText: requireElement<HTMLElement>(root, '[data-testid="accel-status-text"]'),
     advancedSeparationBtn: requireElement<HTMLButtonElement>(root, '[data-testid="advanced-separation-btn"]'),
     advancedSeparationWarning: requireElement<HTMLElement>(root, '[data-testid="advanced-separation-warning"]'),
     customModelGroup: requireElement<HTMLElement>(root, '[data-testid="custom-model-group"]'),
@@ -503,6 +511,18 @@ export function updateCaptureHud(refs: StageDomRefs, snap: CaptureFlowSnapshot):
   refs.captureSaveBtn.title = vm.canStopAndSing
     ? 'Stop recording and start singing now'
     : 'Available once audio starts processing';
+}
+
+/** Update the zero-jargon Hardware Acceleration status pill inside `Settings → Advanced`. */
+export function updateHardwareAccelerationBadge(
+  refs: StageDomRefs,
+  status: BackgroundModelStatus | null,
+): void {
+  const vm = formatHardwareAccelerationStatus(status);
+  const tone = pillToneClasses(vm.tone);
+  refs.accelStatusBadge.className = `flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs font-medium ${tone.pill}`;
+  refs.accelStatusDot.className = `w-2 h-2 rounded-full shrink-0 ${tone.dot}`;
+  refs.accelStatusText.textContent = vm.label;
 }
 
 /** Apply active/idle visual styling and ARIA pressed state to a studio pill toggle. */
