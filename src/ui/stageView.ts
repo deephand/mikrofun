@@ -111,6 +111,7 @@ export interface StageDomRefs {
   readonly accelStatusBadge: HTMLElement;
   readonly accelStatusDot: HTMLElement;
   readonly accelStatusText: HTMLElement;
+  readonly accelStatusNote: HTMLElement;
   readonly advancedSeparationBtn: HTMLButtonElement;
   readonly advancedSeparationWarning: HTMLElement;
   readonly customModelGroup: HTMLElement;
@@ -241,6 +242,7 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     accelStatusBadge: requireElement<HTMLElement>(root, '[data-testid="accel-status-badge"]'),
     accelStatusDot: requireElement<HTMLElement>(root, '[data-testid="accel-status-dot"]'),
     accelStatusText: requireElement<HTMLElement>(root, '[data-testid="accel-status-text"]'),
+    accelStatusNote: requireElement<HTMLElement>(root, '[data-testid="accel-status-note"]'),
     advancedSeparationBtn: requireElement<HTMLButtonElement>(root, '[data-testid="advanced-separation-btn"]'),
     advancedSeparationWarning: requireElement<HTMLElement>(root, '[data-testid="advanced-separation-warning"]'),
     customModelGroup: requireElement<HTMLElement>(root, '[data-testid="custom-model-group"]'),
@@ -523,6 +525,8 @@ export function updateHardwareAccelerationBadge(
   refs.accelStatusBadge.className = `flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs font-medium ${tone.pill}`;
   refs.accelStatusDot.className = `w-2 h-2 rounded-full shrink-0 ${tone.dot}`;
   refs.accelStatusText.textContent = vm.label;
+  refs.accelStatusNote.textContent = vm.note ?? '';
+  refs.accelStatusNote.classList.toggle('hidden', !vm.note);
 }
 
 /** Apply active/idle visual styling and ARIA pressed state to a studio pill toggle. */

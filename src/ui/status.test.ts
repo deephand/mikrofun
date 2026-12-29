@@ -21,6 +21,7 @@ import {
   computeWordFillPercent,
   resolveLyricsWindowState,
 } from './lyricsOverlay';
+import { isMobileDevice } from './appController';
 import { shouldConnectTrailPoints } from './pitchCanvasDraw';
 import { buildStageScrimBackground } from './stageTemplate';
 import { formatSignedSecText } from './stageView';
@@ -713,10 +714,11 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     ).toBe('Generating Lyrics (60%)…');
   });
 
-  it('formats zero-jargon Hardware Acceleration badge labels for all providers and GPU STFT states', () => {
+  it('formats zero-jargon Hardware Acceleration badge labels and optional GPU fallback notes', () => {
     expect(formatHardwareAccelerationStatus(null)).toEqual({
       label: 'Processing: Checking…',
       tone: 'zinc',
+      note: null,
     });
     expect(
       formatHardwareAccelerationStatus({
@@ -728,6 +730,7 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     ).toEqual({
       label: 'Processing: Checking…',
       tone: 'zinc',
+      note: null,
     });
     expect(
       formatHardwareAccelerationStatus({
@@ -736,10 +739,12 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
         provider: 'webgpu',
         isPreviewDsp: false,
         webgpuStftActive: true,
+        webgpuDiagnostic: 'ignored when webgpu is active',
       }),
     ).toEqual({
       label: 'GPU Acceleration: Active (Fast Audio Engine)',
       tone: 'emerald',
+      note: null,
     });
     expect(
       formatHardwareAccelerationStatus({
@@ -752,6 +757,7 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     ).toEqual({
       label: 'GPU Acceleration: Active',
       tone: 'emerald',
+      note: null,
     });
     expect(
       formatHardwareAccelerationStatus({
@@ -759,10 +765,12 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
         ready: true,
         provider: 'wasm',
         isPreviewDsp: false,
+        webgpuDiagnostic: 'No GPU adapter returned',
       }),
     ).toEqual({
       label: 'Processing: Standard CPU',
       tone: 'sky',
+      note: 'GPU fallback: No GPU adapter returned',
     });
     expect(
       formatHardwareAccelerationStatus({
@@ -774,6 +782,17 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     ).toEqual({
       label: 'Processing: Preview Mode',
       tone: 'amber',
+      note: null,
     });
+  });
+
+  it('detects mobile/iOS/iPadOS devices to skip eager ONNX preload while keeping desktop eager preload', () => {
+    expect(isMobileDevice('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)', 5)).toBe(true);
+    expect(isMobileDevice('Mozilla/5.0 (Linux; Android 15; Pixel 9)', 5)).toBe(true);
+    // iPadOS Safari reports Macintosh UA with maxTouchPoints > 1
+    expect(isMobileDevice('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15', 5)).toBe(true);
+    // Desktop Chrome / Safari
+    expect(isMobileDevice('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0', 0)).toBe(false);
+    expect(isMobileDevice('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0', 0)).toBe(false);
   });
 });

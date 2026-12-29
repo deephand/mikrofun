@@ -374,8 +374,11 @@ export class KaraokeAppController {
     if (!isTutorialSeen()) {
       requestAnimationFrame(() => this.tutorialTour.start(0));
     }
-    // Non-blocking background MDX AI model warmup (cached once in browser Cache API)
-    void this.captureFlow.preloadModel(this.resolveActiveModelUrl(), this.advancedSeparation);
+    // Skip eager 67 MB ONNX + WASM heap preload on mobile/iOS so MP3 decode starts with ~0 MB
+    // model RAM (avoids WebKit Jetsam OOM on file pick). Desktop Chrome keeps eager preload!
+    if (!isMobileDevice()) {
+      void this.captureFlow.preloadModel(this.resolveActiveModelUrl(), this.advancedSeparation);
+    }
     await this.refreshCacheUi(false);
   }
 
@@ -1682,11 +1685,6 @@ export class KaraokeAppController {
   }
 
   private wireControls(): void {
-    // Synchronously unlock iOS Safari Web Audio & set audioSession='playback' inside tap gestures
-    this.refs.uploadMp3Btn.addEventListener('click', () => {
-      this.playback.unlockFromUserGesture();
-    });
-
     bindStageControls(this.refs, {
       onSubmitYouTubeUrl: (url) => {
         this.playback.unlockFromUserGesture();
@@ -1697,7 +1695,6 @@ export class KaraokeAppController {
         void this.captureFlow.startFromYouTubeUrl(url, this.resolveActiveModelUrl(), this.advancedSeparation);
       },
       onUploadLocalAudioFile: (file) => {
-        this.playback.unlockFromUserGesture();
         this.setSettingsOpen(false);
         this.refs.youtubeInput.value = file.name;
         this.resetStageForNewSource(true);
@@ -2188,4 +2185,15 @@ function formatAiSyncProgress(p: CtcAlignProgress): {
     percent: Math.max(6, pct),
     indeterminate: false,
   };
+}
+
+/** Detect mobile/iOS/iPadOS browsers where eager ONNX preloading risks WebKit Jetsam OOM on MP3 pick. */
+export function isMobileDevice(
+  userAgent = typeof navigator !== 'undefined' ? navigator.userAgent : '',
+  maxTouchPoints = typeof navigator !== 'undefined' ? navigator.maxTouchPoints ?? 0 : 0,
+): boolean {
+  if (/iPhone|iPad|iPod|Android/i.test(userAgent)) {
+    return true;
+  }
+  return maxTouchPoints > 1 && /Macintosh/i.test(userAgent);
 }

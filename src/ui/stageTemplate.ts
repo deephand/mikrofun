@@ -289,6 +289,7 @@ function buildHeaderMarkup(): string {
                         <span data-testid="accel-status-dot" class="w-2 h-2 rounded-full bg-zinc-500 shrink-0"></span>
                         <span data-testid="accel-status-text" class="truncate">Processing: Checking…</span>
                       </div>
+                      <p data-testid="accel-status-note" class="hidden px-1 text-[11px] text-zinc-400 leading-snug break-words"></p>
                       <div class="flex items-center justify-between gap-2">
                         <span class="text-zinc-200 font-medium">Advanced Audio Separation</span>
                         <button type="button" data-testid="advanced-separation-btn" aria-pressed="false" title="Switch from standard AI (~64 MB) to RoFormer (~166 MB)" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-zinc-900/80 border-white/10 text-zinc-300 hover:border-white/25 transition cursor-pointer">Off</button>

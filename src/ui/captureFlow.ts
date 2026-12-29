@@ -1198,6 +1198,7 @@ export class RollingCaptureController {
         isPreviewDsp: current.isPreviewDsp,
         modelId: current.activeModelId,
         webgpuStftActive: current.webgpuStftActive,
+        ...(current.webgpuDiagnostic ? { webgpuDiagnostic: current.webgpuDiagnostic } : {}),
       });
       return current;
     }
@@ -1276,6 +1277,7 @@ export class RollingCaptureController {
           isPreviewDsp: sepStatus.isPreviewDsp,
           modelId: sepStatus.activeModelId,
           webgpuStftActive: sepStatus.webgpuStftActive,
+          ...(sepStatus.webgpuDiagnostic ? { webgpuDiagnostic: sepStatus.webgpuDiagnostic } : {}),
         });
         if (sepStatus.isPreviewDsp && reportToCaptureHud) {
           this.callbacks.onToast(
