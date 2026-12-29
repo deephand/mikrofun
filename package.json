@@ -12,6 +12,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@huggingface/transformers": "^4.4.0",
     "@patdx/kuromoji": "^1.0.4",
     "onnxruntime-web": "^1.21.0"
   },

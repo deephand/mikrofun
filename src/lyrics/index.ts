@@ -94,3 +94,23 @@ export {
   parsePlainLyricLines,
   type VocalSpan,
 } from './plainAutoSync';
+
+export {
+  buildLyricsTrackFromWhisperChunks,
+  buildVocalTranscriptionWindows,
+  filterHallucinatedSegmentText,
+  formatLrcTimestamp,
+  serializeTrackToLrc,
+  type GeneratedLyricsResult,
+  type VocalTranscriptionWindow,
+  type WhisperTimestampChunk,
+} from './whisperPostProcess';
+
+export {
+  WHISPER_CACHE_NAME,
+  WHISPER_MODEL_ID,
+  generateLyricsFromVocals,
+  isWhisperModelCached,
+  type GenerateLyricsFromVocalsParams,
+  type LyricGenerationProgress,
+} from './whisperClient';

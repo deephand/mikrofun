@@ -6,10 +6,14 @@ import {
   MMS_FA_EMISSION_VOCAB_SIZE,
   MMS_FA_STAR_ID,
   MMS_FA_VOCAB,
+  WHISPER_CACHE_NAME,
+  WHISPER_MODEL_ID,
   alignPreparedLinesWithCtc,
   alignWordsWithCtc,
   applyOffsetToTrack,
   autoSyncPlainLyricsToVocals,
+  buildLyricsTrackFromWhisperChunks,
+  buildVocalTranscriptionWindows,
   checkLyricsDurationMatch,
   cleanAudioFilename,
   cleanYouTubeTitle,
@@ -22,9 +26,12 @@ import {
   detectVocalSpans,
   enrichLyricsTrackWithJapaneseRomaji,
   extractCleanLinesForCtc,
+  filterHallucinatedSegmentText,
   findFirstVocalOnsetSec,
   foldToAscii,
+  formatLrcTimestamp,
   interpolateLineWords,
+  isWhisperModelCached,
   kanaToRomaji,
   lookupLyrics,
   parseLrc,
@@ -36,6 +43,7 @@ import {
   romanizeForCtc,
   romanizeJapaneseText,
   scoreLrclibCandidate,
+  serializeTrackToLrc,
   shouldApplyAutoDriftShift,
   stitchChunkLogProbs,
   stringSimilarity,
@@ -1609,6 +1617,160 @@ describe('plainAutoSync', () => {
     for (const ln of track.lines) {
       const overlapsSolo = ln.start < 79.5 && ln.end > 65.5;
       expect(overlapsSolo).toBe(false);
+    }
+  });
+});
+
+describe('whisperLyrics', () => {
+  it('builds VAD-gated <=25 s vocal transcription windows skipping instrumental intros/solos and falls back on silent stems', () => {
+    const sr = 16000;
+    const durSec = 95.0;
+    const vocal = new Float32Array(Math.round(durSec * sr));
+
+    const fillTone = (startSec: number, endSec: number, amp = 0.5): void => {
+      const i0 = Math.max(0, Math.round(startSec * sr));
+      const i1 = Math.min(vocal.length, Math.round(endSec * sr));
+      const omega = (2 * Math.PI * 330) / sr;
+      for (let i = i0; i < i1; i++) {
+        vocal[i] = amp * Math.sin(omega * i);
+      }
+    };
+
+    // 15 s silent intro, 38 s continuous verse (must split into <=25 s windows), 12 s solo, 15 s final chorus
+    fillTone(15.0, 53.0);
+    fillTone(65.0, 80.0);
+
+    const windows = buildVocalTranscriptionWindows(vocal, sr, durSec, 25, 0.25);
+    expect(windows).toHaveLength(3);
+    // Skips 0..14.75 s intro and 53.25..64.75 s solo
+    expect(windows[0]?.startSec).toBeCloseTo(14.75, 1);
+    expect(windows[1]?.endSec).toBeCloseTo(53.25, 1);
+    expect(windows[2]?.startSec).toBeCloseTo(64.75, 1);
+    expect(windows[2]?.endSec).toBeCloseTo(80.25, 1);
+    for (const w of windows) {
+      expect(w.endSec - w.startSec).toBeLessThanOrEqual(25.01);
+      expect(w.endSample).toBeGreaterThan(w.startSample);
+    }
+
+    // Completely silent stem falls back cleanly to full-song <=25 s windows
+    const silent = new Float32Array(Math.round(52.0 * sr));
+    const fallbackWindows = buildVocalTranscriptionWindows(silent, sr, 52.0, 25, 0.25);
+    expect(fallbackWindows).toHaveLength(3);
+    expect(fallbackWindows[0]?.startSec).toBe(0);
+    expect(fallbackWindows[fallbackWindows.length - 1]?.endSec).toBeCloseTo(52.0, 1);
+  });
+
+  it('filters hallucinated subtitle/music boilerplate and 4x+ stutter loops while preserving real multilingual lyrics', () => {
+    expect(filterHallucinatedSegmentText('[Music] ♪ ♫')).toBe('');
+    expect(filterHallucinatedSegmentText('Thank you for watching!')).toBe('');
+    expect(filterHallucinatedSegmentText('Thanks for watching. Please subscribe!')).toBe('');
+    expect(filterHallucinatedSegmentText('Subtitles by Amara.org community')).toBe('');
+    expect(filterHallucinatedSegmentText('you you you you you you')).toBe('');
+    expect(filterHallucinatedSegmentText('Hello world test test test test')).toBe('Hello world test');
+
+    // Genuine multilingual lyrics & natural 2x repeats preserved intact
+    expect(filterHallucinatedSegmentText('♪ Tut şunun ucunu döşeyelim abi ♪')).toBe(
+      'Tut şunun ucunu döşeyelim abi',
+    );
+    expect(filterHallucinatedSegmentText('나는 내가 빛나는 별인 줄 알았어요')).toBe(
+      '나는 내가 빛나는 별인 줄 알았어요',
+    );
+    expect(filterHallucinatedSegmentText('先端を握り、付けましょう兄貴！')).toBe(
+      '先端を握り、付けましょう兄貴！',
+    );
+    expect(filterHallucinatedSegmentText('Hey hey baby')).toBe('Hey hey baby');
+  });
+
+  it('converts Whisper chunks into monotonic split karaoke lines, trims vocal tails, and serializes LRC', () => {
+    const sr = 16000;
+    const durSec = 22.0;
+    const vocal = new Float32Array(Math.round(durSec * sr));
+    const fillTone = (s: number, e: number): void => {
+      const i0 = Math.round(s * sr);
+      const i1 = Math.round(e * sr);
+      const omega = (2 * Math.PI * 350) / sr;
+      for (let i = i0; i < i1; i++) {
+        vocal[i] = 0.55 * Math.sin(omega * i);
+      }
+    };
+    fillTone(1.0, 9.0);
+    fillTone(11.0, 14.2); // voice releases at 14.2 s even though Whisper chunk runs to 17.0 s!
+
+    const { track, lrcText } = buildLyricsTrackFromWhisperChunks(
+      [
+        { text: '[Music]', timestamp: [0.0, 1.0] },
+        {
+          // 14 words over 8.0 s -> should split cleanly into 2 balanced singable lines
+          text: 'One two three four five six seven, eight nine ten eleven twelve thirteen fourteen',
+          timestamp: [1.0, 9.0],
+        },
+        { text: 'Thank you for watching!', timestamp: [9.1, 10.5] },
+        {
+          text: 'Final chorus fades early',
+          timestamp: [11.0, 17.0],
+        },
+      ],
+      durSec,
+      vocal,
+    );
+
+    expect(track.isSynced).toBe(true);
+    expect(track.hasWordSync).toBe(true);
+    expect(track.lines).toHaveLength(3);
+    expect(track.lines[0]?.text).toBe('One two three four five six seven,');
+    expect(track.lines[1]?.text).toBe('eight nine ten eleven twelve thirteen fourteen');
+    expect(track.lines[2]?.text).toBe('Final chorus fades early');
+
+    // Monotonic non-overlapping lines
+    for (let i = 1; i < track.lines.length; i++) {
+      expect(track.lines[i]!.start).toBeGreaterThanOrEqual(track.lines[i - 1]!.end);
+    }
+
+    // Tail of line 2 trimmed near real vocal release (~14.2 s) rather than staying at 17.0 s
+    expect(track.lines[2]!.end).toBeLessThan(15.2);
+
+    // LRC serialization round-trip format
+    expect(formatLrcTimestamp(65.43)).toBe('[01:05.43]');
+    expect(lrcText).toBe(serializeTrackToLrc(track));
+    expect(lrcText).toContain('[00:01.00] One two three four five six seven,');
+    expect(lrcText).toContain('[00:11.00] Final chorus fades early');
+  });
+
+  it('detects cached Whisper model files in Cache API safely', async () => {
+    const originalCaches = (globalThis as { caches?: CacheStorage }).caches;
+    try {
+      // 1. No Cache API -> false safely
+      delete (globalThis as { caches?: CacheStorage }).caches;
+      expect(await isWhisperModelCached()).toBe(false);
+
+      // 2. Partial cache (encoder only) -> false
+      const makeFakeCaches = (urls: readonly string[]): CacheStorage =>
+        ({
+          open: async (name: string) => {
+            expect(name).toBe(WHISPER_CACHE_NAME);
+            return {
+              keys: async () => urls.map((url) => ({ url }) as Request),
+            } as unknown as Cache;
+          },
+        }) as unknown as CacheStorage;
+
+      (globalThis as { caches?: CacheStorage }).caches = makeFakeCaches([
+        `https://huggingface.co/${WHISPER_MODEL_ID}/resolve/main/onnx/encoder_model_quantized.onnx`,
+      ]);
+      expect(await isWhisperModelCached()).toBe(false);
+
+      // 3. Both encoder + decoder cached -> true
+      (globalThis as { caches?: CacheStorage }).caches = makeFakeCaches([
+        `https://huggingface.co/${WHISPER_MODEL_ID}/resolve/main/onnx/encoder_model_quantized.onnx`,
+        `https://huggingface.co/${WHISPER_MODEL_ID}/resolve/main/onnx/decoder_model_merged_quantized.onnx`,
+      ]);
+      expect(await isWhisperModelCached()).toBe(true);
+    } finally {
+      if (originalCaches === undefined) {
+        delete (globalThis as { caches?: CacheStorage }).caches;
+      } else {
+        (globalThis as { caches?: CacheStorage }).caches = originalCaches;
+      }
     }
   });
 });
