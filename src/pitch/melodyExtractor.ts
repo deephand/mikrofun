@@ -36,6 +36,13 @@ const OFFLINE_CLARITY_MIN = DEFAULT_OFFLINE_CLARITY_MIN;
 /** Absolute acoustic silence floor in dBFS — gates out reverb tails and breath pauses. */
 const SILENCE_FLOOR_DBFS = -48;
 
+/**
+ * Linear RMS floor (~ -49.1 dBFS) passed to `detectPitchMpm` for offline vocal stems so
+ * `SILENCE_FLOOR_DBFS` (-48 dBFS) and `LOCAL_PEAK_DROP_DB` genuinely govern soft phrase tails
+ * (leaving live-mic `DEFAULT_MPM_MIN_RMS = 0.008` unchanged).
+ */
+const OFFLINE_MPM_MIN_RMS = 0.0035;
+
 /** Relative drop below local phrase peak (±1 s window) to reject quiet tail bleed. */
 const LOCAL_PEAK_DROP_DB = 28;
 
@@ -264,6 +271,30 @@ export function quantizeFramesToBars(
   const melodicDrafts: DraftBar[] = [];
   let spanIndices: number[] = [];
   let pendingShiftFrames = 0;
+  let pendingShiftDir = 0;
+
+  // 5-frame (~100 ms) moving-average MIDI envelope across active voiced frames so wide
+  // soprano/TSM vibrato (±1.2 st @ 6–8 Hz) averages near the center pitch without splitting bars,
+  // while raw unsmoothed `f.midi` is preserved in `bar.contour` for expressive rendering.
+  const smoothedMidis = new Float32Array(frames.length);
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i];
+    if (!f || !f.voiced || f.midi <= 0 || !isWithinActiveIntervals(f.timeSec, activeIntervals)) {
+      continue;
+    }
+    let sum = 0;
+    let count = 0;
+    const lo = Math.max(0, i - 2);
+    const hi = Math.min(frames.length - 1, i + 2);
+    for (let j = lo; j <= hi; j++) {
+      const nb = frames[j];
+      if (nb && nb.voiced && nb.midi > 0 && isWithinActiveIntervals(nb.timeSec, activeIntervals)) {
+        sum += nb.midi;
+        count++;
+      }
+    }
+    smoothedMidis[i] = count > 0 ? sum / count : f.midi;
+  }
 
   const flushMelodicSpan = (): void => {
     if (spanIndices.length === 0) return;
@@ -271,6 +302,8 @@ export function quantizeFramesToBars(
     const last = frames[spanIndices[spanIndices.length - 1] ?? 0];
     if (!first || !last) {
       spanIndices = [];
+      pendingShiftFrames = 0;
+      pendingShiftDir = 0;
       return;
     }
     const startSec = Math.max(0, first.timeSec - frameStepSec * 0.5);
@@ -286,10 +319,13 @@ export function quantizeFramesToBars(
     }
     spanIndices = [];
     pendingShiftFrames = 0;
+    pendingShiftDir = 0;
   };
 
   let unvoicedGapCount = 0;
-  const maxGapFrames = Math.max(1, Math.round(0.06 / frameStepSec));
+  // ~110 ms tolerance (5–6 frames at 20 ms hop) bridges brief voiceless consonant clusters
+  // (e.g. "h+t", "k", "ç") without merging real inter-phrase breaths (>= 150 ms).
+  const maxGapFrames = Math.max(1, Math.round(0.11 / frameStepSec));
 
   for (let i = 0; i < frames.length; i++) {
     const f = frames[i];
@@ -309,24 +345,41 @@ export function quantizeFramesToBars(
       continue;
     }
 
-    // Compare against the current span's running median pitch so vibrato doesn't split a bar.
-    const currentMidis = spanIndices.map((idx) => frames[idx]?.midi ?? 0);
+    // Compare the 5-frame vibrato-smoothed pitch against the current span's running median.
+    const currentMidis = spanIndices.map((idx) => smoothedMidis[idx] ?? frames[idx]?.midi ?? 0);
     const spanMedian = median(currentMidis);
-    const pitchDelta = Math.abs(f.midi - spanMedian);
+    const currSmoothed = smoothedMidis[i] ?? f.midi;
+    const signedDelta = currSmoothed - spanMedian;
+    const pitchDelta = Math.abs(signedDelta);
+    const dir = Math.sign(signedDelta);
 
     if (pitchDelta >= 0.85) {
+      if (pendingShiftDir !== 0 && dir !== pendingShiftDir) {
+        // Direction flipped across the center pitch (vibrato oscillation) — do not accumulate.
+        pendingShiftFrames = 1;
+        pendingShiftDir = dir;
+        spanIndices.push(i);
+        continue;
+      }
       pendingShiftFrames++;
-      // Require 2 consecutive shifted frames (40 ms) before starting a new quantized note.
-      if (pendingShiftFrames >= 2) {
-        const shiftStartIdx = spanIndices.pop();
+      pendingShiftDir = dir;
+      // Fast 2-frame (40 ms) split for clear melodic leaps (>= 1.5 st); require 4 consecutive
+      // frames (80 ms) for moderate deviations (0.85..1.5 st) so wide vibrato never shatters a bar.
+      const requiredFrames = pitchDelta >= 1.5 ? 2 : 4;
+      if (pendingShiftFrames >= requiredFrames) {
+        const carryCount = Math.min(pendingShiftFrames - 1, Math.max(0, spanIndices.length - 1));
+        const carried = carryCount > 0 ? spanIndices.splice(spanIndices.length - carryCount, carryCount) : [];
         flushMelodicSpan();
-        if (shiftStartIdx !== undefined) spanIndices.push(shiftStartIdx);
+        for (const idx of carried) {
+          spanIndices.push(idx);
+        }
         spanIndices.push(i);
       } else {
         spanIndices.push(i);
       }
     } else {
       pendingShiftFrames = 0;
+      pendingShiftDir = 0;
       spanIndices.push(i);
     }
   }
@@ -507,6 +560,7 @@ export function extractMelodyFromVocalStem(
       DEFAULT_MIN_SINGING_HZ,
       DEFAULT_MAX_SINGING_HZ,
       clarityMin,
+      OFFLINE_MPM_MIN_RMS,
     );
     const db = rmsToDbfs(mpm.rms);
     rawRmsDb.push(db);

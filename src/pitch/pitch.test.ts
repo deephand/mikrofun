@@ -339,6 +339,85 @@ describe('Offline melody extractor & rap tagger (melodyExtractor.ts)', () => {
     const shiftedNeg = filterBarsToLyricWindows(bars, lines, -1000);
     expect(shiftedNeg.map((b) => b.id)).toEqual([2, 3, 4, 7]);
   });
+
+  it('keeps a held note with wide ±1.2 st vibrato at 7.5 Hz (and 6.0 Hz) as a single bar', () => {
+    const sr = 16000;
+    const g4Hz = midiToHz(67); // G4 ≈ 392 Hz
+
+    for (const vibHz of [7.5, 6.0]) {
+      const held = synthesizeHarmonicVocal(g4Hz, 1.0, sr, {
+        vibratoHz: vibHz,
+        vibratoSemitones: 1.2,
+        amplitude: 0.25,
+      });
+      const { bars } = extractMelodyFromVocalStem(held, sr, 0, { includeRapBars: false });
+      expect(bars).toHaveLength(1);
+      expect(bars[0]?.midi).toBe(67);
+      expect(bars[0]?.noteName).toBe('G4');
+      expect((bars[0]?.endSec ?? 0) - (bars[0]?.startSec ?? 0)).toBeGreaterThan(0.9);
+      // Unsmoothed contour preserves the expressive vibrato excursion.
+      const contour = bars[0]?.contour ?? [];
+      expect(contour.length).toBeGreaterThan(30);
+      const maxMidi = Math.max(...contour.map((p) => p.midi));
+      const minMidi = Math.min(...contour.map((p) => p.midi));
+      expect(maxMidi - minMidi).toBeGreaterThan(1.5);
+    }
+
+    // Genuine 1-semitone melodic step (G4 -> G#4, 0.5 s each) still splits cleanly into 2 bars.
+    const g4 = synthesizeHarmonicVocal(midiToHz(67), 0.5, sr);
+    const gs4 = synthesizeHarmonicVocal(midiToHz(68), 0.5, sr);
+    const stepStem = new Float32Array(g4.length + gs4.length);
+    stepStem.set(g4, 0);
+    stepStem.set(gs4, g4.length);
+    const stepRes = extractMelodyFromVocalStem(stepStem, sr, 0, { includeRapBars: false });
+    expect(stepRes.bars).toHaveLength(2);
+    expect(stepRes.bars[0]?.midi).toBe(67);
+    expect(stepRes.bars[1]?.midi).toBe(68);
+  });
+
+  it('recovers soft -44 dBFS vocal tails offline (minRmsOverride=0.0035) while live mic keeps 0.008 floor', () => {
+    const sr = 16000;
+    // amplitude 0.013 -> RMS ≈ 0.0061 (-44.3 dBFS): below live mic 0.008 (-41.9 dBFS), above offline 0.0035 (-49.1 dBFS).
+    const softTail = synthesizeHarmonicVocal(midiToHz(67), 0.6, sr, {
+      vibratoHz: 5.5,
+      vibratoSemitones: 0.4,
+      amplitude: 0.013,
+    });
+
+    // Live mic default detectPitchMpm still rejects < 0.008 RMS.
+    const liveCheck = detectPitchMpm(softTail.subarray(0, 1024), sr);
+    expect(liveCheck.rms).toBeLessThan(0.008);
+    expect(liveCheck.rms).toBeGreaterThan(0.0035);
+    expect(liveCheck.voiced).toBe(false);
+
+    // Offline melody extractor recovers the soft vocal tail cleanly.
+    const offline = extractMelodyFromVocalStem(softTail, sr, 0, { includeRapBars: false });
+    expect(offline.bars).toHaveLength(1);
+    expect(offline.bars[0]?.midi).toBe(67);
+  });
+
+  it('bridges brief unvoiced consonant gaps (~80 ms) while splitting real breaths (~220 ms)', () => {
+    const sr = 16000;
+    const partA = synthesizeHarmonicVocal(midiToHz(67), 0.35, sr);
+    const partB = synthesizeHarmonicVocal(midiToHz(67), 0.35, sr);
+    const shortConsonantGap = new Float32Array(Math.round(0.08 * sr));
+    const breathGap = new Float32Array(Math.round(0.22 * sr));
+
+    // Short 80 ms unvoiced consonant gap -> stays 1 continuous bar.
+    const bridgedStem = new Float32Array(partA.length + shortConsonantGap.length + partB.length);
+    bridgedStem.set(partA, 0);
+    bridgedStem.set(partB, partA.length + shortConsonantGap.length);
+    const bridged = extractMelodyFromVocalStem(bridgedStem, sr, 0, { includeRapBars: false });
+    expect(bridged.bars).toHaveLength(1);
+    expect(bridged.bars[0]?.midi).toBe(67);
+
+    // Longer 220 ms breath pause -> splits cleanly into 2 bars.
+    const splitStem = new Float32Array(partA.length + breathGap.length + partB.length);
+    splitStem.set(partA, 0);
+    splitStem.set(partB, partA.length + breathGap.length);
+    const split = extractMelodyFromVocalStem(splitStem, sr, 0, { includeRapBars: false });
+    expect(split.bars).toHaveLength(2);
+  });
 });
 
 describe('Karaoke scoring engine (scoring.ts)', () => {

@@ -155,6 +155,7 @@ export function detectPitchMpm(
   minHz: number = DEFAULT_MIN_SINGING_HZ,
   maxHz: number = DEFAULT_MAX_SINGING_HZ,
   clarityMinOverride?: number,
+  minRmsOverride?: number,
 ): MpmPitchResult {
   const n = samples.length;
   if (n < 32 || sampleRate <= 0) {
@@ -162,7 +163,8 @@ export function detectPitchMpm(
   }
 
   const { centered, rms } = removeDcAndMeasureRms(samples);
-  if (rms < DEFAULT_MPM_MIN_RMS) {
+  const minRms = minRmsOverride ?? DEFAULT_MPM_MIN_RMS;
+  if (rms < minRms) {
     return { f0Hz: 0, clarity: 0, rms, voiced: false };
   }
 
