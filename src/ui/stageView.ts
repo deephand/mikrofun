@@ -68,7 +68,6 @@ export interface StageDomRefs {
   readonly captureStep2Label: HTMLElement;
   readonly captureProgressFill: HTMLElement;
   readonly captureStatsEl: HTMLElement;
-  readonly captureModelBadge: HTMLElement;
   readonly captureSaveBtn: HTMLButtonElement;
   readonly captureCancelBtn: HTMLButtonElement;
 
@@ -179,7 +178,6 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     captureStep2Label: requireElement<HTMLElement>(root, '[data-testid="capture-step-2-label"]'),
     captureProgressFill: requireElement<HTMLElement>(root, '[data-testid="capture-progress-fill"]'),
     captureStatsEl: requireElement<HTMLElement>(root, '[data-testid="capture-stats"]'),
-    captureModelBadge: requireElement<HTMLElement>(root, '[data-testid="capture-model-badge"]'),
     captureSaveBtn: requireElement<HTMLButtonElement>(root, '[data-testid="capture-save-btn"]'),
     captureCancelBtn: requireElement<HTMLButtonElement>(root, '[data-testid="capture-cancel-btn"]'),
 
@@ -407,13 +405,11 @@ export function updateCaptureHud(refs: StageDomRefs, snap: CaptureFlowSnapshot):
     }
   }
 
-  refs.captureModelBadge.textContent = vm.modelBadgeText;
-  refs.captureModelBadge.className =
-    vm.modelBadgeTone === 'emerald'
-      ? 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-400/35 shrink-0'
-      : vm.modelBadgeTone === 'sky'
-        ? 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-sky-500/20 text-sky-200 border border-sky-400/35 shrink-0'
-        : 'px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-300 border border-amber-400/35 shrink-0';
+  refs.captureSaveBtn.disabled = !vm.canStopAndSing;
+  refs.captureSaveBtn.setAttribute('aria-disabled', vm.canStopAndSing ? 'false' : 'true');
+  refs.captureSaveBtn.title = vm.canStopAndSing
+    ? 'Stop recording and start singing now'
+    : 'Available once audio starts processing';
 }
 
 /** Apply active/idle visual styling and ARIA pressed state to a studio pill toggle. */

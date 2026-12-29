@@ -19,7 +19,7 @@ describe('MikroFun 6-Card Spotlight Walkthrough Tutorial (tutorialTour.ts)', () 
       '[data-testid="youtube-form"]',
       '[data-testid="open-lyrics-modal"]',
       '[data-testid="open-cache-modal"]',
-      '[data-testid="live-status-pill"]',
+      '[data-testid="capture-hud"]',
       '[data-testid="melody-panel"]',
       '[data-testid="mic-toggle-btn"]',
     ]);

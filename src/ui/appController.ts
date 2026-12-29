@@ -70,6 +70,24 @@ const YT_SYNC_INTERVAL_MS = 250;
 const YT_AMBIENT_FALLBACK_TIMEOUT_MS = 5000;
 const MELODY_CLARITY_STORAGE_KEY = 'mikrofun:melody-clarity-min';
 
+const TUTORIAL_PREVIEW_CAPTURE_SNAPSHOT: CaptureFlowSnapshot = {
+  active: true,
+  status: 'buffering-initial',
+  stageStep: 4,
+  modelReady: true,
+  lyricsReady: true,
+  isRecording: true,
+  message: 'Recording & removing vocals locally…',
+  capturedSec: 124,
+  separatedSec: 92,
+  bufferAheadSec: 18,
+  targetInitialBufferSec: 15,
+  totalDurationSec: 258,
+  pendingChunks: 2,
+  modelId: 'mdx-voc-ft-webgpu',
+  isPreviewDsp: false,
+};
+
 /** Main lifecycle controller binding the MikroFun Stage UI to all feature engines. */
 export class KaraokeAppController {
   private readonly refs: StageDomRefs;
@@ -135,6 +153,7 @@ export class KaraokeAppController {
 
   // Live Status Pill & Pitch Cue state
   private captureSnapshot: CaptureFlowSnapshot = createIdleCaptureSnapshot();
+  private tutorialPreviewingCaptureHud = false;
   private backgroundModelStatus: BackgroundModelStatus | null = null;
   private ytStatus: YouTubePlaybackStatus = 'idle';
   private isLoadingTrack = false;
@@ -189,7 +208,13 @@ export class KaraokeAppController {
     this.captureFlow = new RollingCaptureController(this.playback, this.cache, {
       onSnapshot: (snap) => {
         this.captureSnapshot = snap;
-        updateCaptureHud(this.refs, snap);
+        if (snap.active && this.tutorialPreviewingCaptureHud) {
+          this.tutorialPreviewingCaptureHud = false;
+          this.refs.captureHud.classList.remove('pointer-events-none');
+        }
+        if (!this.tutorialPreviewingCaptureHud) {
+          updateCaptureHud(this.refs, snap);
+        }
         this.lyricsOverlay.setCaptureLoadingState(describeStageLoadingMessage(snap));
         this.refreshLiveStatusPill();
       },
@@ -231,6 +256,19 @@ export class KaraokeAppController {
     });
 
     this.tutorialTour = new TutorialTourController(root, {
+      onStepChange: (step) => {
+        if (step?.id === 'take-your-time' && !this.captureSnapshot.active) {
+          this.tutorialPreviewingCaptureHud = true;
+          this.refs.captureHud.classList.add('pointer-events-none');
+          updateCaptureHud(this.refs, TUTORIAL_PREVIEW_CAPTURE_SNAPSHOT);
+          return;
+        }
+        if (this.tutorialPreviewingCaptureHud) {
+          this.tutorialPreviewingCaptureHud = false;
+          this.refs.captureHud.classList.remove('pointer-events-none');
+          updateCaptureHud(this.refs, this.captureSnapshot);
+        }
+      },
       onFinish: () => {
         this.refs.youtubeInput.focus();
       },

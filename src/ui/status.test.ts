@@ -65,23 +65,23 @@ describe('Model loading progress display (downloading, compiling, ready)', () =>
     expect(hud.spinning).toBe(true);
     expect(hud.progressPercent).toBe(38);
     expect(hud.indeterminate).toBe(false);
-    expect(hud.modelBadgeText).toBe('AI · Loading');
-    expect(hud.modelBadgeTone).toBe('amber');
+    expect(hud.canStopAndSing).toBe(false);
     expect(hud.steps[0]?.label).toBe('1. AI Model');
     expect(hud.steps[0]?.state).toBe('active');
     expect(hud.steps[1]?.label).toBe('2. Lyrics');
     expect(hud.steps[1]?.state).toBe('pending');
 
-    const roformerHud = deriveCaptureHudViewModel(
-      makeSnapshot({
-        status: 'buffering-initial',
-        modelId: 'roformer-webgpu',
-        advancedSeparation: true,
-        isPreviewDsp: false,
-      }),
-    );
-    expect(roformerHud.modelBadgeText).toBe('RoFormer');
-    expect(roformerHud.modelBadgeTone).toBe('emerald');
+    // Inactive capture or 0 seconds separated must keep Stop & Sing Now disabled
+    expect(deriveCaptureHudViewModel(makeSnapshot({ active: false, separatedSec: 20 })).canStopAndSing).toBe(false);
+    expect(
+      deriveCaptureHudViewModel(makeSnapshot({ active: true, capturedSec: 0, separatedSec: 0 })).canStopAndSing,
+    ).toBe(false);
+    expect(
+      deriveCaptureHudViewModel(makeSnapshot({ active: true, capturedSec: 12.5, separatedSec: 0 })).canStopAndSing,
+    ).toBe(false);
+    expect(
+      deriveCaptureHudViewModel(makeSnapshot({ active: true, capturedSec: 12.5, separatedSec: 6.0 })).canStopAndSing,
+    ).toBe(true);
   });
 
   it('uses indeterminate shimmer when totalBytes is unknown or while compiling WebGPU', () => {
@@ -165,7 +165,7 @@ describe('5-step pipeline order (1. AI Model -> 2. Lyrics -> 3. Capture -> 4. Se
     );
     expect(recordingHud.stageStep).toBe(4);
     expect(recordingHud.spinning).toBe(true);
-    expect(recordingHud.modelBadgeText).toBe('Fast');
+    expect(recordingHud.canStopAndSing).toBe(true);
     expect(recordingHud.statsText).toBe('Recorded 2:01 / 4:25 · Separated 112.5s');
     expect(recordingHud.steps.map((s) => `${s.label}:${s.state}`)).toEqual([
       '1. AI Model:done',

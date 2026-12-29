@@ -433,9 +433,6 @@ function buildStageMarkup(): string {
               <span data-testid="capture-dot" class="w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse shrink-0"></span>
               <span data-testid="capture-message" class="text-xs sm:text-sm font-semibold text-zinc-100 leading-snug break-words min-w-0">Preparing pipeline…</span>
             </div>
-            <span data-testid="capture-model-badge" class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-300 border border-amber-400/35 shrink-0">
-              Fast Mode
-            </span>
           </div>
 
           <div data-testid="capture-steps" class="flex flex-wrap items-center gap-1.5 text-xs">
@@ -467,7 +464,14 @@ function buildStageMarkup(): string {
           <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-300">
             <span data-testid="capture-stats" class="tabular-nums min-w-0 break-words">Captured 0.0s · Separated 0.0s</span>
             <div class="flex flex-wrap items-center gap-2 shrink-0">
-              <button type="button" data-testid="capture-save-btn" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition cursor-pointer">Stop & Sing Now</button>
+              <button
+                type="button"
+                data-testid="capture-save-btn"
+                disabled
+                aria-disabled="true"
+                title="Available once audio starts processing"
+                class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-emerald-600"
+              >Stop & Sing Now</button>
               <button type="button" data-testid="capture-cancel-btn" class="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs font-medium transition cursor-pointer">Cancel</button>
             </div>
           </div>

@@ -76,11 +76,10 @@ export interface CaptureHudViewModel {
   readonly statsText: string;
   readonly progressPercent: number;
   readonly indeterminate: boolean;
-  readonly modelBadgeText: string;
-  readonly modelBadgeTone: 'amber' | 'emerald' | 'sky';
   readonly indicatorTone: LiveStatusTone;
   readonly indicatorPulse: boolean;
   readonly spinning: boolean;
+  readonly canStopAndSing: boolean;
 }
 
 /** Background model preload status surfaced quietly before any YouTube URL is entered. */
@@ -315,11 +314,10 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
       statsText: '',
       progressPercent: 0,
       indeterminate: false,
-      modelBadgeText: 'Fast Mode',
-      modelBadgeTone: 'amber',
       indicatorTone: 'zinc',
       indicatorPulse: false,
       spinning: false,
+      canStopAndSing: false,
     };
   }
 
@@ -443,25 +441,6 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
     }
   }
 
-  const provider = snap.modelProgress?.executionProvider;
-  const isRoformer = snap.modelId === 'roformer-webgpu' || Boolean(snap.advancedSeparation);
-  const aiName = isRoformer ? 'RoFormer' : 'AI';
-  let modelBadgeText: string;
-  let modelBadgeTone: 'amber' | 'emerald' | 'sky';
-  if (snap.isPreviewDsp || provider === 'dsp') {
-    modelBadgeText = 'Fast';
-    modelBadgeTone = 'amber';
-  } else if (snap.status === 'loading-model') {
-    modelBadgeText = `${aiName} · Loading`;
-    modelBadgeTone = 'amber';
-  } else if (provider === 'wasm') {
-    modelBadgeText = aiName;
-    modelBadgeTone = 'sky';
-  } else {
-    modelBadgeText = aiName;
-    modelBadgeTone = 'emerald';
-  }
-
   return {
     visible: true,
     stageStep,
@@ -470,11 +449,10 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
     statsText,
     progressPercent,
     indeterminate,
-    modelBadgeText,
-    modelBadgeTone,
     indicatorTone,
     indicatorPulse,
     spinning,
+    canStopAndSing: snap.active && snap.separatedSec > 0,
   };
 }
 

@@ -66,7 +66,7 @@ export const TUTORIAL_STEPS: readonly TutorialStep[] = [
   },
   {
     id: 'take-your-time',
-    targetSelector: '[data-testid="live-status-pill"]',
+    targetSelector: '[data-testid="capture-hud"]',
     badge: 'Take Your Time',
     title: "And I think it's gonna be a long, long time",
     body: 'Vocal removal runs right in your browser, so preparing a track takes a little while and your laptop fans might go brrr. Grab a drink, take your time, and watch your song come together right here.',
@@ -174,12 +174,14 @@ function getDefaultStorage(): Storage | null {
 
 export interface TutorialTourOptions {
   readonly onFinish?: () => void;
+  readonly onStepChange?: (step: TutorialStep | null) => void;
 }
 
 /** Interactive DOM controller for the 6-step MikroFun Spotlight Walkthrough. */
 export class TutorialTourController {
   private readonly root: HTMLElement;
   private readonly onFinish?: () => void;
+  private readonly onStepChange?: (step: TutorialStep | null) => void;
 
   private readonly overlayEl: HTMLDivElement;
   private readonly backdropCatcherEl: HTMLDivElement;
@@ -220,6 +222,7 @@ export class TutorialTourController {
   public constructor(root: HTMLElement, options?: TutorialTourOptions) {
     this.root = root;
     this.onFinish = options?.onFinish;
+    this.onStepChange = options?.onStepChange;
 
     const overlay = document.createElement('div');
     overlay.dataset['testid'] = 'tutorial-overlay';
@@ -353,6 +356,7 @@ export class TutorialTourController {
     if (!this.open) return;
     this.open = false;
     this.overlayEl.classList.add('hidden');
+    this.onStepChange?.(null);
     markTutorialSeen();
     if (focusUrlInput) {
       this.onFinish?.();
@@ -364,6 +368,10 @@ export class TutorialTourController {
   }
 
   public destroy(): void {
+    if (this.open) {
+      this.open = false;
+      this.onStepChange?.(null);
+    }
     window.removeEventListener('resize', this.handleResize);
     window.removeEventListener('keydown', this.handleKeyDown, true);
     this.overlayEl.remove();
@@ -408,6 +416,8 @@ export class TutorialTourController {
       dot.setAttribute('aria-current', active ? 'step' : 'false');
     }
 
+    // Notify host BEFORE measuring getBoundingClientRect so dynamic targets (e.g. capture-hud preview) are visible
+    this.onStepChange?.(step);
     this.positionCurrentStep();
   }
 
