@@ -64,6 +64,7 @@ import {
   derivePitchCue,
   type BackgroundModelStatus,
 } from './statusFormatter';
+import { TutorialTourController, isTutorialSeen } from './tutorialTour';
 
 const YT_SYNC_INTERVAL_MS = 250;
 const YT_AMBIENT_FALLBACK_TIMEOUT_MS = 5000;
@@ -82,6 +83,7 @@ export class KaraokeAppController {
   private readonly micSession: MicSessionController;
   private readonly modals: StageModalsController;
   private readonly captureFlow: RollingCaptureController;
+  private readonly tutorialTour: TutorialTourController;
 
   private octaveInvariant = true;
   private showMelody = true;
@@ -228,6 +230,12 @@ export class KaraokeAppController {
       onToast: (msg, tone) => showStageToast(this.refs.toastContainer, msg, tone),
     });
 
+    this.tutorialTour = new TutorialTourController(root, {
+      onFinish: () => {
+        this.refs.youtubeInput.focus();
+      },
+    });
+
     this.wireControls();
     document.addEventListener('click', this.handleDocumentClick);
     document.addEventListener('keydown', this.handleDocumentKeyDown);
@@ -241,6 +249,7 @@ export class KaraokeAppController {
     document.removeEventListener('click', this.handleDocumentClick);
     document.removeEventListener('keydown', this.handleDocumentKeyDown);
     this.clearYtFallbackTimer();
+    this.tutorialTour.destroy();
     this.micSession.stop();
     this.ytPlayer.destroy();
     this.pitchCanvas.destroy();
@@ -253,6 +262,9 @@ export class KaraokeAppController {
     this.refs.melodyClaritySlider.value = this.melodyClarityMin.toFixed(2);
     this.refs.melodyClarityValueEl.textContent = this.melodyClarityMin.toFixed(2);
     this.captureFlow.setMelodyClarityMin(this.melodyClarityMin);
+    if (!isTutorialSeen()) {
+      requestAnimationFrame(() => this.tutorialTour.start(0));
+    }
     // Non-blocking background MDX AI model warmup (cached once in browser Cache API)
     void this.captureFlow.preloadModel(this.resolveActiveModelUrl(), this.advancedSeparation);
     await this.refreshCacheUi(false);
@@ -994,6 +1006,10 @@ export class KaraokeAppController {
         void this.refreshCacheUi(true);
       },
       onToggleSettings: () => this.setSettingsOpen(!this.settingsOpen),
+      onReplayTutorial: () => {
+        this.setSettingsOpen(false);
+        this.tutorialTour.start(0);
+      },
       onMicPromptEnable: () => void this.handleMicToggle(false),
       onMicPromptDismiss: () => {
         setMicReadyPromptVisible(this.refs, false);

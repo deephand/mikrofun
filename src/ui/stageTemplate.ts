@@ -249,6 +249,16 @@ function buildHeaderMarkup(): string {
                       </div>
                     </div>
                   </details>
+                  <div class="pt-1.5 border-t border-white/10">
+                    <button
+                      type="button"
+                      data-testid="replay-tutorial-btn"
+                      class="w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl bg-zinc-900/80 hover:bg-zinc-800 border border-white/10 hover:border-emerald-400/40 text-xs font-medium text-zinc-200 hover:text-white transition cursor-pointer"
+                    >
+                      <span>Replay Tutorial</span>
+                      <span aria-hidden="true" class="text-emerald-300">✦</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>

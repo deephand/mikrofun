@@ -34,6 +34,7 @@ export interface StageControlActions {
   readonly onOpenLyricsModal: () => void;
   readonly onOpenCacheModal: () => void;
   readonly onToggleSettings: () => void;
+  readonly onReplayTutorial: () => void;
   readonly onMicPromptEnable: () => void;
   readonly onMicPromptDismiss: () => void;
   readonly onLyricsPromptChoose: () => void;
@@ -107,6 +108,7 @@ export function bindStageControls(refs: StageDomRefs, actions: StageControlActio
     e.stopPropagation();
     actions.onToggleSettings();
   });
+  refs.replayTutorialBtn.addEventListener('click', () => actions.onReplayTutorial());
   refs.micPromptEnableBtn.addEventListener('click', () => actions.onMicPromptEnable());
   refs.micPromptDismissBtn.addEventListener('click', () => actions.onMicPromptDismiss());
   refs.lyricsPromptChooseBtn.addEventListener('click', () => actions.onLyricsPromptChoose());

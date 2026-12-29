@@ -114,6 +114,7 @@ export interface StageDomRefs {
   readonly lyricOffsetValueEl: HTMLElement;
   readonly melodyClaritySlider: HTMLInputElement;
   readonly melodyClarityValueEl: HTMLElement;
+  readonly replayTutorialBtn: HTMLButtonElement;
 }
 
 /** Mount the dark-cinema stage markup inside `root` and resolve typed element references. */
@@ -224,6 +225,7 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     lyricOffsetValueEl: requireElement<HTMLElement>(root, '[data-testid="lyric-offset-value"]'),
     melodyClaritySlider: requireElement<HTMLInputElement>(root, '[data-testid="melody-clarity-slider"]'),
     melodyClarityValueEl: requireElement<HTMLElement>(root, '[data-testid="melody-clarity-value"]'),
+    replayTutorialBtn: requireElement<HTMLButtonElement>(root, '[data-testid="replay-tutorial-btn"]'),
   };
 }
 
