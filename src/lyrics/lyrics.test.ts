@@ -17,6 +17,7 @@ import {
   parseLyricsfileYaml,
   parseSponsorBlockSegments,
   romanizeForCtc,
+  scoreLrclibCandidate,
   stringSimilarity,
   viterbiCtcAlign,
   type FetchLike,
@@ -395,6 +396,116 @@ describe('lrclibClient & SponsorBlock guard', () => {
     expect(res2.track.isSynced).toBe(true);
     expect(res2.track.lrclibId).toBe(33894114);
     expect(res2.track.lines[0]?.text).toBe('Eşarbını yan bağlama');
+  });
+
+  it("prefers matching artist token ('Weebl' via 'Weebl's Stuff') over cover ('Chocolate Hairspray') and empty/instrumental ('Dirty Three')", async () => {
+    // Direct scoring assertions: empty/instrumental heavily penalized, soft artist overlap wins.
+    const dirtyThreeScore = scoreLrclibCandidate(
+      {
+        id: 1001,
+        trackName: 'Amazing Horse',
+        artistName: 'Dirty Three',
+        duration: 140,
+        instrumental: true,
+        hasSyncedLyrics: false,
+        hasPlainLyrics: false,
+      },
+      '',
+      'Amazing Horse',
+      140,
+      undefined,
+      "Weebl's Stuff",
+    );
+    const chocolateScore = scoreLrclibCandidate(
+      {
+        id: 1002,
+        trackName: 'Amazing Horse',
+        artistName: 'Chocolate Hairspray',
+        duration: 140,
+        hasSyncedLyrics: true,
+      },
+      '',
+      'Amazing Horse',
+      140,
+      undefined,
+      "Weebl's Stuff",
+    );
+    const weeblScore = scoreLrclibCandidate(
+      {
+        id: 14525056,
+        trackName: 'Amazing Horse',
+        artistName: 'Weebl',
+        duration: 140,
+        hasSyncedLyrics: true,
+      },
+      '',
+      'Amazing Horse',
+      140,
+      undefined,
+      "Weebl's Stuff",
+    );
+    expect(weeblScore).toBeGreaterThan(chocolateScore + 0.2);
+    expect(chocolateScore).toBeGreaterThan(dirtyThreeScore + 0.5);
+
+    // End-to-end lookupLyrics with title-only fallback where Chocolate Hairspray & Dirty Three come first in array order.
+    const mockAmazingHorseFetch: FetchLike = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/v2/search') {
+        const q = url.searchParams.get('q') ?? '';
+        if (q === 'Amazing Horse') {
+          return makeMockResponse(200, [
+            {
+              id: 1001,
+              trackName: 'Amazing Horse',
+              artistName: 'Dirty Three',
+              duration: 140,
+              instrumental: true,
+              hasSyncedLyrics: false,
+              hasPlainLyrics: false,
+            },
+            {
+              id: 1002,
+              trackName: 'Amazing Horse',
+              artistName: 'Chocolate Hairspray',
+              duration: 140,
+              hasSyncedLyrics: true,
+            },
+            {
+              id: 14525056,
+              trackName: 'Amazing Horse',
+              artistName: 'Weebl',
+              duration: 140,
+              hasSyncedLyrics: true,
+            },
+          ]);
+        }
+        return makeMockResponse(200, []);
+      }
+      if (url.pathname === '/api/get/14525056') {
+        return makeMockResponse(200, {
+          id: 14525056,
+          trackName: 'Amazing Horse',
+          artistName: 'Weebl',
+          duration: 140,
+          syncedLyrics: '[00:06.08]Look at my horse, my horse is amazing',
+          plainLyrics: 'Look at my horse, my horse is amazing',
+        });
+      }
+      return makeMockResponse(404, {});
+    };
+
+    const res = await lookupLyrics(
+      {
+        youtubeTitle: 'Amazing Horse (clean)',
+        youtubeChannel: "Weebl's Stuff",
+        durationSec: 140,
+      },
+      mockAmazingHorseFetch,
+    );
+    expect(res.track.isSynced).toBe(true);
+    expect(res.track.lrclibId).toBe(14525056);
+    expect(res.track.lines[0]?.start).toBeCloseTo(6.08, 2);
+    expect(res.track.lines[0]?.text).toBe('Look at my horse, my horse is amazing');
   });
 });
 

@@ -136,9 +136,53 @@ export function parseSponsorBlockSegments(
   };
 }
 
+function computeArtistTokenOverlapBonus(hintArtist: string, recArtist: string): number {
+  const hintTokens = foldToAscii(hintArtist)
+    .split(' ')
+    .filter((tok) => tok.length >= 3);
+  const recTokens = foldToAscii(recArtist)
+    .split(' ')
+    .filter((tok) => tok.length >= 3);
+  if (hintTokens.length === 0 || recTokens.length === 0) {
+    return 0;
+  }
+
+  let matched = 0;
+  for (const rt of recTokens) {
+    const isMatch = hintTokens.some(
+      (ht) =>
+        ht === rt ||
+        (Math.min(ht.length, rt.length) >= 4 && (ht.includes(rt) || rt.includes(ht))),
+    );
+    if (isMatch) {
+      matched++;
+    }
+  }
+  if (matched === 0) {
+    return 0;
+  }
+  const ratio = matched / recTokens.length;
+  return 0.15 + 0.1 * ratio;
+}
+
+function recordHasAnyLyrics(record: LrclibCandidateRecord): boolean {
+  if (record.instrumental) {
+    return false;
+  }
+  const hasSynced = Boolean(
+    record.syncedLyrics?.trim() || record.hasSyncedLyrics || record.hasWordSync,
+  );
+  const hasPlain = Boolean(record.plainLyrics?.trim() || record.hasPlainLyrics);
+  return hasSynced || hasPlain;
+}
+
 /**
  * Score an LRCLIB candidate record by title/artist/album similarity, synced & native
  * word-sync availability, and duration proximity.
+ *
+ * When `artist` is empty (title-only fallback), an optional `softArtistHint` (e.g. a
+ * YouTube channel like `"Weebl's Stuff"`) awards up to `+0.25` for artist token overlap
+ * without penalizing fan channels (`"Güzel Sesler"`) that share zero tokens.
  */
 export function scoreLrclibCandidate(
   record: LrclibCandidateRecord,
@@ -146,6 +190,7 @@ export function scoreLrclibCandidate(
   title: string,
   durationSec?: number,
   album?: string,
+  softArtistHint?: string,
 ): number {
   const recTitle = record.trackName ?? record.name ?? '';
   const recArtist = record.artistName ?? '';
@@ -161,6 +206,10 @@ export function scoreLrclibCandidate(
   const artistSim = artist ? stringSimilarity(artist, recArtist) : 0.5;
   let score = 0.5 * titleSim + 0.3 * artistSim;
 
+  if (!artist && softArtistHint) {
+    score += computeArtistTokenOverlapBonus(softArtistHint, recArtist);
+  }
+
   if (album) {
     score += 0.08 * stringSimilarity(album, recAlbum);
     if (recAlbum.toLowerCase().includes('video') && !album.toLowerCase().includes('video')) {
@@ -170,12 +219,14 @@ export function scoreLrclibCandidate(
 
   const hasSynced = Boolean(record.syncedLyrics?.trim() || record.hasSyncedLyrics);
   const hasPlain = Boolean(record.plainLyrics?.trim() || record.hasPlainLyrics);
-  if (hasSynced) {
+  if (record.instrumental || (!hasSynced && !hasPlain)) {
+    score -= 0.5;
+  } else if (hasSynced) {
     score += 0.15;
   } else if (hasPlain) {
     score += 0.05;
   }
-  if (record.hasWordSync) {
+  if (record.hasWordSync && !record.instrumental) {
     score += 0.05;
   }
 
@@ -354,11 +405,14 @@ export async function lookupLyrics(
         fetchFn,
       );
       if (candidates.length > 0) {
+        const withLyrics = candidates.filter(recordHasAnyLyrics);
+        const pool = withLyrics.length > 0 ? withLyrics : candidates;
         const scoringArtist = titleOnlyFallback ? '' : artist;
-        const ranked = [...candidates].sort(
+        const softHint = titleOnlyFallback ? artist : undefined;
+        const ranked = [...pool].sort(
           (a, b) =>
-            scoreLrclibCandidate(b, scoringArtist, title, req.durationSec) -
-            scoreLrclibCandidate(a, scoringArtist, title, req.durationSec),
+            scoreLrclibCandidate(b, scoringArtist, title, req.durationSec, undefined, softHint) -
+            scoreLrclibCandidate(a, scoringArtist, title, req.durationSec, undefined, softHint),
         );
         const topId = ranked[0]?.id;
         if (topId !== undefined) {
@@ -388,11 +442,14 @@ export async function lookupLyrics(
         fetchFn,
       );
       if (candidates.length > 0) {
+        const withLyrics = candidates.filter(recordHasAnyLyrics);
+        const pool = withLyrics.length > 0 ? withLyrics : candidates;
         const scoringArtist = titleOnlyFallback ? '' : artist;
-        const ranked = [...candidates].sort(
+        const softHint = titleOnlyFallback ? artist : undefined;
+        const ranked = [...pool].sort(
           (a, b) =>
-            scoreLrclibCandidate(b, scoringArtist, title, req.durationSec) -
-            scoreLrclibCandidate(a, scoringArtist, title, req.durationSec),
+            scoreLrclibCandidate(b, scoringArtist, title, req.durationSec, undefined, softHint) -
+            scoreLrclibCandidate(a, scoringArtist, title, req.durationSec, undefined, softHint),
         );
         record = ranked[0] ?? null;
         if (record) {

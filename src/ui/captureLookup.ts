@@ -67,15 +67,10 @@ export async function resolveYouTubeMetadataAndLyrics(
     thumbnailUrl: oembed?.thumbnailUrl ?? `https://i.ytimg.com/vi/${ref.videoId}/hqdefault.jpg`,
   };
 
-  const sponsorBlockNote =
-    lyricsLookup.sponsorBlockIntroOffsetMs > 0
-      ? `SponsorBlock intro offset +${(lyricsLookup.sponsorBlockIntroOffsetMs / 1000).toFixed(1)}s applied`
-      : undefined;
-
+  // SponsorBlock intro offset (if any) is already applied silently inside `lyricsLookup.track`.
   return {
     metadata,
     lyrics: lyricsLookup.track,
-    ...(sponsorBlockNote ? { sponsorBlockNote } : {}),
   };
 }
 
