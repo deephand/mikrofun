@@ -213,16 +213,21 @@ function buildHeaderMarkup(): string {
                       <button type="button" data-testid="lyric-offset-inc" class="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 cursor-pointer">+</button>
                     </div>
                   </div>
-                  <div class="pt-1.5 border-t border-white/10">
-                    <button
-                      type="button"
-                      data-testid="settings-open-cache-btn"
-                      class="w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl bg-zinc-900/80 hover:bg-zinc-800 border border-white/10 text-xs font-medium text-zinc-200 transition cursor-pointer"
-                    >
-                      <span>Saved Songs</span>
-                      <span data-testid="settings-cache-count" class="px-1.5 py-0.5 rounded-md bg-violet-500/25 text-violet-200 text-xs font-bold leading-none">0</span>
-                    </button>
-                  </div>
+                  <details data-testid="advanced-settings-section" class="pt-1.5 border-t border-white/10">
+                    <summary class="text-xs font-bold uppercase tracking-wider text-zinc-400 hover:text-zinc-200 cursor-pointer select-none">Advanced</summary>
+                    <div class="mt-2 space-y-1.5">
+                      <label class="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-xl bg-zinc-900/80 border border-white/10 text-zinc-200">
+                        <span class="whitespace-nowrap">Melody Clarity</span>
+                        <div class="flex items-center gap-2 flex-1 max-w-[165px]">
+                          <input data-testid="melody-clarity-slider" type="range" min="0.40" max="0.85" step="0.05" value="0.55" class="studio-slider flex-1" />
+                          <span data-testid="melody-clarity-value" class="font-mono tabular-nums text-xs text-violet-300 w-9 text-right">0.55</span>
+                        </div>
+                      </label>
+                      <p class="px-1 text-xs text-zinc-400 leading-snug">
+                        Lower picks up choruses &amp; raspy vocals; higher keeps only clear solo notes.
+                      </p>
+                    </div>
+                  </details>
                 </div>
               </div>
             </div>

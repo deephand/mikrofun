@@ -29,6 +29,7 @@ export {
 } from './micTracker';
 
 export {
+  DEFAULT_OFFLINE_CLARITY_MIN,
   extractMelodyFromVocalStem,
   extractMelodyWithBackend,
   quantizeFramesToBars,

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { MicPitchSample, NoteBar } from '../types/karaoke';
 import {
+  DEFAULT_OFFLINE_CLARITY_MIN,
   KaraokeScoringEngine,
   MedianPitchSmoother,
   circularSemitoneDistance,
@@ -216,13 +217,13 @@ describe('Offline melody extractor & rap tagger (melodyExtractor.ts)', () => {
     expect(bars.filter((b) => b.isRap)).toHaveLength(0);
   });
 
-  it('recovers melody under noisy centered backing when clarityMin is lowered (Fast Mode)', () => {
+  it('recovers melody under noisy centered backing with default 0.55 / 0.50 clarityMin while strict 0.72 rejects it', () => {
     const sr = 16000;
     const vocal = synthesizeHarmonicVocal(220, 0.8, sr, { amplitude: 0.3 });
     const noisyMix = new Float32Array(vocal.length);
 
-    // Add broadband centered-instrument clutter that pulls MPM clarity into ~0.55..0.68
-    // (below default 0.72, above Fast Mode 0.50).
+    // Add broadband centered-instrument clutter that pulls MPM clarity into ~0.58..0.68
+    // (below strict 0.72, above default 0.55 and Fast Mode 0.50).
     let seed = 0x51a7c3d1;
     for (let i = 0; i < vocal.length; i++) {
       seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -230,13 +231,22 @@ describe('Offline melody extractor & rap tagger (melodyExtractor.ts)', () => {
       noisyMix[i] = (vocal[i] ?? 0) + noise;
     }
 
-    const strictRes = extractMelodyFromVocalStem(noisyMix, sr, 0, { includeRapBars: false });
+    const strictRes = extractMelodyFromVocalStem(noisyMix, sr, 0, {
+      includeRapBars: false,
+      clarityMin: 0.72,
+    });
+    const defaultRes = extractMelodyFromVocalStem(noisyMix, sr, 0, {
+      includeRapBars: false,
+    });
     const fastModeRes = extractMelodyFromVocalStem(noisyMix, sr, 0, {
       includeRapBars: false,
       clarityMin: 0.5,
     });
 
+    expect(DEFAULT_OFFLINE_CLARITY_MIN).toBe(0.55);
     expect(strictRes.bars).toHaveLength(0);
+    expect(defaultRes.bars.length).toBeGreaterThanOrEqual(1);
+    expect(defaultRes.bars[0]?.midi).toBe(57);
     expect(fastModeRes.bars.length).toBeGreaterThanOrEqual(1);
     expect(fastModeRes.bars[0]?.midi).toBe(57);
   });

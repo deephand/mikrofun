@@ -19,7 +19,7 @@ import {
   type TrackAudioBuffers,
 } from '../audio';
 import { autoSyncPlainLyricsToVocals } from '../lyrics';
-import { KaraokeScoringEngine, extractMelodyFromVocalStem } from '../pitch';
+import { DEFAULT_OFFLINE_CLARITY_MIN, KaraokeScoringEngine, extractMelodyFromVocalStem } from '../pitch';
 import type {
   LyricsTrack,
   MicPitchSample,
@@ -62,6 +62,7 @@ import {
 
 const YT_SYNC_INTERVAL_MS = 250;
 const YT_AMBIENT_FALLBACK_TIMEOUT_MS = 5000;
+const MELODY_CLARITY_STORAGE_KEY = 'mikrofun:melody-clarity-min';
 
 /** Main lifecycle controller binding the MikroFun Stage UI to all feature engines. */
 export class KaraokeAppController {
@@ -82,6 +83,7 @@ export class KaraokeAppController {
   private showScore = true;
   private videoBackgroundVisible = true;
   private advancedSeparation = false;
+  private melodyClarityMin = loadSavedMelodyClarity();
   private settingsOpen = false;
   private lyricUserOffsetMs = 0;
   private isScrubbing = false;
@@ -106,6 +108,7 @@ export class KaraokeAppController {
   private activeVocalEntrySec = 0;
   private activeDurationSec = 0;
   private activeLyricsPlain = '';
+  private activeLyricsTrack: LyricsTrack | null = null;
   private activeThumbnailUrl: string | undefined = undefined;
   private activeTrackIsFastMode = false;
   private activeSongMetadata: SongMetadata | null = null;
@@ -230,6 +233,9 @@ export class KaraokeAppController {
 
   private async bootstrap(): Promise<void> {
     this.refs.advancedModelUrlInput.value = this.modals.getOnnxModelUrl();
+    this.refs.melodyClaritySlider.value = this.melodyClarityMin.toFixed(2);
+    this.refs.melodyClarityValueEl.textContent = this.melodyClarityMin.toFixed(2);
+    this.captureFlow.setMelodyClarityMin(this.melodyClarityMin);
     // Non-blocking background MDX AI model warmup (cached once in browser Cache API)
     void this.captureFlow.preloadModel(this.resolveActiveModelUrl(), this.advancedSeparation);
     await this.refreshCacheUi(false);
@@ -363,6 +369,7 @@ export class KaraokeAppController {
       if (effectiveLyrics) {
         this.applyLyricsTrack(effectiveLyrics, metadata.language === 'ko');
       } else {
+        this.activeLyricsTrack = null;
         this.lyricsOverlay.setTrack(null, 0);
         this.updateLyricsPresenceUi(false);
       }
@@ -379,7 +386,7 @@ export class KaraokeAppController {
     ) {
       effectiveBars = extractMelodyFromVocalStem(this.activeVocalMono16k.samples, 16000, 0, {
         includeRapBars: false,
-        clarityMin: 0.5,
+        clarityMin: this.melodyClarityMin,
         activeIntervals: effectiveLyrics.lines,
       }).bars;
     }
@@ -426,6 +433,7 @@ export class KaraokeAppController {
   private applyLyricsTrack(track: LyricsTrack, autoRomanize: boolean): void {
     this.lyricUserOffsetMs = 0;
     setSignedMsText(this.refs.lyricOffsetValueEl, 0);
+    this.activeLyricsTrack = track;
     this.activeLyricsPlain = track.plainLyrics;
     this.lyricsOverlay.setShowRomanization(autoRomanize);
     setTogglePillState(this.refs.romanizationBtn, autoRomanize, 'sky');
@@ -451,6 +459,7 @@ export class KaraokeAppController {
         this.pendingPlainLyrics = null;
         this.captureFlow.setPendingPlainLyrics(null);
         this.captureFlow.setManualLyricsOverride(autoSynced);
+        this.activeLyricsTrack = autoSynced;
         this.activeLyricsPlain = autoSynced.plainLyrics;
         this.lyricsOverlay.setTrack(autoSynced, 0);
         this.updateLyricsPresenceUi(autoSynced.lines.length > 0 || autoSynced.plainLyrics.trim().length > 0);
@@ -467,6 +476,7 @@ export class KaraokeAppController {
       // No separated vocal stem yet (user pasted plain lyrics before recording)
       this.pendingPlainLyrics = track.plainLyrics.trim();
       this.captureFlow.setPendingPlainLyrics(this.pendingPlainLyrics);
+      this.activeLyricsTrack = track;
       this.activeLyricsPlain = track.plainLyrics;
       this.lyricsOverlay.setTrack(track, 0);
       this.updateLyricsPresenceUi(true);
@@ -481,6 +491,7 @@ export class KaraokeAppController {
     this.pendingPlainLyrics = null;
     this.captureFlow.setPendingPlainLyrics(null);
     this.captureFlow.setManualLyricsOverride(track);
+    this.activeLyricsTrack = track;
     this.activeLyricsPlain = track.plainLyrics;
     this.lyricsOverlay.setTrack(track, 0);
     this.updateLyricsPresenceUi(track.lines.length > 0 || track.plainLyrics.trim().length > 0);
@@ -533,20 +544,41 @@ export class KaraokeAppController {
       0,
       {
         includeRapBars: false,
-        clarityMin: 0.5,
+        clarityMin: this.melodyClarityMin,
         activeIntervals: track.lines,
       },
     );
     this.setNoteBars(refreshed.bars, true);
   }
 
+  /** Re-extract Melody Ribbon bars live (~30 ms) when the user adjusts the Advanced Melody Clarity slider. */
+  private reextractActiveMelodyLive(): void {
+    if (!this.activeVocalMono16k || this.activeVocalMono16k.samples.length === 0) {
+      return;
+    }
+    const useFastIntervals =
+      this.activeTrackIsFastMode &&
+      this.activeLyricsTrack?.isSynced &&
+      this.activeLyricsTrack.lines.length > 0;
+    const refreshed = extractMelodyFromVocalStem(
+      this.activeVocalMono16k.samples,
+      this.activeVocalMono16k.sampleRate,
+      0,
+      {
+        includeRapBars: !this.activeTrackIsFastMode,
+        clarityMin: this.melodyClarityMin,
+        ...(useFastIntervals && this.activeLyricsTrack
+          ? { activeIntervals: this.activeLyricsTrack.lines }
+          : {}),
+      },
+    );
+    this.setNoteBars(refreshed.bars, false);
+  }
+
   private updateLyricsPresenceUi(hasLyrics: boolean): void {
     this.hasLoadedLyrics = hasLyrics;
     updateTrackLyricsPill(this.refs, hasLyrics);
-    const hideTopCache = hasLyrics || this.hasLoadedTrack;
-    this.refs.openCacheBtn.classList.toggle('hidden', hideTopCache);
-    this.refs.openCacheBtn.classList.toggle('inline-flex', !hideTopCache);
-    if (hideTopCache && this.refs.trackArtistEl.textContent?.includes('open Saved')) {
+    if ((hasLyrics || this.hasLoadedTrack) && this.refs.trackArtistEl.textContent?.includes('open Saved')) {
       this.refs.trackArtistEl.textContent = '';
     }
   }
@@ -746,9 +778,7 @@ export class KaraokeAppController {
   private async refreshCacheUi(openModalAfter: boolean): Promise<void> {
     const available = await this.cache.isAvailable();
     const entries = available ? await this.cache.listCachedSongs() : [];
-    const countStr = `${entries.length}`;
-    this.refs.cacheCountBadge.textContent = countStr;
-    this.refs.settingsCacheCount.textContent = countStr;
+    this.refs.cacheCountBadge.textContent = `${entries.length}`;
     this.lyricsOverlay.setCachedSongCount(entries.length);
     if (openModalAfter) this.modals.openCacheModal(entries, available);
     else this.modals.renderCacheEntries(entries, available);
@@ -859,6 +889,13 @@ export class KaraokeAppController {
         this.lyricsOverlay.update(this.playback.getCurrentTime());
         setSignedMsText(this.refs.lyricOffsetValueEl, this.lyricUserOffsetMs);
       },
+      onMelodyClarityChange: (clarityMin) => {
+        const clamped = Math.max(0.4, Math.min(0.85, Math.round(clarityMin * 100) / 100));
+        this.melodyClarityMin = clamped;
+        saveMelodyClarity(clamped);
+        this.captureFlow.setMelodyClarityMin(clamped);
+        this.reextractActiveMelodyLive();
+      },
       onOpenLyricsModal: () => {
         this.setSettingsOpen(false);
         this.modals.openLyricsModal(this.activeLyricsPlain);
@@ -960,4 +997,24 @@ function describeStageLoadingMessage(snap: CaptureFlowSnapshot): string | null {
     return 'Buffering YouTube audio…';
   }
   return 'Recording & separating vocals…';
+}
+
+function loadSavedMelodyClarity(): number {
+  try {
+    const raw = window.localStorage.getItem(MELODY_CLARITY_STORAGE_KEY);
+    if (!raw) return DEFAULT_OFFLINE_CLARITY_MIN;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return DEFAULT_OFFLINE_CLARITY_MIN;
+    return Math.max(0.4, Math.min(0.85, Math.round(parsed * 100) / 100));
+  } catch {
+    return DEFAULT_OFFLINE_CLARITY_MIN;
+  }
+}
+
+function saveMelodyClarity(value: number): void {
+  try {
+    window.localStorage.setItem(MELODY_CLARITY_STORAGE_KEY, value.toFixed(2));
+  } catch {
+    // Ignore storage quota / private browsing errors.
+  }
 }

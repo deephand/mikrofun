@@ -32,7 +32,7 @@ import {
   type TrackAudioBuffers,
 } from '../audio';
 import { applyOffsetToTrack, autoSyncPlainLyricsToVocals, detectLyricsDrift } from '../lyrics';
-import { extractMelodyFromVocalStem } from '../pitch';
+import { DEFAULT_OFFLINE_CLARITY_MIN, extractMelodyFromVocalStem } from '../pitch';
 import type {
   AudioChunk,
   CachedSongEntry,
@@ -160,6 +160,7 @@ export class RollingCaptureController {
   private modelReady = false;
   private lyricsReady = false;
   private advancedSeparationEnabled = false;
+  private melodyClarityMin = DEFAULT_OFFLINE_CLARITY_MIN;
   private pendingPlainLyrics: string | null = null;
   private manualLyricsOverride: LyricsTrack | null = null;
   private lastEmittedStatus: CaptureStatus = 'idle';
@@ -175,6 +176,12 @@ export class RollingCaptureController {
     this.playbackEngine = playbackEngine;
     this.cache = cache;
     this.callbacks = callbacks;
+  }
+
+  /** Update the offline melody pitch clarity threshold (`0.40..0.85`) used for new captures. */
+  public setMelodyClarityMin(value: number): void {
+    if (!Number.isFinite(value)) return;
+    this.melodyClarityMin = Math.max(0.4, Math.min(0.85, Math.round(value * 100) / 100));
   }
 
   /** Store user-pasted plain lyrics to auto-sync against the vocal stem when capture finishes. */
@@ -416,7 +423,7 @@ export class RollingCaptureController {
       if (this.isPreviewDsp) {
         const refreshed = extractMelodyFromVocalStem(vocalMono16k, 16000, 0, {
           includeRapBars: false,
-          clarityMin: 0.5,
+          clarityMin: this.melodyClarityMin,
           ...(syncedLyrics?.isSynced && syncedLyrics.lines.length > 0
             ? { activeIntervals: syncedLyrics.lines }
             : {}),
@@ -895,7 +902,7 @@ export class RollingCaptureController {
 
         const melody = extractMelodyFromVocalStem(separated.vocalMono16k, 16000, separated.startSec, {
           includeRapBars: !this.isPreviewDsp,
-          ...(this.isPreviewDsp ? { clarityMin: 0.5 } : {}),
+          clarityMin: this.melodyClarityMin,
         });
         this.mergeIncrementalBars(melody.bars, separated.startSec);
 

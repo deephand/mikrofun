@@ -27,8 +27,11 @@ const HOP_SEC = 0.02;
 /** 40 ms analysis window (~2.6 full cycles at C2 = 65 Hz). */
 const WINDOW_SEC = 0.04;
 
-/** Voicing clarity threshold for offline vocal stems (slightly looser than live mic). */
-const OFFLINE_CLARITY_MIN = 0.72;
+/** Default voicing clarity threshold for offline vocal stems (captures choruses & expressive vocals cleanly). */
+export const DEFAULT_OFFLINE_CLARITY_MIN = 0.55;
+
+/** Internal alias for default offline voicing clarity threshold. */
+const OFFLINE_CLARITY_MIN = DEFAULT_OFFLINE_CLARITY_MIN;
 
 /** Absolute acoustic silence floor in dBFS — gates out reverb tails and breath pauses. */
 const SILENCE_FLOOR_DBFS = -48;
@@ -89,8 +92,7 @@ export interface MelodyExtractionOptions {
   readonly includeRapBars?: boolean;
   /**
    * Minimum MPM clarity threshold in `[0, 1]` required for a frame to be treated as voiced.
-   * Defaults to `0.72`; Fast Mode (`dsp-midside`) can pass `0.50` so sung melody survives
-   * centered backing instruments.
+   * Defaults to `0.55` (`DEFAULT_OFFLINE_CLARITY_MIN`).
    */
   readonly clarityMin?: number;
   /**

@@ -30,6 +30,7 @@ export interface StageControlActions {
   readonly onScrimOpacityChange: (opacity: number) => void;
   readonly onNudgeMicLatencyMs: (deltaMs: number) => void;
   readonly onNudgeLyricOffsetMs: (deltaMs: number) => void;
+  readonly onMelodyClarityChange: (clarityMin: number) => void;
   readonly onOpenLyricsModal: () => void;
   readonly onOpenCacheModal: () => void;
   readonly onToggleSettings: () => void;
@@ -89,11 +90,16 @@ export function bindStageControls(refs: StageDomRefs, actions: StageControlActio
   refs.micLatencyIncBtn.addEventListener('click', () => actions.onNudgeMicLatencyMs(20));
   refs.lyricOffsetDecBtn.addEventListener('click', () => actions.onNudgeLyricOffsetMs(-100));
   refs.lyricOffsetIncBtn.addEventListener('click', () => actions.onNudgeLyricOffsetMs(100));
+  refs.melodyClaritySlider.addEventListener('input', () => {
+    const val = Number(refs.melodyClaritySlider.value);
+    if (!Number.isFinite(val)) return;
+    refs.melodyClarityValueEl.textContent = val.toFixed(2);
+    actions.onMelodyClarityChange(val);
+  });
 
   refs.openLyricsBtn.addEventListener('click', () => actions.onOpenLyricsModal());
   refs.captureStep2Btn.addEventListener('click', () => actions.onOpenLyricsModal());
   refs.openCacheBtn.addEventListener('click', () => actions.onOpenCacheModal());
-  refs.settingsOpenCacheBtn.addEventListener('click', () => actions.onOpenCacheModal());
   refs.settingsBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     actions.onToggleSettings();

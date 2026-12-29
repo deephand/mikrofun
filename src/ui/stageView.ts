@@ -24,8 +24,6 @@ export interface StageDomRefs {
   readonly trackLyricsPillLabel: HTMLElement;
   readonly openCacheBtn: HTMLButtonElement;
   readonly cacheCountBadge: HTMLElement;
-  readonly settingsOpenCacheBtn: HTMLButtonElement;
-  readonly settingsCacheCount: HTMLElement;
   readonly settingsBtn: HTMLButtonElement;
   readonly settingsMenu: HTMLElement;
 
@@ -111,6 +109,8 @@ export interface StageDomRefs {
   readonly lyricOffsetDecBtn: HTMLButtonElement;
   readonly lyricOffsetIncBtn: HTMLButtonElement;
   readonly lyricOffsetValueEl: HTMLElement;
+  readonly melodyClaritySlider: HTMLInputElement;
+  readonly melodyClarityValueEl: HTMLElement;
 }
 
 /** Mount the dark-cinema stage markup inside `root` and resolve typed element references. */
@@ -125,8 +125,6 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     trackLyricsPillLabel: requireElement<HTMLElement>(root, '[data-testid="track-lyrics-pill-label"]'),
     openCacheBtn: requireElement<HTMLButtonElement>(root, '[data-testid="open-cache-modal"]'),
     cacheCountBadge: requireElement<HTMLElement>(root, '[data-testid="cache-count-badge"]'),
-    settingsOpenCacheBtn: requireElement<HTMLButtonElement>(root, '[data-testid="settings-open-cache-btn"]'),
-    settingsCacheCount: requireElement<HTMLElement>(root, '[data-testid="settings-cache-count"]'),
     settingsBtn: requireElement<HTMLButtonElement>(root, '[data-testid="settings-btn"]'),
     settingsMenu: requireElement<HTMLElement>(root, '[data-testid="settings-menu"]'),
 
@@ -218,6 +216,8 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     lyricOffsetDecBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyric-offset-dec"]'),
     lyricOffsetIncBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyric-offset-inc"]'),
     lyricOffsetValueEl: requireElement<HTMLElement>(root, '[data-testid="lyric-offset-value"]'),
+    melodyClaritySlider: requireElement<HTMLInputElement>(root, '[data-testid="melody-clarity-slider"]'),
+    melodyClarityValueEl: requireElement<HTMLElement>(root, '[data-testid="melody-clarity-value"]'),
   };
 }
 
