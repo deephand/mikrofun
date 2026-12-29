@@ -197,20 +197,48 @@ function buildHeaderMarkup(): string {
                     <button type="button" data-testid="octave-invariant-btn" aria-pressed="true" title="Score circular pitch class (mod 12)" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-violet-500/25 border-violet-400/60 text-violet-100 transition cursor-pointer">Octave-Forgiving</button>
                     <button type="button" data-testid="simulate-singing-btn" aria-pressed="false" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-zinc-900/80 border-white/10 text-zinc-300 hover:border-white/25 transition cursor-pointer">Simulate Singing</button>
                   </div>
-                  <div class="flex items-center justify-between gap-2 px-2.5 py-1 rounded-xl bg-zinc-900/80 border border-white/10 text-zinc-200">
-                    <span>Mic Latency</span>
-                    <div class="inline-flex items-center gap-1">
-                      <button type="button" data-testid="mic-latency-dec" class="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 cursor-pointer">−</button>
-                      <span data-testid="mic-latency-value" class="font-mono tabular-nums text-xs w-14 text-center">0 ms</span>
-                      <button type="button" data-testid="mic-latency-inc" class="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 cursor-pointer">+</button>
+                  <div class="px-2.5 py-2 rounded-xl bg-zinc-900/80 border border-white/10 space-y-1.5 text-zinc-200">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="font-medium">Mic Sync</span>
+                      <div class="inline-flex items-center gap-1.5">
+                        <span data-testid="mic-latency-value" class="font-mono tabular-nums text-xs text-zinc-300">0 ms</span>
+                        <button
+                          type="button"
+                          data-testid="mic-latency-reset"
+                          class="hidden px-1.5 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-[11px] font-medium text-zinc-200 transition cursor-pointer"
+                        >Reset</button>
+                      </div>
+                    </div>
+                    <div class="flex items-center gap-1.5">
+                      <button type="button" data-testid="mic-latency-dec" aria-label="10 ms earlier" class="w-6 h-6 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-200 inline-flex items-center justify-center shrink-0 cursor-pointer">−</button>
+                      <input data-testid="mic-latency-slider" type="range" min="-200" max="200" step="10" value="0" aria-label="Mic Sync milliseconds" class="studio-slider flex-1" />
+                      <button type="button" data-testid="mic-latency-inc" aria-label="10 ms later" class="w-6 h-6 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-200 inline-flex items-center justify-center shrink-0 cursor-pointer">+</button>
+                    </div>
+                    <div class="flex justify-between text-[11px] text-zinc-400 px-0.5">
+                      <span>← Voice early</span>
+                      <span>Voice late (Bluetooth) →</span>
                     </div>
                   </div>
-                  <div class="flex items-center justify-between gap-2 px-2.5 py-1 rounded-xl bg-zinc-900/80 border border-white/10 text-zinc-200">
-                    <span>Lyric Offset</span>
-                    <div class="inline-flex items-center gap-1">
-                      <button type="button" data-testid="lyric-offset-dec" class="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 cursor-pointer">−</button>
-                      <span data-testid="lyric-offset-value" class="font-mono tabular-nums text-xs w-14 text-center">0 ms</span>
-                      <button type="button" data-testid="lyric-offset-inc" class="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 cursor-pointer">+</button>
+                  <div class="px-2.5 py-2 rounded-xl bg-zinc-900/80 border border-white/10 space-y-1.5 text-zinc-200">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="font-medium">Lyric Timing</span>
+                      <div class="inline-flex items-center gap-1.5">
+                        <span data-testid="lyric-offset-value" class="font-mono tabular-nums text-xs text-zinc-300">0.0 s</span>
+                        <button
+                          type="button"
+                          data-testid="lyric-offset-reset"
+                          class="hidden px-1.5 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-[11px] font-medium text-zinc-200 transition cursor-pointer"
+                        >Reset</button>
+                      </div>
+                    </div>
+                    <div class="flex items-center gap-1.5">
+                      <button type="button" data-testid="lyric-offset-dec" aria-label="0.1 seconds earlier" class="w-6 h-6 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-200 inline-flex items-center justify-center shrink-0 cursor-pointer">−</button>
+                      <input data-testid="lyric-offset-slider" type="range" min="-15000" max="15000" step="100" value="0" aria-label="Lyric Timing seconds" class="studio-slider flex-1" />
+                      <button type="button" data-testid="lyric-offset-inc" aria-label="0.1 seconds later" class="w-6 h-6 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-200 inline-flex items-center justify-center shrink-0 cursor-pointer">+</button>
+                    </div>
+                    <div class="flex justify-between text-[11px] text-zinc-400 px-0.5">
+                      <span>← Earlier</span>
+                      <span>Later →</span>
                     </div>
                   </div>
                   <div class="space-y-1">
@@ -436,37 +464,7 @@ function buildStageMarkup(): string {
           </div>
         </div>
 
-        <!-- Cancelable AI Precision Sync Progress Banner -->
-        <div
-          data-testid="ai-sync-progress-banner"
-          class="hidden flex-col gap-2 stage-glass-strong rounded-2xl px-4 py-2.5 border-emerald-400/35 max-w-2xl w-full mx-auto"
-        >
-          <div class="flex items-center justify-between gap-3 min-w-0">
-            <div class="flex items-center gap-2.5 min-w-0">
-              <svg
-                data-testid="ai-sync-spinner"
-                class="w-4 h-4 animate-spin text-emerald-300 shrink-0"
-                viewBox="0 0 24 24"
-                fill="none"
-                aria-hidden="true"
-              >
-                <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.5" stroke-opacity="0.25"></circle>
-                <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"></path>
-              </svg>
-              <span data-testid="ai-sync-progress-text" class="text-xs sm:text-sm font-semibold text-zinc-100 truncate">Syncing lyrics…</span>
-            </div>
-            <button
-              type="button"
-              data-testid="ai-sync-cancel-btn"
-              class="px-2.5 py-1 rounded-lg bg-zinc-800/90 hover:bg-zinc-700 text-xs font-medium text-zinc-300 transition cursor-pointer shrink-0"
-            >Cancel</button>
-          </div>
-          <div class="h-1.5 rounded-full bg-white/10 overflow-hidden">
-            <div data-testid="ai-sync-progress-fill" class="h-full rounded-full bg-gradient-to-r from-emerald-400 to-teal-300 transition-all duration-200" style="width: 8%"></div>
-          </div>
-        </div>
-
-        <!-- Honest 5-Step Capture / Model Loading / Separation HUD -->
+        <!-- Honest 5-Step Capture / Model Loading / Separation / Sync HUD -->
         <div
           data-testid="capture-hud"
           class="hidden stage-glass-strong rounded-2xl px-4 py-3 border-violet-400/35 max-w-4xl w-full mx-auto space-y-2.5 overflow-hidden"

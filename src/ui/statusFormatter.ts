@@ -50,6 +50,12 @@ export interface CaptureStatusViewInput {
   readonly ytRecordingStatus?: YouTubePlaybackStatus;
   readonly advancedSeparation?: boolean;
   readonly errorMessage?: string;
+  /** Optional Step-5 word-by-word lyric alignment progress rendered inside the unified 5-step HUD. */
+  readonly aiSyncProgress?: {
+    readonly message: string;
+    readonly percent: number;
+    readonly indeterminate: boolean;
+  } | null;
 }
 
 /** Optional parallel completion flags for the 5-step Capture/Loading HUD pipeline. */
@@ -79,6 +85,7 @@ export interface CaptureHudViewModel {
   readonly indicatorTone: LiveStatusTone;
   readonly indicatorPulse: boolean;
   readonly spinning: boolean;
+  readonly showStopAndSing: boolean;
   readonly canStopAndSing: boolean;
 }
 
@@ -318,6 +325,29 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
       indicatorTone: 'zinc',
       indicatorPulse: false,
       spinning: false,
+      showStopAndSing: false,
+      canStopAndSing: false,
+    };
+  }
+
+  if (snap.aiSyncProgress) {
+    const pct = Math.max(4, Math.min(100, Math.round(snap.aiSyncProgress.percent)));
+    return {
+      visible: true,
+      stageStep: 5,
+      steps: buildPipelineSteps(5, {
+        modelReady: true,
+        lyricsReady: true,
+        isRecording: false,
+      }),
+      message: snap.aiSyncProgress.message,
+      statsText: 'Step 5 of 5 · Word-by-word lyric alignment',
+      progressPercent: snap.aiSyncProgress.indeterminate ? 100 : pct,
+      indeterminate: snap.aiSyncProgress.indeterminate,
+      indicatorTone: 'emerald',
+      indicatorPulse: true,
+      spinning: true,
+      showStopAndSing: false,
       canStopAndSing: false,
     };
   }
@@ -453,6 +483,7 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
     indicatorTone,
     indicatorPulse,
     spinning,
+    showStopAndSing: true,
     canStopAndSing: snap.active && snap.separatedSec > 0,
   };
 }
@@ -462,6 +493,15 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
   const { capture, isPlaying, isLoadingTrack, hasStartedPlayback, ytStatus, backgroundModel } = input;
 
   if (capture?.active) {
+    if (capture.aiSyncProgress) {
+      const pct = Math.max(0, Math.min(100, Math.round(capture.aiSyncProgress.percent)));
+      return {
+        label: capture.aiSyncProgress.indeterminate ? 'Syncing lyrics…' : `Syncing lyrics (${pct}%)…`,
+        tone: 'amber',
+        pulse: true,
+        spinning: true,
+      };
+    }
     const step = resolveCaptureStageStep(capture.status, capture.stageStep, {
       pendingChunks: capture.pendingChunks,
       separatedSec: capture.separatedSec,

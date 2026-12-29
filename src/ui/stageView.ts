@@ -59,10 +59,6 @@ export interface StageDomRefs {
   readonly lyricsConfirmMessageEl: HTMLElement;
   readonly lyricsPromptChooseBtn: HTMLButtonElement;
   readonly lyricsPromptKeepBtn: HTMLButtonElement;
-  readonly aiSyncBanner: HTMLElement;
-  readonly aiSyncProgressText: HTMLElement;
-  readonly aiSyncProgressFill: HTMLElement;
-  readonly aiSyncCancelBtn: HTMLButtonElement;
 
   readonly captureHud: HTMLElement;
   readonly captureSpinner: SVGSVGElement;
@@ -115,9 +111,13 @@ export interface StageDomRefs {
   readonly scrimValueEl: HTMLElement;
   readonly micLatencyDecBtn: HTMLButtonElement;
   readonly micLatencyIncBtn: HTMLButtonElement;
+  readonly micLatencySlider: HTMLInputElement;
+  readonly micLatencyResetBtn: HTMLButtonElement;
   readonly micLatencyValueEl: HTMLElement;
   readonly lyricOffsetDecBtn: HTMLButtonElement;
   readonly lyricOffsetIncBtn: HTMLButtonElement;
+  readonly lyricOffsetSlider: HTMLInputElement;
+  readonly lyricOffsetResetBtn: HTMLButtonElement;
   readonly lyricOffsetValueEl: HTMLElement;
   readonly melodyClaritySlider: HTMLInputElement;
   readonly melodyClarityValueEl: HTMLElement;
@@ -171,10 +171,6 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     lyricsConfirmMessageEl: requireElement<HTMLElement>(root, '[data-testid="lyrics-confirm-message"]'),
     lyricsPromptChooseBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-prompt-choose"]'),
     lyricsPromptKeepBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-prompt-keep"]'),
-    aiSyncBanner: requireElement<HTMLElement>(root, '[data-testid="ai-sync-progress-banner"]'),
-    aiSyncProgressText: requireElement<HTMLElement>(root, '[data-testid="ai-sync-progress-text"]'),
-    aiSyncProgressFill: requireElement<HTMLElement>(root, '[data-testid="ai-sync-progress-fill"]'),
-    aiSyncCancelBtn: requireElement<HTMLButtonElement>(root, '[data-testid="ai-sync-cancel-btn"]'),
 
     captureHud: requireElement<HTMLElement>(root, '[data-testid="capture-hud"]'),
     captureSpinner: requireElement<SVGSVGElement>(root, '[data-testid="capture-spinner"]'),
@@ -233,9 +229,13 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     scrimValueEl: requireElement<HTMLElement>(root, '[data-testid="scrim-value"]'),
     micLatencyDecBtn: requireElement<HTMLButtonElement>(root, '[data-testid="mic-latency-dec"]'),
     micLatencyIncBtn: requireElement<HTMLButtonElement>(root, '[data-testid="mic-latency-inc"]'),
+    micLatencySlider: requireElement<HTMLInputElement>(root, '[data-testid="mic-latency-slider"]'),
+    micLatencyResetBtn: requireElement<HTMLButtonElement>(root, '[data-testid="mic-latency-reset"]'),
     micLatencyValueEl: requireElement<HTMLElement>(root, '[data-testid="mic-latency-value"]'),
     lyricOffsetDecBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyric-offset-dec"]'),
     lyricOffsetIncBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyric-offset-inc"]'),
+    lyricOffsetSlider: requireElement<HTMLInputElement>(root, '[data-testid="lyric-offset-slider"]'),
+    lyricOffsetResetBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyric-offset-reset"]'),
     lyricOffsetValueEl: requireElement<HTMLElement>(root, '[data-testid="lyric-offset-value"]'),
     melodyClaritySlider: requireElement<HTMLInputElement>(root, '[data-testid="melody-clarity-slider"]'),
     melodyClarityValueEl: requireElement<HTMLElement>(root, '[data-testid="melody-clarity-value"]'),
@@ -284,30 +284,6 @@ export function setLyricsConfirmPromptVisible(
   }
   refs.lyricsConfirmPrompt.classList.toggle('hidden', !visible);
   refs.lyricsConfirmPrompt.classList.toggle('flex', visible);
-}
-
-/** Update or hide the cancelable AI Precision Sync progress banner on the stage. */
-export function updateAiSyncBanner(
-  refs: StageDomRefs,
-  state: {
-    readonly visible: boolean;
-    readonly message?: string;
-    readonly percent?: number;
-    readonly indeterminate?: boolean;
-  },
-): void {
-  refs.aiSyncBanner.classList.toggle('hidden', !state.visible);
-  refs.aiSyncBanner.classList.toggle('flex', state.visible);
-  if (!state.visible) return;
-
-  if (state.message !== undefined) {
-    refs.aiSyncProgressText.textContent = state.message;
-  }
-  const pct = Math.max(4, Math.min(100, Math.round(state.percent ?? 10)));
-  refs.aiSyncProgressFill.style.width = state.indeterminate ? '100%' : `${pct}%`;
-  refs.aiSyncProgressFill.className = state.indeterminate
-    ? 'h-full rounded-full progress-indeterminate transition-all duration-200'
-    : 'h-full rounded-full bg-gradient-to-r from-emerald-400 to-teal-300 transition-all duration-200';
 }
 
 /** Update the top-right Live Score (0-10,000), Circular SVG Accuracy Ring, Streak & S/A/B/C/D Rank HUD. */
@@ -456,6 +432,7 @@ export function updateCaptureHud(refs: StageDomRefs, snap: CaptureFlowSnapshot):
     }
   }
 
+  refs.captureSaveBtn.classList.toggle('hidden', !vm.showStopAndSing);
   refs.captureSaveBtn.disabled = !vm.canStopAndSing;
   refs.captureSaveBtn.setAttribute('aria-disabled', vm.canStopAndSing ? 'false' : 'true');
   refs.captureSaveBtn.title = vm.canStopAndSing
@@ -510,6 +487,20 @@ export function showStageToast(
 /** Format and display a signed millisecond nudge readout. */
 export function setSignedMsText(el: HTMLElement, ms: number): void {
   el.textContent = formatSignedMs(ms);
+}
+
+/** Format a millisecond lyric offset as human-friendly signed seconds (`0.0 s`, `-1.5 s`, `+2.4 s`). */
+export function formatSignedSecText(ms: number): string {
+  const safeMs = Number.isFinite(ms) ? Math.round(ms) : 0;
+  const tenths = Math.round(safeMs / 100);
+  if (tenths === 0) return '0.0 s';
+  const sign = tenths > 0 ? '+' : '-';
+  return `${sign}${(Math.abs(tenths) / 10).toFixed(1)} s`;
+}
+
+/** Format and display a signed seconds readout. */
+export function setSignedSecText(el: HTMLElement, ms: number): void {
+  el.textContent = formatSignedSecText(ms);
 }
 
 function pillToneClasses(tone: LiveStatusTone): {

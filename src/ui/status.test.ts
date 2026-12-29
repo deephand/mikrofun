@@ -23,6 +23,7 @@ import {
 } from './lyricsOverlay';
 import { shouldConnectTrailPoints } from './pitchCanvasDraw';
 import { buildStageScrimBackground } from './stageTemplate';
+import { formatSignedSecText } from './stageView';
 import {
   buildPipelineSteps,
   computeSessionAccuracyPercent,
@@ -577,5 +578,55 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
       ],
     };
     expect(repairOvershiftedLyricsTrack(validMv, 225)).toBe(validMv);
+  });
+
+  it('formats signed millisecond lyric offsets into human-friendly seconds', () => {
+    expect(formatSignedSecText(0)).toBe('0.0 s');
+    expect(formatSignedSecText(-1500)).toBe('-1.5 s');
+    expect(formatSignedSecText(2400)).toBe('+2.4 s');
+    expect(formatSignedSecText(100)).toBe('+0.1 s');
+    expect(formatSignedSecText(-100)).toBe('-0.1 s');
+    expect(formatSignedSecText(Number.NaN)).toBe('0.0 s');
+  });
+
+  it('renders Step 5 AI Precision Sync cleanly inside unified 5-step capture-hud with Stop & Sing hidden', () => {
+    const step5Snap = makeSnapshot({
+      active: true,
+      status: 'streaming',
+      stageStep: 5,
+      modelReady: true,
+      lyricsReady: true,
+      isRecording: false,
+      aiSyncProgress: {
+        message: 'Aligning lyrics to vocals (42%)…',
+        percent: 42,
+        indeterminate: false,
+      },
+    });
+    const hud = deriveCaptureHudViewModel(step5Snap);
+    expect(hud.visible).toBe(true);
+    expect(hud.stageStep).toBe(5);
+    expect(hud.spinning).toBe(true);
+    expect(hud.showStopAndSing).toBe(false);
+    expect(hud.canStopAndSing).toBe(false);
+    expect(hud.progressPercent).toBe(42);
+    expect(hud.statsText).toBe('Step 5 of 5 · Word-by-word lyric alignment');
+    expect(hud.steps.map((s) => `${s.label}:${s.state}`)).toEqual([
+      '1. AI Model:done',
+      '2. Lyrics:done',
+      '3. Capture:done',
+      '4. Separate:done',
+      '5. Sync / Live:active',
+    ]);
+
+    const pill = deriveLiveStatusPill({
+      capture: step5Snap,
+      isPlaying: false,
+      isLoadingTrack: false,
+      hasStartedPlayback: false,
+      ytStatus: 'idle',
+    });
+    expect(pill.label).toBe('Syncing lyrics (42%)…');
+    expect(pill.spinning).toBe(true);
   });
 });

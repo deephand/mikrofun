@@ -31,7 +31,9 @@ export interface StageControlActions {
   readonly onToggleRomanization: () => void;
   readonly onScrimOpacityChange: (opacity: number) => void;
   readonly onNudgeMicLatencyMs: (deltaMs: number) => void;
+  readonly onSetMicLatencyMs: (ms: number) => void;
   readonly onNudgeLyricOffsetMs: (deltaMs: number) => void;
+  readonly onSetLyricOffsetMs: (ms: number) => void;
   readonly onMelodyClarityChange: (clarityMin: number) => void;
   readonly onOpenLyricsModal: () => void;
   readonly onOpenCacheModal: () => void;
@@ -41,7 +43,6 @@ export interface StageControlActions {
   readonly onMicPromptDismiss: () => void;
   readonly onLyricsPromptChoose: () => void;
   readonly onLyricsPromptKeep: () => void;
-  readonly onCancelAiSync: () => void;
   readonly onCaptureSave: () => void;
   readonly onCaptureCancel: () => void;
 }
@@ -95,10 +96,21 @@ export function bindStageControls(refs: StageDomRefs, actions: StageControlActio
     actions.onScrimOpacityChange(pct / 100);
   });
 
-  refs.micLatencyDecBtn.addEventListener('click', () => actions.onNudgeMicLatencyMs(-20));
-  refs.micLatencyIncBtn.addEventListener('click', () => actions.onNudgeMicLatencyMs(20));
+  refs.micLatencyDecBtn.addEventListener('click', () => actions.onNudgeMicLatencyMs(-10));
+  refs.micLatencyIncBtn.addEventListener('click', () => actions.onNudgeMicLatencyMs(10));
+  refs.micLatencyResetBtn.addEventListener('click', () => actions.onSetMicLatencyMs(0));
+  refs.micLatencySlider.addEventListener('input', () => {
+    const val = Number(refs.micLatencySlider.value);
+    if (Number.isFinite(val)) actions.onSetMicLatencyMs(val);
+  });
+
   refs.lyricOffsetDecBtn.addEventListener('click', () => actions.onNudgeLyricOffsetMs(-100));
   refs.lyricOffsetIncBtn.addEventListener('click', () => actions.onNudgeLyricOffsetMs(100));
+  refs.lyricOffsetResetBtn.addEventListener('click', () => actions.onSetLyricOffsetMs(0));
+  refs.lyricOffsetSlider.addEventListener('input', () => {
+    const val = Number(refs.lyricOffsetSlider.value);
+    if (Number.isFinite(val)) actions.onSetLyricOffsetMs(val);
+  });
   refs.melodyClaritySlider.addEventListener('input', () => {
     const val = Number(refs.melodyClaritySlider.value);
     if (!Number.isFinite(val)) return;
@@ -118,7 +130,6 @@ export function bindStageControls(refs: StageDomRefs, actions: StageControlActio
   refs.micPromptDismissBtn.addEventListener('click', () => actions.onMicPromptDismiss());
   refs.lyricsPromptChooseBtn.addEventListener('click', () => actions.onLyricsPromptChoose());
   refs.lyricsPromptKeepBtn.addEventListener('click', () => actions.onLyricsPromptKeep());
-  refs.aiSyncCancelBtn.addEventListener('click', () => actions.onCancelAiSync());
   refs.captureSaveBtn.addEventListener('click', () => actions.onCaptureSave());
   refs.captureCancelBtn.addEventListener('click', () => actions.onCaptureCancel());
 }
