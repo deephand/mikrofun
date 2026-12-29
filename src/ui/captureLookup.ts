@@ -11,13 +11,21 @@ import {
   type TrackAudioBuffers,
 } from '../audio';
 import { cleanChannelName, cleanYouTubeTitle, detectScriptLanguageHint, lookupLyrics } from '../lyrics';
-import type { LyricsTrack, SongMetadata, YouTubeVideoRef } from '../types/karaoke';
+import type {
+  LyricMatchCandidate,
+  LyricMatchConfidence,
+  LyricsTrack,
+  SongMetadata,
+  YouTubeVideoRef,
+} from '../types/karaoke';
 
 /** Result of resolving a pasted YouTube URL before launching tab capture. */
 export interface ResolvedYouTubeLookup {
   readonly ref: YouTubeVideoRef;
   readonly metadata: SongMetadata;
   readonly lyrics: LyricsTrack;
+  readonly lyricConfidence: LyricMatchConfidence;
+  readonly lyricCandidates: readonly LyricMatchCandidate[];
   readonly cached: CachedSongData | null;
   readonly sponsorBlockNote?: string;
 }
@@ -26,6 +34,8 @@ export interface ResolvedYouTubeLookup {
 export interface ResolvedMetadataAndLyrics {
   readonly metadata: SongMetadata;
   readonly lyrics: LyricsTrack;
+  readonly lyricConfidence: LyricMatchConfidence;
+  readonly lyricCandidates: readonly LyricMatchCandidate[];
   readonly sponsorBlockNote?: string;
 }
 
@@ -71,6 +81,8 @@ export async function resolveYouTubeMetadataAndLyrics(
   return {
     metadata,
     lyrics: lyricsLookup.track,
+    lyricConfidence: lyricsLookup.confidence,
+    lyricCandidates: lyricsLookup.candidates,
   };
 }
 
@@ -97,7 +109,9 @@ export async function resolveYouTubeTrack(
   return {
     ref,
     metadata,
-    lyrics: resolved.lyrics,
+    lyrics: cached?.lyrics ?? resolved.lyrics,
+    lyricConfidence: cached?.lyrics ? 'high' : resolved.lyricConfidence,
+    lyricCandidates: resolved.lyricCandidates,
     cached,
     ...(resolved.sponsorBlockNote ? { sponsorBlockNote: resolved.sponsorBlockNote } : {}),
   };

@@ -262,12 +262,32 @@ export interface LookupRequest {
   readonly durationSec?: number;
 }
 
+/** Honest confidence level of an online LRCLIB lyric match. */
+export type LyricMatchConfidence = 'high' | 'ambiguous' | 'none';
+
+/** Ranked LRCLIB match candidate presented in the Choose Lyrics picker. */
+export interface LyricMatchCandidate {
+  readonly id: number;
+  readonly artistName: string;
+  readonly trackName: string;
+  readonly albumName?: string;
+  readonly durationSec?: number;
+  readonly isSynced: boolean;
+  readonly previewLines: readonly string[];
+  readonly score: number;
+  readonly track: LyricsTrack;
+}
+
 /** Combined result returned by the online lyrics + SponsorBlock lookup module. */
 export interface LookupResult {
   /** Resolved lyrics track (with SponsorBlock intro shift applied if detected). */
   readonly track: LyricsTrack;
   /** Strategy that succeeded (e.g. "lrclib_get_exact", "lrclib_v2_search", "not_found"). */
   readonly matchStrategy: string;
+  /** Match confidence level (`high`, `ambiguous`, or `none`). */
+  readonly confidence: LyricMatchConfidence;
+  /** Up to 5 deduplicated, ranked lyric-bearing candidates (winner first). */
+  readonly candidates: readonly LyricMatchCandidate[];
   /** Intro offset in milliseconds fetched from SponsorBlock `music_offtopic` (0 if none). */
   readonly sponsorBlockIntroOffsetMs: number;
   /** True if SponsorBlock reported mid-song non-music skits. */

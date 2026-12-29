@@ -37,6 +37,8 @@ import type {
   AudioChunk,
   CachedSongEntry,
   CaptureStatus,
+  LyricMatchCandidate,
+  LyricMatchConfidence,
   LyricsTrack,
   ModelLoadProgress,
   NoteBar,
@@ -113,7 +115,13 @@ export function createIdleCaptureSnapshot(): CaptureFlowSnapshot {
 export interface RollingCaptureCallbacks {
   readonly onSnapshot: (snapshot: CaptureFlowSnapshot) => void;
   readonly onBackgroundModelStatus?: (status: BackgroundModelStatus) => void;
-  readonly onMetadataAndLyrics: (metadata: SongMetadata, lyrics: LyricsTrack, note?: string) => void;
+  readonly onMetadataAndLyrics: (
+    metadata: SongMetadata,
+    lyrics: LyricsTrack,
+    note?: string,
+    lyricConfidence?: LyricMatchConfidence,
+    lyricCandidates?: readonly LyricMatchCandidate[],
+  ) => void;
   readonly onCachedSongLoaded: (
     metadata: SongMetadata,
     buffers: TrackAudioBuffers,
@@ -313,7 +321,13 @@ export class RollingCaptureController {
       if (!cached.lyrics) {
         void resolveYouTubeMetadataAndLyrics(ref, cached.entry.durationSec).then((resolved) => {
           if (mySession === this.sessionSeq) {
-            this.callbacks.onMetadataAndLyrics(resolved.metadata, resolved.lyrics, resolved.sponsorBlockNote);
+            this.callbacks.onMetadataAndLyrics(
+              resolved.metadata,
+              resolved.lyrics,
+              resolved.sponsorBlockNote,
+              resolved.lyricConfidence,
+              resolved.lyricCandidates,
+            );
           }
         });
       }
@@ -734,7 +748,13 @@ export class RollingCaptureController {
           this.activeLyrics = effectiveLyrics;
         }
         this.lyricsReady = true;
-        this.callbacks.onMetadataAndLyrics(resolved.metadata, effectiveLyrics, resolved.sponsorBlockNote);
+        this.callbacks.onMetadataAndLyrics(
+          resolved.metadata,
+          effectiveLyrics,
+          resolved.sponsorBlockNote,
+          resolved.lyricConfidence,
+          resolved.lyricCandidates,
+        );
         if (this.lastEmittedStatus !== 'idle') {
           this.reemitCurrentSnapshot();
         }

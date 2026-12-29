@@ -22,6 +22,7 @@ export interface StageDomRefs {
   readonly youtubeInput: HTMLInputElement;
   readonly openLyricsBtn: HTMLButtonElement;
   readonly trackLyricsPillLabel: HTMLElement;
+  readonly trackLyricsPillHover: HTMLElement;
   readonly openCacheBtn: HTMLButtonElement;
   readonly cacheCountBadge: HTMLElement;
   readonly settingsBtn: HTMLButtonElement;
@@ -54,6 +55,9 @@ export interface StageDomRefs {
   readonly micReadyPrompt: HTMLElement;
   readonly micPromptEnableBtn: HTMLButtonElement;
   readonly micPromptDismissBtn: HTMLButtonElement;
+  readonly lyricsConfirmPrompt: HTMLElement;
+  readonly lyricsPromptChooseBtn: HTMLButtonElement;
+  readonly lyricsPromptKeepBtn: HTMLButtonElement;
 
   readonly captureHud: HTMLElement;
   readonly captureSpinner: SVGSVGElement;
@@ -123,6 +127,7 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     youtubeInput: requireElement<HTMLInputElement>(root, '[data-testid="youtube-url-input"]'),
     openLyricsBtn: requireElement<HTMLButtonElement>(root, '[data-testid="open-lyrics-modal"]'),
     trackLyricsPillLabel: requireElement<HTMLElement>(root, '[data-testid="track-lyrics-pill-label"]'),
+    trackLyricsPillHover: requireElement<HTMLElement>(root, '[data-testid="track-lyrics-pill-hover"]'),
     openCacheBtn: requireElement<HTMLButtonElement>(root, '[data-testid="open-cache-modal"]'),
     cacheCountBadge: requireElement<HTMLElement>(root, '[data-testid="cache-count-badge"]'),
     settingsBtn: requireElement<HTMLButtonElement>(root, '[data-testid="settings-btn"]'),
@@ -155,6 +160,9 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     micReadyPrompt: requireElement<HTMLElement>(root, '[data-testid="mic-ready-prompt"]'),
     micPromptEnableBtn: requireElement<HTMLButtonElement>(root, '[data-testid="mic-prompt-enable"]'),
     micPromptDismissBtn: requireElement<HTMLButtonElement>(root, '[data-testid="mic-prompt-dismiss"]'),
+    lyricsConfirmPrompt: requireElement<HTMLElement>(root, '[data-testid="lyrics-confirm-prompt"]'),
+    lyricsPromptChooseBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-prompt-choose"]'),
+    lyricsPromptKeepBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-prompt-keep"]'),
 
     captureHud: requireElement<HTMLElement>(root, '[data-testid="capture-hud"]'),
     captureSpinner: requireElement<SVGSVGElement>(root, '[data-testid="capture-spinner"]'),
@@ -221,9 +229,21 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
   };
 }
 
-/** Update the Track Card's clickable Lyrics pill (`Lyrics` / `Lyrics ✓`, swapping to `Provide Lyrics` on hover). */
-export function updateTrackLyricsPill(refs: StageDomRefs, hasLyrics: boolean): void {
+/** Update the Track Card's clickable Lyrics pill (`Lyrics`, `Lyrics ✓`, or amber `Check Lyrics?`). */
+export function updateTrackLyricsPill(
+  refs: StageDomRefs,
+  hasLyrics: boolean,
+  needsReview = false,
+): void {
+  if (needsReview) {
+    refs.trackLyricsPillLabel.textContent = 'Check Lyrics?';
+    refs.trackLyricsPillHover.textContent = 'Choose / Provide Lyrics';
+    refs.openLyricsBtn.className =
+      'group inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-amber-400/50 bg-amber-500/20 hover:bg-amber-500/35 hover:border-amber-300/80 text-xs font-semibold text-amber-100 hover:text-white transition cursor-pointer';
+    return;
+  }
   refs.trackLyricsPillLabel.textContent = hasLyrics ? 'Lyrics ✓' : 'Lyrics';
+  refs.trackLyricsPillHover.textContent = 'Provide Lyrics';
   refs.openLyricsBtn.className = hasLyrics
     ? 'group inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 hover:bg-violet-500/30 hover:border-violet-300/70 text-xs font-semibold text-emerald-200 hover:text-white transition cursor-pointer'
     : 'group inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-white/15 bg-white/8 hover:bg-violet-500/30 hover:border-violet-300/70 text-xs font-semibold text-zinc-200 hover:text-white transition cursor-pointer';
@@ -233,6 +253,12 @@ export function updateTrackLyricsPill(refs: StageDomRefs, hasLyrics: boolean): v
 export function setMicReadyPromptVisible(refs: StageDomRefs, visible: boolean): void {
   refs.micReadyPrompt.classList.toggle('hidden', !visible);
   refs.micReadyPrompt.classList.toggle('flex', visible);
+}
+
+/** Show or hide the non-blocking ambiguous-lyrics confirmation banner. */
+export function setLyricsConfirmPromptVisible(refs: StageDomRefs, visible: boolean): void {
+  refs.lyricsConfirmPrompt.classList.toggle('hidden', !visible);
+  refs.lyricsConfirmPrompt.classList.toggle('flex', visible);
 }
 
 /** Update the top-right Live Score (0-10,000), Circular SVG Accuracy Ring, Streak & S/A/B/C/D Rank HUD. */

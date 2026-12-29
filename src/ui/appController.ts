@@ -21,6 +21,8 @@ import {
 import { autoSyncPlainLyricsToVocals } from '../lyrics';
 import { DEFAULT_OFFLINE_CLARITY_MIN, KaraokeScoringEngine, extractMelodyFromVocalStem } from '../pitch';
 import type {
+  LyricMatchCandidate,
+  LyricMatchConfidence,
   LyricsTrack,
   MicPitchSample,
   NoteBar,
@@ -43,6 +45,7 @@ import { SimulatedSinger } from './simulatedSinger';
 import { bindStageControls } from './stageBindings';
 import {
   mountStageView,
+  setLyricsConfirmPromptVisible,
   setMicReadyPromptVisible,
   setSignedMsText,
   setTogglePillState,
@@ -109,6 +112,9 @@ export class KaraokeAppController {
   private activeDurationSec = 0;
   private activeLyricsPlain = '';
   private activeLyricsTrack: LyricsTrack | null = null;
+  private activeLyricCandidates: readonly LyricMatchCandidate[] = [];
+  private activeLyricConfidence: LyricMatchConfidence = 'none';
+  private lyricsConfirmedByUser = false;
   private activeThumbnailUrl: string | undefined = undefined;
   private activeTrackIsFastMode = false;
   private activeSongMetadata: SongMetadata | null = null;
@@ -139,10 +145,7 @@ export class KaraokeAppController {
     this.pitchCanvas = new PitchStageCanvas(this.refs.pitchCanvas);
     this.lyricsOverlay = new LyricsOverlayController(this.refs.lyricsMount, {
       onSeekToTime: (sec) => this.seekTo(sec),
-      onProvideLyrics: () => {
-        this.setSettingsOpen(false);
-        this.modals.openLyricsModal(this.activeLyricsPlain);
-      },
+      onProvideLyrics: () => this.openLyricsPickerModal(),
       onOpenSavedSongs: () => {
         this.setSettingsOpen(false);
         void this.refreshCacheUi(true);
@@ -170,6 +173,7 @@ export class KaraokeAppController {
     this.modals = new StageModalsController(root, {
       getDurationSec: () => this.activeDurationSec || this.playback.getDuration(),
       onApplyLyrics: (track) => this.applyManualLyrics(track),
+      onSelectCandidate: (candidate) => this.applySelectedCandidate(candidate),
       onPlayCachedSong: (key) => void this.captureFlow.loadFromCache(key),
       onDeleteCachedSong: async (key) => {
         await this.cache.deleteSong(key);
@@ -188,8 +192,16 @@ export class KaraokeAppController {
         this.backgroundModelStatus = status;
         this.refreshLiveStatusPill();
       },
-      onMetadataAndLyrics: (meta, lyrics, note) => this.applyMetadataAndLyrics(meta, lyrics, note),
-      onCachedSongLoaded: (meta, buffers, lyrics, bars, modelId) =>
+      onMetadataAndLyrics: (meta, lyrics, note, confidence, candidates) =>
+        this.applyMetadataAndLyrics(meta, lyrics, note, confidence, candidates),
+      onCachedSongLoaded: (meta, buffers, lyrics, bars, modelId) => {
+        const hasSavedLyrics = Boolean(
+          lyrics && (lyrics.lines.length > 0 || lyrics.plainLyrics.trim().length > 0),
+        );
+        this.activeLyricCandidates = [];
+        this.activeLyricConfidence = hasSavedLyrics ? 'high' : 'none';
+        this.lyricsConfirmedByUser = hasSavedLyrics;
+        setLyricsConfirmPromptVisible(this.refs, false);
         this.mountLoadedBuffers(
           meta,
           buffers,
@@ -197,7 +209,8 @@ export class KaraokeAppController {
           bars,
           modelId === 'roformer-webgpu' ? 'Saved · Advanced' : 'Saved',
           modelId,
-        ),
+        );
+      },
       onStartEmbeddedYouTubeForCapture: async (videoId, startSec) => {
         await this.playback.pause();
         this.refs.playPauseBtn.textContent = '▶';
@@ -414,8 +427,25 @@ export class KaraokeAppController {
     this.refreshLiveStatusPill();
   }
 
-  private applyMetadataAndLyrics(metadata: SongMetadata, lyrics: LyricsTrack, note?: string): void {
+  private openLyricsPickerModal(): void {
+    this.setSettingsOpen(false);
+    this.modals.openLyricsModal(
+      this.activeLyricsPlain,
+      this.activeLyricCandidates,
+      this.activeLyricsTrack?.lrclibId,
+    );
+  }
+
+  private applyMetadataAndLyrics(
+    metadata: SongMetadata,
+    lyrics: LyricsTrack,
+    note?: string,
+    confidence: LyricMatchConfidence = 'high',
+    candidates: readonly LyricMatchCandidate[] = [],
+  ): void {
     this.activeVocalEntrySec = 0;
+    this.activeLyricCandidates = candidates;
+    this.activeLyricConfidence = confidence;
     this.lyricsOverlay.setHasActiveSong(true);
     this.refs.trackTitleEl.textContent = metadata.title;
     this.refs.trackArtistEl.textContent = metadata.artist;
@@ -428,6 +458,7 @@ export class KaraokeAppController {
     if (!this.pendingPlainLyrics) {
       this.applyLyricsTrack(lyrics, metadata.language === 'ko');
     }
+    this.syncAmbiguousLyricsPrompt();
   }
 
   private applyLyricsTrack(track: LyricsTrack, autoRomanize: boolean): void {
@@ -441,7 +472,49 @@ export class KaraokeAppController {
     this.updateLyricsPresenceUi(track.lines.length > 0 || track.plainLyrics.trim().length > 0);
   }
 
+  private applySelectedCandidate(candidate: LyricMatchCandidate): void {
+    this.lyricsConfirmedByUser = true;
+    this.activeLyricConfidence = 'high';
+    setLyricsConfirmPromptVisible(this.refs, false);
+    this.lyricUserOffsetMs = 0;
+    setSignedMsText(this.refs.lyricOffsetValueEl, 0);
+
+    let chosenTrack = candidate.track;
+    if (!chosenTrack.isSynced && chosenTrack.plainLyrics.trim()) {
+      const vocal = this.getActiveVocalMono16k();
+      if (vocal && vocal.samples.length > 0) {
+        const durationSec =
+          this.activeDurationSec > 0 ? this.activeDurationSec : vocal.samples.length / vocal.sampleRate;
+        const autoSynced = autoSyncPlainLyricsToVocals(
+          chosenTrack.plainLyrics,
+          vocal.samples,
+          vocal.sampleRate,
+          durationSec,
+        );
+        chosenTrack = { ...autoSynced, lrclibId: candidate.id };
+      } else {
+        this.pendingPlainLyrics = chosenTrack.plainLyrics.trim();
+        this.captureFlow.setPendingPlainLyrics(this.pendingPlainLyrics);
+      }
+    } else {
+      this.pendingPlainLyrics = null;
+      this.captureFlow.setPendingPlainLyrics(null);
+      this.captureFlow.setManualLyricsOverride(chosenTrack);
+    }
+
+    this.activeLyricsTrack = chosenTrack;
+    this.activeLyricsPlain = chosenTrack.plainLyrics;
+    this.lyricsOverlay.setTrack(chosenTrack, 0);
+    this.updateLyricsPresenceUi(chosenTrack.lines.length > 0 || chosenTrack.plainLyrics.trim().length > 0);
+    this.refreshFastModeBarsForLyrics(chosenTrack);
+    void this.persistActiveTrackLyrics(chosenTrack);
+    showStageToast(this.refs.toastContainer, 'Lyrics updated!', 'success');
+  }
+
   private applyManualLyrics(track: LyricsTrack): void {
+    this.lyricsConfirmedByUser = true;
+    this.activeLyricConfidence = 'high';
+    setLyricsConfirmPromptVisible(this.refs, false);
     this.lyricUserOffsetMs = 0;
     setSignedMsText(this.refs.lyricOffsetValueEl, 0);
 
@@ -502,6 +575,12 @@ export class KaraokeAppController {
       `Applied ${track.lines.length} synced lyric lines.`,
       'success',
     );
+  }
+
+  private syncAmbiguousLyricsPrompt(): void {
+    const needsReview = !this.lyricsConfirmedByUser && this.activeLyricConfidence === 'ambiguous';
+    setLyricsConfirmPromptVisible(this.refs, needsReview);
+    updateTrackLyricsPill(this.refs, this.hasLoadedLyrics, needsReview);
   }
 
   /** Persist newly provided lyrics back into browser Saved Songs storage when a song is loaded. */
@@ -577,7 +656,8 @@ export class KaraokeAppController {
 
   private updateLyricsPresenceUi(hasLyrics: boolean): void {
     this.hasLoadedLyrics = hasLyrics;
-    updateTrackLyricsPill(this.refs, hasLyrics);
+    const needsReview = !this.lyricsConfirmedByUser && this.activeLyricConfidence === 'ambiguous';
+    updateTrackLyricsPill(this.refs, hasLyrics, needsReview);
     if ((hasLyrics || this.hasLoadedTrack) && this.refs.trackArtistEl.textContent?.includes('open Saved')) {
       this.refs.trackArtistEl.textContent = '';
     }
@@ -788,7 +868,11 @@ export class KaraokeAppController {
     bindStageControls(this.refs, {
       onSubmitYouTubeUrl: (url) => {
         this.setSettingsOpen(false);
+        this.activeLyricCandidates = [];
+        this.activeLyricConfidence = 'none';
+        this.lyricsConfirmedByUser = false;
         setMicReadyPromptVisible(this.refs, false);
+        setLyricsConfirmPromptVisible(this.refs, false);
         void this.captureFlow.startFromYouTubeUrl(url, this.resolveActiveModelUrl(), this.advancedSeparation);
       },
       onTogglePlayPause: () => void this.togglePlayPause(),
@@ -893,10 +977,7 @@ export class KaraokeAppController {
         this.captureFlow.setMelodyClarityMin(clamped);
         this.reextractActiveMelodyLive();
       },
-      onOpenLyricsModal: () => {
-        this.setSettingsOpen(false);
-        this.modals.openLyricsModal(this.activeLyricsPlain);
-      },
+      onOpenLyricsModal: () => this.openLyricsPickerModal(),
       onOpenCacheModal: () => {
         this.setSettingsOpen(false);
         void this.refreshCacheUi(true);
@@ -905,6 +986,13 @@ export class KaraokeAppController {
       onMicPromptEnable: () => void this.handleMicToggle(false),
       onMicPromptDismiss: () => {
         setMicReadyPromptVisible(this.refs, false);
+      },
+      onLyricsPromptChoose: () => this.openLyricsPickerModal(),
+      onLyricsPromptKeep: () => {
+        this.lyricsConfirmedByUser = true;
+        this.activeLyricConfidence = 'high';
+        setLyricsConfirmPromptVisible(this.refs, false);
+        updateTrackLyricsPill(this.refs, this.hasLoadedLyrics, false);
       },
       onCaptureSave: () => void this.captureFlow.stopAndSaveToCache(),
       onCaptureCancel: () => void this.captureFlow.abortActiveCapture(),

@@ -278,7 +278,7 @@ function buildStageMarkup(): string {
                 class="group inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-white/15 bg-white/8 hover:bg-violet-500/30 hover:border-violet-300/70 text-xs font-semibold text-zinc-200 hover:text-white transition cursor-pointer"
               >
                 <span data-testid="track-lyrics-pill-label" class="group-hover:hidden">Lyrics</span>
-                <span class="hidden group-hover:inline">Provide Lyrics</span>
+                <span data-testid="track-lyrics-pill-hover" class="hidden group-hover:inline">Provide Lyrics</span>
               </button>
               <span data-testid="track-meta-note" class="hidden text-xs text-zinc-400 truncate"></span>
             </div>
@@ -354,6 +354,29 @@ function buildStageMarkup(): string {
               data-testid="mic-prompt-dismiss"
               class="px-2.5 py-1.5 rounded-lg bg-zinc-800/90 hover:bg-zinc-700 text-xs font-medium text-zinc-300 transition cursor-pointer"
             >Not now</button>
+          </div>
+        </div>
+
+        <!-- Non-blocking Ambiguous Lyrics Confirmation Prompt -->
+        <div
+          data-testid="lyrics-confirm-prompt"
+          class="hidden items-center justify-between flex-wrap gap-3 stage-glass-strong rounded-2xl px-4 py-2.5 border-amber-400/40 max-w-2xl w-full mx-auto"
+        >
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span class="w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0"></span>
+            <span class="text-xs sm:text-sm font-semibold text-amber-100">Not sure about these lyrics — pick a match or paste your own?</span>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="lyrics-prompt-choose"
+              class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-zinc-950 transition cursor-pointer"
+            >Choose Lyrics</button>
+            <button
+              type="button"
+              data-testid="lyrics-prompt-keep"
+              class="px-2.5 py-1.5 rounded-lg bg-zinc-800/90 hover:bg-zinc-700 text-xs font-medium text-zinc-300 transition cursor-pointer"
+            >Keep Current</button>
           </div>
         </div>
 
@@ -481,16 +504,27 @@ function buildControlsDockMarkup(): string {
 function buildModalsMarkup(): string {
   return `
     <div data-testid="lyrics-modal" class="hidden fixed inset-0 z-50 items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-      <div class="stage-glass-strong rounded-2xl max-w-lg w-full p-5 shadow-2xl">
-        <div class="flex items-center justify-between mb-3">
-          <h2 class="text-base font-bold text-white">Paste Synced LRC or Plain Lyrics</h2>
+      <div class="stage-glass-strong rounded-2xl max-w-xl w-full max-h-[85vh] p-5 shadow-2xl flex flex-col gap-3 overflow-y-auto">
+        <div class="flex items-center justify-between shrink-0">
+          <h2 class="text-base font-bold text-white">Choose or Paste Lyrics</h2>
           <button type="button" data-testid="lyrics-modal-close" class="px-2 py-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 text-xs cursor-pointer">✕</button>
         </div>
-        <p class="text-xs text-zinc-300 mb-3">
+
+        <div data-testid="lyrics-candidates-section" class="hidden space-y-2">
+          <div class="text-xs font-bold uppercase tracking-wider text-zinc-400">Suggested Matches</div>
+          <div data-testid="lyrics-candidates-list" class="space-y-2 max-h-60 overflow-y-auto pr-1"></div>
+          <div class="flex items-center gap-2 pt-1">
+            <div class="h-px flex-1 bg-white/10"></div>
+            <span class="text-xs font-semibold text-zinc-400">Or paste lyrics manually</span>
+            <div class="h-px flex-1 bg-white/10"></div>
+          </div>
+        </div>
+
+        <p class="text-xs text-zinc-300">
           Paste timed <code class="text-violet-300">.lrc</code> lyrics — or plain text (e.g. from a YouTube comment) to auto-sync to the vocals.
         </p>
-        <textarea data-testid="lyrics-modal-textarea" rows="8" placeholder="[00:01.00] Paste timed .lrc lyrics — or plain text to auto-sync to the vocals…" class="w-full p-3 rounded-xl bg-zinc-950/90 border border-white/15 text-xs sm:text-sm text-zinc-100 font-mono focus:outline-none focus:border-violet-400"></textarea>
-        <div class="mt-3 flex justify-end gap-2">
+        <textarea data-testid="lyrics-modal-textarea" rows="7" placeholder="[00:01.00] Paste timed .lrc lyrics — or plain text to auto-sync to the vocals…" class="w-full p-3 rounded-xl bg-zinc-950/90 border border-white/15 text-xs sm:text-sm text-zinc-100 font-mono focus:outline-none focus:border-violet-400"></textarea>
+        <div class="flex justify-end gap-2 shrink-0">
           <button type="button" data-testid="lyrics-modal-apply" class="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white transition cursor-pointer">Apply Lyrics</button>
         </div>
       </div>

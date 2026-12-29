@@ -36,6 +36,8 @@ export interface StageControlActions {
   readonly onToggleSettings: () => void;
   readonly onMicPromptEnable: () => void;
   readonly onMicPromptDismiss: () => void;
+  readonly onLyricsPromptChoose: () => void;
+  readonly onLyricsPromptKeep: () => void;
   readonly onCaptureSave: () => void;
   readonly onCaptureCancel: () => void;
 }
@@ -106,6 +108,8 @@ export function bindStageControls(refs: StageDomRefs, actions: StageControlActio
   });
   refs.micPromptEnableBtn.addEventListener('click', () => actions.onMicPromptEnable());
   refs.micPromptDismissBtn.addEventListener('click', () => actions.onMicPromptDismiss());
+  refs.lyricsPromptChooseBtn.addEventListener('click', () => actions.onLyricsPromptChoose());
+  refs.lyricsPromptKeepBtn.addEventListener('click', () => actions.onLyricsPromptKeep());
   refs.captureSaveBtn.addEventListener('click', () => actions.onCaptureSave());
   refs.captureCancelBtn.addEventListener('click', () => actions.onCaptureCancel());
 }

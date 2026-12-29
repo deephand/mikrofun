@@ -9,6 +9,8 @@ import type {
   LookupRequest,
   LookupResult,
   LyricLine,
+  LyricMatchCandidate,
+  LyricMatchConfidence,
   LyricsTrack,
 } from '../types/karaoke';
 import {
@@ -330,6 +332,9 @@ async function lrclibGetJson<T>(
   return (await resp.json()) as T;
 }
 
+const MAX_RETURNED_CANDIDATES = 5;
+const MAX_V2_HYDRATE_CANDIDATES = 4;
+
 function recordHasSyncedContent(record: LrclibCandidateRecord): boolean {
   return (
     Boolean(record.syncedLyrics?.trim()) ||
@@ -337,9 +342,221 @@ function recordHasSyncedContent(record: LrclibCandidateRecord): boolean {
   );
 }
 
+function recordHasBodyContent(record: LrclibCandidateRecord): boolean {
+  return (
+    recordHasSyncedContent(record) ||
+    Boolean(record.plainLyrics?.trim())
+  );
+}
+
+function isSameArtistName(a: string, b: string): boolean {
+  const fa = foldToAscii(a);
+  const fb = foldToAscii(b);
+  if (!fa || !fb) {
+    return false;
+  }
+  if (fa === fb) {
+    return true;
+  }
+  return computeArtistTokenOverlapBonus(a, b) >= 0.25 || computeArtistTokenOverlapBonus(b, a) >= 0.25;
+}
+
+function extractPreviewLines(lines: readonly LyricLine[], plainLyrics: string): string[] {
+  const fromSynced = lines
+    .map((ln) => ln.text.trim())
+    .filter((text) => text.length > 0);
+  if (fromSynced.length > 0) {
+    return fromSynced.slice(0, 2);
+  }
+  return plainLyrics
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .slice(0, 2);
+}
+
+function buildTrackFromRecord(
+  record: LrclibCandidateRecord,
+  sponsorBlock: SponsorBlockIntroResult,
+  collectWarnings?: string[],
+): { track: LyricsTrack; previewLines: string[] } {
+  // Parse native word-synced YAML `lyricsfile` first when present, else standard LRC.
+  let lines: LyricLine[] = [];
+  let hasWordSync = false;
+  if (record.hasWordSync && record.lyricsfile?.trim()) {
+    lines = parseLyricsfileYaml(record.lyricsfile);
+    hasWordSync = lines.some((ln) => ln.words.length > 0);
+  }
+  if (lines.length === 0 && record.syncedLyrics?.trim()) {
+    lines = parseLrc(record.syncedLyrics);
+    hasWordSync = lines.some((ln) => ln.words.length > 0);
+  }
+
+  // SponsorBlock double-shift guard: skip shift if LRCLIB already starts after the MV intro.
+  let appliedSbOffsetMs = sponsorBlock.introOffsetMs;
+  const firstLine = lines[0];
+  if (sponsorBlock.introOffsetMs > 5000 && firstLine) {
+    const sbIntroSec = sponsorBlock.introOffsetMs / 1000;
+    if (firstLine.start >= sbIntroSec) {
+      appliedSbOffsetMs = 0;
+      collectWarnings?.push(
+        `LRCLIB timestamps already start at ${firstLine.start.toFixed(2)}s (>= SponsorBlock intro ${sbIntroSec.toFixed(2)}s); skipped SponsorBlock shift to avoid double-offsetting.`,
+      );
+    }
+  }
+
+  const plainLyrics = record.plainLyrics?.trim()
+    ? record.plainLyrics
+    : lines.map((ln) => ln.text).join('\n');
+
+  const baseTrack: LyricsTrack = {
+    source: 'lrclib',
+    ...(record.id !== undefined ? { lrclibId: record.id } : {}),
+    isSynced: lines.length > 0,
+    hasWordSync,
+    offsetMs: 0,
+    lines,
+    plainLyrics,
+  };
+
+  const finalTrack =
+    appliedSbOffsetMs !== 0 ? applyOffsetToTrack(baseTrack, appliedSbOffsetMs) : baseTrack;
+
+  return {
+    track: finalTrack,
+    previewLines: extractPreviewLines(finalTrack.lines, finalTrack.plainLyrics),
+  };
+}
+
+function selectRecordsForV2Hydration(
+  ranked: readonly LrclibCandidateRecord[],
+  limit = MAX_V2_HYDRATE_CANDIDATES,
+): LrclibCandidateRecord[] {
+  const chosen: LrclibCandidateRecord[] = [];
+  const chosenIds = new Set<number>();
+  const seenArtistTrack = new Set<string>();
+
+  // Pass 1: prefer distinct (artist, track) pairs so duplicate copies of one artist don't crowd out alternatives.
+  for (const rec of ranked) {
+    if (chosen.length >= limit) break;
+    if (rec.id !== undefined && chosenIds.has(rec.id)) continue;
+    const key = `${foldToAscii(rec.artistName ?? '')}|${foldToAscii(rec.trackName ?? rec.name ?? '')}`;
+    if (seenArtistTrack.has(key)) continue;
+    seenArtistTrack.add(key);
+    if (rec.id !== undefined) chosenIds.add(rec.id);
+    chosen.push(rec);
+  }
+
+  // Pass 2: fill remaining slots up to `limit` with next highest-scoring unique IDs.
+  for (const rec of ranked) {
+    if (chosen.length >= limit) break;
+    if (rec.id !== undefined && chosenIds.has(rec.id)) continue;
+    if (rec.id !== undefined) chosenIds.add(rec.id);
+    chosen.push(rec);
+  }
+
+  return chosen;
+}
+
+interface ScoredCandidateRecord {
+  readonly record: LrclibCandidateRecord;
+  readonly score: number;
+}
+
+function buildDeduplicatedCandidates(
+  scoredRecords: readonly ScoredCandidateRecord[],
+  sponsorBlock: SponsorBlockIntroResult,
+  winnerWarnings?: string[],
+): LyricMatchCandidate[] {
+  const result: LyricMatchCandidate[] = [];
+  const seenIds = new Set<number>();
+  const seenSignatures = new Set<string>();
+
+  for (let idx = 0; idx < scoredRecords.length; idx++) {
+    if (result.length >= MAX_RETURNED_CANDIDATES) break;
+    const item = scoredRecords[idx];
+    if (!item) continue;
+    const rec = item.record;
+    const id = rec.id ?? -(idx + 1);
+    if (seenIds.has(id)) continue;
+
+    const isWinner = result.length === 0;
+    const { track, previewLines } = buildTrackFromRecord(
+      rec,
+      sponsorBlock,
+      isWinner ? winnerWarnings : undefined,
+    );
+    if (!track.isSynced && !track.plainLyrics.trim()) {
+      continue;
+    }
+
+    const artistName = (rec.artistName ?? '').trim();
+    const trackName = (rec.trackName ?? rec.name ?? '').trim();
+    const firstPreview = previewLines[0] ?? '';
+    const sig = `${foldToAscii(artistName)}|${foldToAscii(trackName)}|${foldToAscii(firstPreview)}`;
+    if (seenSignatures.has(sig)) {
+      continue;
+    }
+
+    seenIds.add(id);
+    seenSignatures.add(sig);
+
+    result.push({
+      id,
+      artistName,
+      trackName,
+      ...(rec.albumName?.trim() ? { albumName: rec.albumName.trim() } : {}),
+      ...(typeof rec.duration === 'number' ? { durationSec: rec.duration } : {}),
+      isSynced: track.isSynced,
+      previewLines,
+      score: item.score,
+      track,
+    });
+  }
+
+  return result;
+}
+
+function classifyMatchConfidence(
+  matchStrategy: string,
+  candidates: readonly LyricMatchCandidate[],
+  artist: string,
+  title: string,
+): LyricMatchConfidence {
+  const winner = candidates[0];
+  if (!winner) {
+    return 'none';
+  }
+  if (!winner.isSynced) {
+    return 'ambiguous';
+  }
+  if (matchStrategy === 'lrclib_get_exact') {
+    return 'high';
+  }
+
+  const titleSim = stringSimilarity(title, winner.trackName);
+  const artistSim = artist ? stringSimilarity(artist, winner.artistName) : 0;
+  const artistTokenBonus = artist ? computeArtistTokenOverlapBonus(artist, winner.artistName) : 0;
+  const hasStrongTitle = titleSim >= 0.85;
+  const hasArtistMatch = artistSim >= 0.6 || artistTokenBonus >= 0.15;
+
+  const hasCloseCompetingArtist = candidates.slice(1).some(
+    (other) =>
+      other.isSynced &&
+      !isSameArtistName(other.artistName, winner.artistName) &&
+      winner.score - other.score <= 0.12,
+  );
+
+  return hasStrongTitle && hasArtistMatch && !hasCloseCompetingArtist ? 'high' : 'ambiguous';
+}
+
 /**
  * Look up synced lyrics on LRCLIB (`/api/get` -> `/api/v2/search` -> `/api/search`)
  * and optionally fetch SponsorBlock `music_offtopic` intro offsets in parallel.
+ *
+ * Returns up to 5 deduplicated, ranked lyric-bearing `candidates` plus an honest
+ * `confidence` rating (`'high' | 'ambiguous' | 'none'`) so the UI can ask the user
+ * to confirm or pick a better version whenever a match is uncertain.
  *
  * Applies the **SponsorBlock double-shift guard**:
  * Crowd-sourced LRCLIB records for official music videos sometimes already bake the
@@ -366,7 +583,7 @@ export async function lookupLyrics(
     ? fetchSponsorBlockIntro(req.youtubeVideoId, req.durationSec, fetchFn)
     : Promise.resolve({ introOffsetMs: 0, midSkits: [] });
 
-  let record: LrclibCandidateRecord | null = null;
+  let scoredRecords: ScoredCandidateRecord[] = [];
   let exactUnsyncedFallback: LrclibCandidateRecord | null = null;
   let matchStrategy = 'not_found';
 
@@ -382,9 +599,14 @@ export async function lookupLyrics(
         },
         fetchFn,
       );
-      if (exact) {
+      if (exact && recordHasAnyLyrics(exact)) {
         if (recordHasSyncedContent(exact)) {
-          record = exact;
+          scoredRecords = [
+            {
+              record: exact,
+              score: scoreLrclibCandidate(exact, artist, title, req.durationSec),
+            },
+          ];
           matchStrategy = 'lrclib_get_exact';
         } else {
           exactUnsyncedFallback = exact;
@@ -395,8 +617,8 @@ export async function lookupLyrics(
     }
   }
 
-  // 2. Fallback to lightweight `/api/v2/search` + `/api/get/{id}`
-  if (!record && (artist || title)) {
+  // 2. Fallback to lightweight `/api/v2/search` + parallel `/api/get/{id}` hydration
+  if (scoredRecords.length === 0 && (artist || title)) {
     try {
       const { candidates, titleOnlyFallback } = await searchLrclibCandidates(
         '/api/v2/search',
@@ -404,27 +626,77 @@ export async function lookupLyrics(
         title,
         fetchFn,
       );
-      if (candidates.length > 0) {
-        const withLyrics = candidates.filter(recordHasAnyLyrics);
-        const pool = withLyrics.length > 0 ? withLyrics : candidates;
+      const withLyrics = candidates.filter(recordHasAnyLyrics);
+      if (withLyrics.length > 0) {
         const scoringArtist = titleOnlyFallback ? '' : artist;
         const softHint = titleOnlyFallback ? artist : undefined;
-        const ranked = [...pool].sort(
-          (a, b) =>
-            scoreLrclibCandidate(b, scoringArtist, title, req.durationSec, undefined, softHint) -
-            scoreLrclibCandidate(a, scoringArtist, title, req.durationSec, undefined, softHint),
+        const rankedMeta = [...withLyrics]
+          .map((rec) => ({
+            rec,
+            score: scoreLrclibCandidate(rec, scoringArtist, title, req.durationSec, undefined, softHint),
+          }))
+          .sort((a, b) => b.score - a.score);
+
+        const toHydrate = selectRecordsForV2Hydration(
+          rankedMeta.map((item) => item.rec),
+          MAX_V2_HYDRATE_CANDIDATES,
         );
-        const topId = ranked[0]?.id;
-        if (topId !== undefined) {
-          const full = await lrclibGetJson<LrclibCandidateRecord>(
-            `/api/get/${topId}`,
-            {},
-            fetchFn,
-          );
-          if (full && (!exactUnsyncedFallback || recordHasSyncedContent(full))) {
-            record = full;
-            matchStrategy = 'lrclib_v2_search';
+        const scoreById = new Map<number, number>();
+        for (const item of rankedMeta) {
+          if (item.rec.id !== undefined) {
+            scoreById.set(item.rec.id, item.score);
           }
+        }
+
+        const hydratedResults = await Promise.all(
+          toHydrate.map(async (meta): Promise<ScoredCandidateRecord | null> => {
+            const metaScore =
+              meta.id !== undefined
+                ? (scoreById.get(meta.id) ??
+                  scoreLrclibCandidate(meta, scoringArtist, title, req.durationSec, undefined, softHint))
+                : scoreLrclibCandidate(meta, scoringArtist, title, req.durationSec, undefined, softHint);
+
+            if (recordHasBodyContent(meta)) {
+              return { record: meta, score: metaScore };
+            }
+            if (meta.id === undefined) {
+              return null;
+            }
+            try {
+              const full = await lrclibGetJson<LrclibCandidateRecord>(
+                `/api/get/${meta.id}`,
+                {},
+                fetchFn,
+              );
+              if (!full || !recordHasAnyLyrics(full)) {
+                return null;
+              }
+              const fullScore = scoreLrclibCandidate(
+                full,
+                scoringArtist,
+                title,
+                req.durationSec,
+                undefined,
+                softHint,
+              );
+              return { record: full, score: fullScore };
+            } catch {
+              return null;
+            }
+          }),
+        );
+
+        const validHydrated = hydratedResults
+          .filter((item): item is ScoredCandidateRecord => item !== null)
+          .sort((a, b) => b.score - a.score);
+
+        const topHydrated = validHydrated[0];
+        if (
+          topHydrated &&
+          (!exactUnsyncedFallback || recordHasSyncedContent(topHydrated.record))
+        ) {
+          scoredRecords = validHydrated;
+          matchStrategy = 'lrclib_v2_search';
         }
       }
     } catch (err: unknown) {
@@ -432,8 +704,8 @@ export async function lookupLyrics(
     }
   }
 
-  // 3. Fallback to `/api/search` (v1)
-  if (!record && !exactUnsyncedFallback && (artist || title)) {
+  // 3. Fallback to `/api/search` (v1 — already includes syncedLyrics & plainLyrics)
+  if (scoredRecords.length === 0 && !exactUnsyncedFallback && (artist || title)) {
     try {
       const { candidates, titleOnlyFallback } = await searchLrclibCandidates(
         '/api/search',
@@ -441,18 +713,17 @@ export async function lookupLyrics(
         title,
         fetchFn,
       );
-      if (candidates.length > 0) {
-        const withLyrics = candidates.filter(recordHasAnyLyrics);
-        const pool = withLyrics.length > 0 ? withLyrics : candidates;
+      const withLyrics = candidates.filter(recordHasAnyLyrics);
+      if (withLyrics.length > 0) {
         const scoringArtist = titleOnlyFallback ? '' : artist;
         const softHint = titleOnlyFallback ? artist : undefined;
-        const ranked = [...pool].sort(
-          (a, b) =>
-            scoreLrclibCandidate(b, scoringArtist, title, req.durationSec, undefined, softHint) -
-            scoreLrclibCandidate(a, scoringArtist, title, req.durationSec, undefined, softHint),
-        );
-        record = ranked[0] ?? null;
-        if (record) {
+        scoredRecords = [...withLyrics]
+          .map((rec) => ({
+            record: rec,
+            score: scoreLrclibCandidate(rec, scoringArtist, title, req.durationSec, undefined, softHint),
+          }))
+          .sort((a, b) => b.score - a.score);
+        if (scoredRecords.length > 0) {
           matchStrategy = 'lrclib_v1_search';
         }
       }
@@ -461,8 +732,13 @@ export async function lookupLyrics(
     }
   }
 
-  if (!record && exactUnsyncedFallback) {
-    record = exactUnsyncedFallback;
+  if (scoredRecords.length === 0 && exactUnsyncedFallback) {
+    scoredRecords = [
+      {
+        record: exactUnsyncedFallback,
+        score: scoreLrclibCandidate(exactUnsyncedFallback, artist, title, req.durationSec),
+      },
+    ];
     matchStrategy = 'lrclib_get_exact';
   }
 
@@ -473,7 +749,10 @@ export async function lookupLyrics(
     );
   }
 
-  if (!record) {
+  const finalCandidates = buildDeduplicatedCandidates(scoredRecords, sponsorBlock, warnings);
+  const winner = finalCandidates[0];
+
+  if (!winner) {
     return {
       track: {
         source: 'none',
@@ -484,6 +763,8 @@ export async function lookupLyrics(
         plainLyrics: '',
       },
       matchStrategy,
+      confidence: 'none',
+      candidates: [],
       sponsorBlockIntroOffsetMs: sponsorBlock.introOffsetMs,
       hasMidSongSkits: sponsorBlock.midSkits.length > 0,
       latencyMs: Math.round(performance.now() - startMs),
@@ -491,21 +772,9 @@ export async function lookupLyrics(
     };
   }
 
-  // Parse native word-synced YAML `lyricsfile` first when present, else standard LRC.
-  let lines: LyricLine[] = [];
-  let hasWordSync = false;
-  if (record.hasWordSync && record.lyricsfile?.trim()) {
-    lines = parseLyricsfileYaml(record.lyricsfile);
-    hasWordSync = lines.some((ln) => ln.words.length > 0);
-  }
-  if (lines.length === 0 && record.syncedLyrics?.trim()) {
-    lines = parseLrc(record.syncedLyrics);
-    hasWordSync = lines.some((ln) => ln.words.length > 0);
-  }
-
   const durationDeltaSec =
-    req.durationSec !== undefined && typeof record.duration === 'number'
-      ? Math.round((req.durationSec - record.duration) * 1000) / 1000
+    req.durationSec !== undefined && winner.durationSec !== undefined
+      ? Math.round((req.durationSec - winner.durationSec) * 1000) / 1000
       : undefined;
 
   if (durationDeltaSec !== undefined && Math.abs(durationDeltaSec) > 2.5) {
@@ -514,35 +783,13 @@ export async function lookupLyrics(
     );
   }
 
-  // SponsorBlock double-shift guard: skip shift if LRCLIB already starts after the MV intro.
-  let appliedSbOffsetMs = sponsorBlock.introOffsetMs;
-  const firstLine = lines[0];
-  if (sponsorBlock.introOffsetMs > 5000 && firstLine) {
-    const sbIntroSec = sponsorBlock.introOffsetMs / 1000;
-    if (firstLine.start >= sbIntroSec) {
-      appliedSbOffsetMs = 0;
-      warnings.push(
-        `LRCLIB timestamps already start at ${firstLine.start.toFixed(2)}s (>= SponsorBlock intro ${sbIntroSec.toFixed(2)}s); skipped SponsorBlock shift to avoid double-offsetting.`,
-      );
-    }
-  }
-
-  const baseTrack: LyricsTrack = {
-    source: 'lrclib',
-    ...(record.id !== undefined ? { lrclibId: record.id } : {}),
-    isSynced: lines.length > 0,
-    hasWordSync,
-    offsetMs: 0,
-    lines,
-    plainLyrics: record.plainLyrics ?? lines.map((ln) => ln.text).join('\n'),
-  };
-
-  const finalTrack =
-    appliedSbOffsetMs !== 0 ? applyOffsetToTrack(baseTrack, appliedSbOffsetMs) : baseTrack;
+  const confidence = classifyMatchConfidence(matchStrategy, finalCandidates, artist, title);
 
   return {
-    track: finalTrack,
+    track: winner.track,
     matchStrategy,
+    confidence,
+    candidates: finalCandidates,
     sponsorBlockIntroOffsetMs: sponsorBlock.introOffsetMs,
     hasMidSongSkits: sponsorBlock.midSkits.length > 0,
     ...(durationDeltaSec !== undefined ? { durationDeltaSec } : {}),

@@ -504,8 +504,162 @@ describe('lrclibClient & SponsorBlock guard', () => {
     );
     expect(res.track.isSynced).toBe(true);
     expect(res.track.lrclibId).toBe(14525056);
+    expect(res.confidence).toBe('high');
+    expect(res.candidates[0]?.previewLines).toEqual(['Look at my horse, my horse is amazing']);
     expect(res.track.lines[0]?.start).toBeCloseTo(6.08, 2);
     expect(res.track.lines[0]?.text).toBe('Look at my horse, my horse is amazing');
+  });
+
+  it('classifies confidence (high / ambiguous / none), deduplicates candidates, and populates 2-line previewLines', async () => {
+    // 1. Exact /api/get synced match -> 'high' confidence + 2 preview lines
+    const mockExactFetch: FetchLike = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/get') {
+        return makeMockResponse(200, {
+          id: 42,
+          trackName: 'Blinding Lights',
+          artistName: 'The Weeknd',
+          albumName: 'After Hours',
+          duration: 200,
+          syncedLyrics:
+            '[00:10.00]Yeah\n[00:12.50]I been tryna call\n[00:15.00]I been on my own for long enough',
+          plainLyrics: 'Yeah\nI been tryna call\nI been on my own for long enough',
+        });
+      }
+      return makeMockResponse(404, {});
+    };
+    const exactRes = await lookupLyrics(
+      { artist: 'The Weeknd', title: 'Blinding Lights', durationSec: 200 },
+      mockExactFetch,
+    );
+    expect(exactRes.confidence).toBe('high');
+    expect(exactRes.candidates).toHaveLength(1);
+    expect(exactRes.candidates[0]?.previewLines).toEqual(['Yeah', 'I been tryna call']);
+    expect(exactRes.candidates[0]?.albumName).toBe('After Hours');
+    expect(exactRes.candidates[0]?.isSynced).toBe(true);
+
+    // 2. Competing distinct-artist covers within 0.12 score -> 'ambiguous' + deduplication + cap at 5
+    const mockAmbiguousV1Fetch: FetchLike = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/v2/search') {
+        return makeMockResponse(200, []);
+      }
+      if (url.pathname === '/api/search' && url.searchParams.get('q') === 'Hallelujah') {
+        return makeMockResponse(200, [
+          {
+            id: 201,
+            trackName: 'Hallelujah',
+            artistName: 'Jeff Buckley',
+            duration: 413,
+            syncedLyrics: '[00:20.00]Now I heard there was a secret chord\n[00:25.00]That David played and it pleased the Lord',
+          },
+          // Duplicate of Jeff Buckley (different ID, same artist/track/firstLine) -> must deduplicate!
+          {
+            id: 202,
+            trackName: 'Hallelujah',
+            artistName: 'Jeff Buckley',
+            duration: 413,
+            syncedLyrics: '[00:20.00]Now I heard there was a secret chord\n[00:25.00]That David played and it pleased the Lord',
+          },
+          {
+            id: 203,
+            trackName: 'Hallelujah',
+            artistName: 'Leonard Cohen',
+            duration: 279,
+            syncedLyrics: '[00:10.00]Now I heard there was a secret chord\n[00:15.00]That David played',
+          },
+          {
+            id: 204,
+            trackName: 'Hallelujah',
+            artistName: 'Rufus Wainwright',
+            duration: 248,
+            syncedLyrics: '[00:12.00]I heard there was a secret chord\n[00:17.00]That David played',
+          },
+          {
+            id: 205,
+            trackName: 'Hallelujah',
+            artistName: 'Pentatonix',
+            duration: 268,
+            syncedLyrics: '[00:08.00]Well I heard there was a secret chord\n[00:14.00]That David played',
+          },
+          {
+            id: 206,
+            trackName: 'Hallelujah',
+            artistName: 'Alexandra Burke',
+            duration: 217,
+            syncedLyrics: '[00:09.00]I heard there was a secret chord\n[00:14.00]That David played',
+          },
+          {
+            id: 207,
+            trackName: 'Hallelujah',
+            artistName: 'KD Lang',
+            duration: 300,
+            syncedLyrics: '[00:11.00]Now I heard there was a secret chord\n[00:16.00]That David played',
+          },
+        ]);
+      }
+      return makeMockResponse(404, {});
+    };
+
+    const ambigRes = await lookupLyrics(
+      { youtubeTitle: 'Hallelujah', youtubeChannel: 'Acoustic Covers TV' },
+      mockAmbiguousV1Fetch,
+    );
+    expect(ambigRes.confidence).toBe('ambiguous');
+    expect(ambigRes.candidates).toHaveLength(5);
+    // Duplicate Jeff Buckley (id 202) was collapsed into a single entry
+    const buckleyCount = ambigRes.candidates.filter((c) => c.artistName === 'Jeff Buckley').length;
+    expect(buckleyCount).toBe(1);
+    expect(ambigRes.candidates[0]?.previewLines).toHaveLength(2);
+    expect(ambigRes.candidates[0]?.track.isSynced).toBe(true);
+
+    // 3. Plain-only match -> 'ambiguous' with plain preview lines
+    const mockPlainOnlyFetch: FetchLike = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/get') {
+        return makeMockResponse(200, {
+          id: 301,
+          trackName: 'Rare Folk Song',
+          artistName: 'Local Singer',
+          duration: 180,
+          syncedLyrics: null,
+          plainLyrics: 'First plain line\nSecond plain line\nThird plain line',
+        });
+      }
+      return makeMockResponse(200, []);
+    };
+    const plainRes = await lookupLyrics(
+      { artist: 'Local Singer', title: 'Rare Folk Song', durationSec: 180 },
+      mockPlainOnlyFetch,
+    );
+    expect(plainRes.confidence).toBe('ambiguous');
+    expect(plainRes.candidates).toHaveLength(1);
+    expect(plainRes.candidates[0]?.isSynced).toBe(false);
+    expect(plainRes.candidates[0]?.previewLines).toEqual(['First plain line', 'Second plain line']);
+
+    // 4. Zero lyric hits (404 / instrumental only) -> 'none' + empty candidates
+    const mockNoneFetch: FetchLike = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/v2/search' || url.pathname === '/api/search') {
+        return makeMockResponse(200, [
+          {
+            id: 401,
+            trackName: 'Instrumental Piece',
+            artistName: 'Solo Piano',
+            instrumental: true,
+            hasSyncedLyrics: false,
+            hasPlainLyrics: false,
+          },
+        ]);
+      }
+      return makeMockResponse(404, {});
+    };
+    const noneRes = await lookupLyrics(
+      { artist: 'Solo Piano', title: 'Instrumental Piece' },
+      mockNoneFetch,
+    );
+    expect(noneRes.confidence).toBe('none');
+    expect(noneRes.candidates).toEqual([]);
   });
 });
 
