@@ -842,10 +842,7 @@ export class KaraokeAppController {
         this.refs.advancedSeparationBtn.textContent = this.advancedSeparation
           ? 'On · RoFormer'
           : 'Off';
-        this.refs.customModelDetails.classList.toggle('hidden', !this.advancedSeparation);
-        if (!this.advancedSeparation) {
-          this.refs.customModelDetails.open = false;
-        }
+        this.refs.customModelGroup.classList.toggle('hidden', !this.advancedSeparation);
         this.refs.advancedSeparationWarning.textContent = this.advancedSeparation
           ? 'Warning: RoFormer (~166 MB) uses significantly more RAM and takes much longer to download & separate.'
           : 'Standard AI (~64 MB, cached once). Turn on for RoFormer (~166 MB) — uses significantly more RAM and takes much longer to download & separate.';

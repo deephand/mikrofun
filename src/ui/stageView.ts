@@ -96,7 +96,7 @@ export interface StageDomRefs {
   readonly speakerModeBtn: HTMLButtonElement;
   readonly advancedSeparationBtn: HTMLButtonElement;
   readonly advancedSeparationWarning: HTMLElement;
-  readonly customModelDetails: HTMLDetailsElement;
+  readonly customModelGroup: HTMLElement;
   readonly advancedModelUrlInput: HTMLInputElement;
   readonly octaveBtn: HTMLButtonElement;
   readonly romanizationBtn: HTMLButtonElement;
@@ -203,7 +203,7 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     speakerModeBtn: requireElement<HTMLButtonElement>(root, '[data-testid="speaker-mode-btn"]'),
     advancedSeparationBtn: requireElement<HTMLButtonElement>(root, '[data-testid="advanced-separation-btn"]'),
     advancedSeparationWarning: requireElement<HTMLElement>(root, '[data-testid="advanced-separation-warning"]'),
-    customModelDetails: requireElement<HTMLDetailsElement>(root, '[data-testid="custom-model-details"]'),
+    customModelGroup: requireElement<HTMLElement>(root, '[data-testid="custom-model-group"]'),
     advancedModelUrlInput: requireElement<HTMLInputElement>(root, '[data-testid="advanced-model-url-input"]'),
     octaveBtn: requireElement<HTMLButtonElement>(root, '[data-testid="octave-invariant-btn"]'),
     romanizationBtn: requireElement<HTMLButtonElement>(root, '[data-testid="romanization-btn"]'),

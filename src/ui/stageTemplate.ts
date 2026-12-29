@@ -142,8 +142,8 @@ function buildHeaderMarkup(): string {
                   <label class="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-xl bg-zinc-900/80 border border-white/10 text-zinc-200">
                     <span class="whitespace-nowrap">Video Scrim</span>
                     <div class="flex items-center gap-2 flex-1 max-w-[165px]">
-                      <input data-testid="scrim-slider" type="range" min="40" max="100" step="2" value="72" class="studio-slider flex-1" />
-                      <span data-testid="scrim-value" class="font-mono tabular-nums text-xs text-zinc-300 w-9 text-right">72%</span>
+                      <input data-testid="scrim-slider" type="range" min="40" max="100" step="2" value="90" class="studio-slider flex-1" />
+                      <span data-testid="scrim-value" class="font-mono tabular-nums text-xs text-zinc-300 w-9 text-right">90%</span>
                     </div>
                   </label>
                 </div>
@@ -168,25 +168,6 @@ function buildHeaderMarkup(): string {
                   <div class="flex items-center justify-between gap-2">
                     <span class="text-zinc-300">Loudspeaker AEC</span>
                     <button type="button" data-testid="speaker-mode-btn" aria-pressed="true" title="Enable echoCancellation when singing over speakers" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-sky-500/25 border-sky-400/60 text-sky-100 transition cursor-pointer">Speaker Mode · On</button>
-                  </div>
-                  <div class="pt-2 border-t border-white/10 space-y-1.5">
-                    <div class="flex items-center justify-between gap-2">
-                      <span class="text-zinc-200 font-medium">Advanced Audio Separation</span>
-                      <button type="button" data-testid="advanced-separation-btn" aria-pressed="false" title="Switch from standard AI (~64 MB) to RoFormer (~166 MB)" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-zinc-900/80 border-white/10 text-zinc-300 hover:border-white/25 transition cursor-pointer">Off</button>
-                    </div>
-                    <p data-testid="advanced-separation-warning" class="px-2.5 py-1.5 rounded-lg border border-amber-400/25 bg-amber-500/10 text-xs text-amber-200/90 leading-snug transition-colors">
-                      Standard AI (~64 MB, cached once). Turn on for RoFormer (~166 MB) — uses significantly more RAM and takes much longer to download &amp; separate.
-                    </p>
-                    <details data-testid="custom-model-details" class="hidden pt-1">
-                      <summary class="text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer select-none">Custom model URL</summary>
-                      <input
-                        data-testid="advanced-model-url-input"
-                        type="url"
-                        placeholder="Optional custom .onnx URL (leave blank for RoFormer)"
-                        aria-label="Custom ONNX model URL"
-                        class="mt-1.5 w-full px-2.5 py-1.5 rounded-lg bg-zinc-950/90 border border-amber-400/40 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-300"
-                      />
-                    </details>
                   </div>
                 </div>
 
@@ -213,19 +194,40 @@ function buildHeaderMarkup(): string {
                       <button type="button" data-testid="lyric-offset-inc" class="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 cursor-pointer">+</button>
                     </div>
                   </div>
+                  <div class="space-y-1">
+                    <label class="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-xl bg-zinc-900/80 border border-white/10 text-zinc-200">
+                      <span class="whitespace-nowrap">Melody Clarity</span>
+                      <div class="flex items-center gap-2 flex-1 max-w-[165px]">
+                        <input data-testid="melody-clarity-slider" type="range" min="0.40" max="0.85" step="0.05" value="0.55" class="studio-slider flex-1" />
+                        <span data-testid="melody-clarity-value" class="font-mono tabular-nums text-xs text-violet-300 w-9 text-right">0.55</span>
+                      </div>
+                    </label>
+                    <p class="px-1 text-xs text-zinc-400 leading-snug">
+                      Lower picks up choruses &amp; raspy vocals; higher keeps only clear solo notes.
+                    </p>
+                  </div>
+
+                  <!-- Collapsible Advanced Section -->
                   <details data-testid="advanced-settings-section" class="pt-1.5 border-t border-white/10">
                     <summary class="text-xs font-bold uppercase tracking-wider text-zinc-400 hover:text-zinc-200 cursor-pointer select-none">Advanced</summary>
-                    <div class="mt-2 space-y-1.5">
-                      <label class="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-xl bg-zinc-900/80 border border-white/10 text-zinc-200">
-                        <span class="whitespace-nowrap">Melody Clarity</span>
-                        <div class="flex items-center gap-2 flex-1 max-w-[165px]">
-                          <input data-testid="melody-clarity-slider" type="range" min="0.40" max="0.85" step="0.05" value="0.55" class="studio-slider flex-1" />
-                          <span data-testid="melody-clarity-value" class="font-mono tabular-nums text-xs text-violet-300 w-9 text-right">0.55</span>
-                        </div>
-                      </label>
-                      <p class="px-1 text-xs text-zinc-400 leading-snug">
-                        Lower picks up choruses &amp; raspy vocals; higher keeps only clear solo notes.
+                    <div class="mt-2 space-y-2">
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="text-zinc-200 font-medium">Advanced Audio Separation</span>
+                        <button type="button" data-testid="advanced-separation-btn" aria-pressed="false" title="Switch from standard AI (~64 MB) to RoFormer (~166 MB)" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-zinc-900/80 border-white/10 text-zinc-300 hover:border-white/25 transition cursor-pointer">Off</button>
+                      </div>
+                      <p data-testid="advanced-separation-warning" class="px-2.5 py-1.5 rounded-lg border border-amber-400/25 bg-amber-500/10 text-xs text-amber-200/90 leading-snug transition-colors">
+                        Standard AI (~64 MB, cached once). Turn on for RoFormer (~166 MB) — uses significantly more RAM and takes much longer to download &amp; separate.
                       </p>
+                      <div data-testid="custom-model-group" class="hidden space-y-1">
+                        <label class="block text-xs text-zinc-400">Custom model URL (optional)</label>
+                        <input
+                          data-testid="advanced-model-url-input"
+                          type="url"
+                          placeholder="Optional custom .onnx URL (leave blank for RoFormer)"
+                          aria-label="Custom ONNX model URL"
+                          class="w-full px-2.5 py-1.5 rounded-lg bg-zinc-950/90 border border-amber-400/40 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-300"
+                        />
+                      </div>
                     </div>
                   </details>
                 </div>
@@ -256,7 +258,7 @@ function buildStageMarkup(): string {
       <div
         data-testid="stage-scrim"
         class="absolute inset-0 pointer-events-none transition-colors duration-200"
-        style="background: radial-gradient(ellipse at 50% 42%, rgba(7,7,11,0.44) 0%, rgba(7,7,11,0.72) 68%, rgba(6,6,10,0.92) 100%); opacity: 0.72;"
+        style="background: radial-gradient(ellipse at 50% 42%, rgba(7,7,11,0.44) 0%, rgba(7,7,11,0.72) 68%, rgba(6,6,10,0.92) 100%); opacity: 0.9;"
       ></div>
 
       <div class="relative z-10 max-w-7xl w-full mx-auto px-3 sm:px-5 py-4 flex-1 flex flex-col justify-between gap-4 min-w-0">
