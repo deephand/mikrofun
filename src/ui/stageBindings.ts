@@ -42,6 +42,7 @@ export interface StageControlActions {
   readonly onReplayTutorial: () => void;
   readonly onMicPromptEnable: () => void;
   readonly onMicPromptDismiss: () => void;
+  readonly onLyricsPromptGenerate: () => void;
   readonly onLyricsPromptChoose: () => void;
   readonly onLyricsPromptKeep: () => void;
   readonly onCaptureSave: () => void;
@@ -173,6 +174,7 @@ export function bindStageControls(refs: StageDomRefs, actions: StageControlActio
   refs.replayTutorialBtn.addEventListener('click', () => actions.onReplayTutorial());
   refs.micPromptEnableBtn.addEventListener('click', () => actions.onMicPromptEnable());
   refs.micPromptDismissBtn.addEventListener('click', () => actions.onMicPromptDismiss());
+  refs.lyricsPromptGenerateBtn.addEventListener('click', () => actions.onLyricsPromptGenerate());
   refs.lyricsPromptChooseBtn.addEventListener('click', () => actions.onLyricsPromptChoose());
   refs.lyricsPromptKeepBtn.addEventListener('click', () => actions.onLyricsPromptKeep());
   refs.captureSaveBtn.addEventListener('click', () => actions.onCaptureSave());

@@ -57,6 +57,17 @@ export interface CaptureStatusViewInput {
     readonly percent: number;
     readonly indeterminate: boolean;
   } | null;
+  /** Optional 2-step lyric generation progress (`Download Model` → `Generate Lyrics`) rendered after `4. Separate`. */
+  readonly lyricGenProgress?: {
+    readonly phase: 'downloading' | 'compiling' | 'transcribing' | 'ready';
+    readonly message: string;
+    readonly percent: number;
+    readonly indeterminate: boolean;
+    readonly loadedBytes?: number;
+    readonly totalBytes?: number;
+    readonly windowIndex?: number;
+    readonly totalWindows?: number;
+  } | null;
 }
 
 /** Optional parallel completion flags for the 5-step Capture/Loading HUD pipeline. */
@@ -74,11 +85,20 @@ export interface PipelineStepItem {
   readonly state: PipelineStepState;
 }
 
+/** State of the 2 conditional lyric-generation steps shown after `4. Separate`. */
+export interface LyricGenHudSteps {
+  readonly downloadState: PipelineStepState;
+  readonly generateState: PipelineStepState;
+  readonly downloadLabel: string;
+  readonly generateLabel: string;
+}
+
 /** Complete stateless view model for `[data-testid="capture-hud"]`. */
 export interface CaptureHudViewModel {
   readonly visible: boolean;
   readonly stageStep: CaptureStageStep;
   readonly steps: readonly PipelineStepItem[];
+  readonly lyricGenSteps: LyricGenHudSteps | null;
   readonly message: string;
   readonly statsText: string;
   readonly progressPercent: number;
@@ -319,6 +339,7 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
       visible: false,
       stageStep,
       steps,
+      lyricGenSteps: null,
       message: '',
       statsText: '',
       progressPercent: 0,
@@ -326,6 +347,72 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
       indicatorTone: 'zinc',
       indicatorPulse: false,
       spinning: false,
+      showStopAndSing: false,
+      canStopAndSing: false,
+    };
+  }
+
+  if (snap.lyricGenProgress) {
+    const gen = snap.lyricGenProgress;
+    const pct = Math.max(0, Math.min(100, Math.round(gen.percent)));
+    const isDownloadingPhase = gen.phase === 'downloading' || gen.phase === 'compiling';
+    const downloadState: PipelineStepState = isDownloadingPhase ? 'active' : 'done';
+    const generateState: PipelineStepState =
+      gen.phase === 'transcribing' ? 'active' : gen.phase === 'ready' ? 'done' : 'pending';
+    const downloadLabel =
+      gen.phase === 'downloading' && !gen.indeterminate && pct > 0
+        ? `Download Model (${pct}%)`
+        : 'Download Model';
+    const generateLabel =
+      gen.phase === 'transcribing' && !gen.indeterminate && pct > 0
+        ? `Generate Lyrics (${pct}%)`
+        : 'Generate Lyrics';
+
+    let genStats = 'Preparing lyric model…';
+    if (gen.phase === 'downloading') {
+      if (gen.totalBytes && gen.totalBytes > 0) {
+        const loadedMb = ((gen.loadedBytes ?? 0) / 1048576).toFixed(0);
+        const totalMb = (gen.totalBytes / 1048576).toFixed(0);
+        genStats = `Downloaded ${loadedMb} / ${totalMb} MB (saved in browser)`;
+      } else {
+        genStats = 'Downloading lyric model (saved in browser)…';
+      }
+    } else if (gen.phase === 'compiling') {
+      genStats = 'Preparing lyric model in browser…';
+    } else if (gen.phase === 'transcribing') {
+      genStats =
+        gen.windowIndex && gen.totalWindows
+          ? `Listening to isolated vocals (section ${gen.windowIndex} of ${gen.totalWindows})…`
+          : 'Listening to isolated vocals…';
+    } else {
+      genStats = 'Timed lyrics ready!';
+    }
+
+    const genSteps: readonly PipelineStepItem[] = [
+      { step: 1, label: '1. AI Model', state: 'done' },
+      { step: 2, label: '2. Lyrics', state: 'done' },
+      { step: 3, label: '3. Capture', state: 'done' },
+      { step: 4, label: '4. Separate', state: 'done' },
+      { step: 5, label: '5. Sync / Live', state: gen.phase === 'ready' ? 'done' : 'pending' },
+    ];
+
+    return {
+      visible: true,
+      stageStep: 4,
+      steps: genSteps,
+      lyricGenSteps: {
+        downloadState,
+        generateState,
+        downloadLabel,
+        generateLabel,
+      },
+      message: gen.message,
+      statsText: genStats,
+      progressPercent: gen.indeterminate ? 100 : Math.max(4, pct),
+      indeterminate: gen.indeterminate,
+      indicatorTone: isDownloadingPhase ? 'amber' : 'emerald',
+      indicatorPulse: gen.phase !== 'ready',
+      spinning: gen.phase !== 'ready',
       showStopAndSing: false,
       canStopAndSing: false,
     };
@@ -341,6 +428,7 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
         lyricsReady: true,
         isRecording: false,
       }),
+      lyricGenSteps: null,
       message: snap.aiSyncProgress.message,
       statsText: 'Step 5 of 5 · Word-by-word lyric alignment',
       progressPercent: snap.aiSyncProgress.indeterminate ? 100 : pct,
@@ -481,6 +569,7 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
     visible: true,
     stageStep,
     steps,
+    lyricGenSteps: null,
     message,
     statsText,
     progressPercent,
@@ -498,6 +587,27 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
   const { capture, isPlaying, isLoadingTrack, hasStartedPlayback, ytStatus, backgroundModel } = input;
 
   if (capture?.active) {
+    if (capture.lyricGenProgress) {
+      const gen = capture.lyricGenProgress;
+      const pct = Math.max(0, Math.min(100, Math.round(gen.percent)));
+      if (gen.phase === 'downloading') {
+        return {
+          label: !gen.indeterminate && pct > 0 ? `Downloading Lyric Model (${pct}%)…` : 'Downloading Lyric Model…',
+          tone: 'amber',
+          pulse: true,
+          spinning: true,
+        };
+      }
+      if (gen.phase === 'compiling') {
+        return { label: 'Preparing Lyric Model…', tone: 'amber', pulse: true, spinning: true };
+      }
+      return {
+        label: !gen.indeterminate && pct > 0 ? `Generating Lyrics (${pct}%)…` : 'Generating Lyrics…',
+        tone: 'emerald',
+        pulse: true,
+        spinning: true,
+      };
+    }
     if (capture.aiSyncProgress) {
       const pct = Math.max(0, Math.min(100, Math.round(capture.aiSyncProgress.percent)));
       return {

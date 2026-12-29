@@ -629,4 +629,86 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     expect(pill.label).toBe('Syncing lyrics (42%)…');
     expect(pill.spinning).toBe(true);
   });
+
+  it('shows 2-step Download Model → Generate Lyrics HUD only during lyric generation and hides Stop & Sing', () => {
+    // 1. Normal song capture hides the 2 lyric generation steps
+    const normalHud = deriveCaptureHudViewModel(
+      makeSnapshot({
+        active: true,
+        status: 'buffering-initial',
+        stageStep: 4,
+        capturedSec: 12,
+        separatedSec: 6,
+      }),
+    );
+    expect(normalHud.lyricGenSteps).toBeNull();
+    expect(normalHud.showStopAndSing).toBe(true);
+
+    // 2. Downloading lyric model: Steps 1-4 done, Download Model active, Generate Lyrics pending
+    const dlSnap = makeSnapshot({
+      active: true,
+      status: 'streaming',
+      stageStep: 4,
+      lyricGenProgress: {
+        phase: 'downloading',
+        percent: 45,
+        indeterminate: false,
+        loadedBytes: 107 * 1048576,
+        totalBytes: 238 * 1048576,
+        message: 'Downloading lyric model…',
+      },
+    });
+    const dlHud = deriveCaptureHudViewModel(dlSnap);
+    expect(dlHud.lyricGenSteps).toEqual({
+      downloadState: 'active',
+      generateState: 'pending',
+      downloadLabel: 'Download Model (45%)',
+      generateLabel: 'Generate Lyrics',
+    });
+    expect(dlHud.showStopAndSing).toBe(false);
+    expect(dlHud.statsText).toBe('Downloaded 107 / 238 MB (saved in browser)');
+    expect(dlHud.steps.slice(0, 4).every((s) => s.state === 'done')).toBe(true);
+    expect(
+      deriveLiveStatusPill({
+        capture: dlSnap,
+        isPlaying: false,
+        isLoadingTrack: false,
+        hasStartedPlayback: false,
+        ytStatus: 'idle',
+      }).label,
+    ).toBe('Downloading Lyric Model (45%)…');
+
+    // 3. Transcribing: Download Model done, Generate Lyrics active with %
+    const trSnap = makeSnapshot({
+      active: true,
+      status: 'streaming',
+      stageStep: 4,
+      lyricGenProgress: {
+        phase: 'transcribing',
+        percent: 60,
+        indeterminate: false,
+        windowIndex: 3,
+        totalWindows: 5,
+        message: 'Generating lyrics from isolated vocals…',
+      },
+    });
+    const trHud = deriveCaptureHudViewModel(trSnap);
+    expect(trHud.lyricGenSteps).toEqual({
+      downloadState: 'done',
+      generateState: 'active',
+      downloadLabel: 'Download Model',
+      generateLabel: 'Generate Lyrics (60%)',
+    });
+    expect(trHud.showStopAndSing).toBe(false);
+    expect(trHud.statsText).toBe('Listening to isolated vocals (section 3 of 5)…');
+    expect(
+      deriveLiveStatusPill({
+        capture: trSnap,
+        isPlaying: false,
+        isLoadingTrack: false,
+        hasStartedPlayback: false,
+        ytStatus: 'idle',
+      }).label,
+    ).toBe('Generating Lyrics (60%)…');
+  });
 });

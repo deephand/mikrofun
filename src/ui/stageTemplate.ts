@@ -477,6 +477,11 @@ function buildStageMarkup(): string {
           <div class="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              data-testid="lyrics-prompt-generate"
+              class="hidden px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-xs font-semibold text-zinc-950 transition cursor-pointer"
+            >Generate Lyrics</button>
+            <button
+              type="button"
               data-testid="lyrics-prompt-choose"
               class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-zinc-950 transition cursor-pointer"
             >Choose Lyrics</button>
@@ -528,6 +533,10 @@ function buildStageMarkup(): string {
             <span data-testid="capture-step-3" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">3. Capture</span>
             <span class="text-zinc-500" aria-hidden="true">›</span>
             <span data-testid="capture-step-4" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">4. Separate</span>
+            <span data-testid="capture-step-gen-sep-1" class="hidden text-zinc-500" aria-hidden="true">›</span>
+            <span data-testid="capture-step-gen-download" data-step-state="pending" class="hidden px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">Download Model</span>
+            <span data-testid="capture-step-gen-sep-2" class="hidden text-zinc-500" aria-hidden="true">›</span>
+            <span data-testid="capture-step-gen-lyrics" data-step-state="pending" class="hidden px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">Generate Lyrics</span>
             <span class="text-zinc-500" aria-hidden="true">›</span>
             <span data-testid="capture-step-5" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">5. Sync / Live</span>
           </div>
@@ -631,6 +640,33 @@ function buildModalsMarkup(): string {
             <span class="text-xs font-semibold text-zinc-400">Or paste lyrics manually</span>
             <div class="h-px flex-1 bg-white/10"></div>
           </div>
+        </div>
+
+        <div
+          data-testid="generate-lyrics-section"
+          class="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-emerald-500/8 border border-emerald-400/25 shrink-0"
+        >
+          <div class="min-w-0 flex-1 space-y-0.5">
+            <div class="text-xs font-semibold text-emerald-100">No lyrics or wrong match?</div>
+            <p data-testid="generate-lyrics-audio-hint" class="text-xs text-zinc-300 leading-snug">
+              One-time ~238 MB download (saved in browser) to listen to the isolated vocals.
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="generate-lyrics-audio-btn"
+            disabled
+            aria-disabled="true"
+            title="Load a song first to generate lyrics from its isolated vocals"
+            class="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-400/50 bg-emerald-500/20 hover:bg-emerald-500/30 text-xs font-semibold text-emerald-100 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-emerald-500/20"
+          >
+            <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+              <line x1="12" y1="19" x2="12" y2="22"></line>
+            </svg>
+            <span>Generate Lyrics from Audio</span>
+          </button>
         </div>
 
         <p class="text-xs text-zinc-300 shrink-0">

@@ -61,6 +61,7 @@ export interface StageDomRefs {
   readonly micPromptDismissBtn: HTMLButtonElement;
   readonly lyricsConfirmPrompt: HTMLElement;
   readonly lyricsConfirmMessageEl: HTMLElement;
+  readonly lyricsPromptGenerateBtn: HTMLButtonElement;
   readonly lyricsPromptChooseBtn: HTMLButtonElement;
   readonly lyricsPromptKeepBtn: HTMLButtonElement;
 
@@ -71,6 +72,10 @@ export interface StageDomRefs {
   readonly captureStepEls: readonly HTMLElement[];
   readonly captureStep2Btn: HTMLButtonElement;
   readonly captureStep2Label: HTMLElement;
+  readonly captureStepGenSep1: HTMLElement;
+  readonly captureStepGenDownload: HTMLElement;
+  readonly captureStepGenSep2: HTMLElement;
+  readonly captureStepGenLyrics: HTMLElement;
   readonly captureProgressFill: HTMLElement;
   readonly captureStatsEl: HTMLElement;
   readonly captureSaveBtn: HTMLButtonElement;
@@ -177,6 +182,7 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     micPromptDismissBtn: requireElement<HTMLButtonElement>(root, '[data-testid="mic-prompt-dismiss"]'),
     lyricsConfirmPrompt: requireElement<HTMLElement>(root, '[data-testid="lyrics-confirm-prompt"]'),
     lyricsConfirmMessageEl: requireElement<HTMLElement>(root, '[data-testid="lyrics-confirm-message"]'),
+    lyricsPromptGenerateBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-prompt-generate"]'),
     lyricsPromptChooseBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-prompt-choose"]'),
     lyricsPromptKeepBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-prompt-keep"]'),
 
@@ -193,6 +199,10 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     ],
     captureStep2Btn,
     captureStep2Label: requireElement<HTMLElement>(root, '[data-testid="capture-step-2-label"]'),
+    captureStepGenSep1: requireElement<HTMLElement>(root, '[data-testid="capture-step-gen-sep-1"]'),
+    captureStepGenDownload: requireElement<HTMLElement>(root, '[data-testid="capture-step-gen-download"]'),
+    captureStepGenSep2: requireElement<HTMLElement>(root, '[data-testid="capture-step-gen-sep-2"]'),
+    captureStepGenLyrics: requireElement<HTMLElement>(root, '[data-testid="capture-step-gen-lyrics"]'),
     captureProgressFill: requireElement<HTMLElement>(root, '[data-testid="capture-progress-fill"]'),
     captureStatsEl: requireElement<HTMLElement>(root, '[data-testid="capture-stats"]'),
     captureSaveBtn: requireElement<HTMLButtonElement>(root, '[data-testid="capture-save-btn"]'),
@@ -280,15 +290,29 @@ export function setMicReadyPromptVisible(refs: StageDomRefs, visible: boolean): 
 const DEFAULT_LYRICS_CONFIRM_MESSAGE =
   'Not sure about these lyrics — pick a match or paste your own?';
 
-/** Show or hide the non-blocking ambiguous-lyrics confirmation banner with optional custom reason. */
+/** Show or hide the non-blocking lyrics confirmation / Smart Fallback generation prompt. */
 export function setLyricsConfirmPromptVisible(
   refs: StageDomRefs,
   visible: boolean,
   message?: string | null,
+  options?: { readonly showGenerateAction?: boolean },
 ): void {
   if (visible) {
     refs.lyricsConfirmMessageEl.textContent =
       message && message.trim() ? message : DEFAULT_LYRICS_CONFIRM_MESSAGE;
+    const showGen = Boolean(options?.showGenerateAction);
+    refs.lyricsPromptGenerateBtn.classList.toggle('hidden', !showGen);
+    if (showGen) {
+      refs.lyricsPromptChooseBtn.textContent = 'Choose / Paste';
+      refs.lyricsPromptChooseBtn.className =
+        'px-3 py-1.5 rounded-lg bg-zinc-800/90 hover:bg-zinc-700 border border-white/15 text-xs font-semibold text-zinc-100 transition cursor-pointer';
+      refs.lyricsPromptKeepBtn.textContent = 'Dismiss';
+    } else {
+      refs.lyricsPromptChooseBtn.textContent = 'Choose Lyrics';
+      refs.lyricsPromptChooseBtn.className =
+        'px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-zinc-950 transition cursor-pointer';
+      refs.lyricsPromptKeepBtn.textContent = 'Keep Current';
+    }
   }
   refs.lyricsConfirmPrompt.classList.toggle('hidden', !visible);
   refs.lyricsConfirmPrompt.classList.toggle('flex', visible);
@@ -438,6 +462,39 @@ export function updateCaptureHud(refs: StageDomRefs, snap: CaptureFlowSnapshot):
       stepEl.className =
         'px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium';
     }
+  }
+
+  const genSteps = vm.lyricGenSteps;
+  const showGenSteps = genSteps !== null;
+  refs.captureStepGenSep1.classList.toggle('hidden', !showGenSteps);
+  refs.captureStepGenSep2.classList.toggle('hidden', !showGenSteps);
+  if (genSteps) {
+    const applyGenPill = (
+      el: HTMLElement,
+      state: 'done' | 'active' | 'pending',
+      label: string,
+      activeTone: 'amber' | 'emerald',
+    ): void => {
+      el.dataset['stepState'] = state;
+      el.textContent = state === 'done' ? `✓ ${label}` : label;
+      if (state === 'done') {
+        el.className =
+          'px-2.5 py-0.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 text-emerald-200 font-semibold';
+      } else if (state === 'active') {
+        el.className =
+          activeTone === 'amber'
+            ? 'px-2.5 py-0.5 rounded-full border border-amber-400/60 bg-amber-500/25 text-amber-100 font-bold'
+            : 'px-2.5 py-0.5 rounded-full border border-emerald-400/65 bg-emerald-500/25 text-emerald-100 font-bold';
+      } else {
+        el.className =
+          'px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium';
+      }
+    };
+    applyGenPill(refs.captureStepGenDownload, genSteps.downloadState, genSteps.downloadLabel, 'amber');
+    applyGenPill(refs.captureStepGenLyrics, genSteps.generateState, genSteps.generateLabel, 'emerald');
+  } else {
+    refs.captureStepGenDownload.classList.add('hidden');
+    refs.captureStepGenLyrics.classList.add('hidden');
   }
 
   refs.captureSaveBtn.classList.toggle('hidden', !vm.showStopAndSing);

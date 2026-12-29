@@ -375,4 +375,218 @@ describe('RollingCaptureController regressions & local audio upload', () => {
 
     await controller.dispose();
   });
+
+  it('Smart Fallback: auto-generates when cached, offers prompt when uncached, and skips when lyrics already exist', async () => {
+    const sampleRate = 44100;
+    const durSec = 2.0;
+    const len = sampleRate * durSec;
+    const pcm = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      pcm[i] = Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 0.25;
+    }
+
+    const decodeSpy = vi.spyOn(audioMod, 'decodeLocalAudioFile').mockResolvedValue({
+      songId: 'local-smartfallback1',
+      fileName: 'Unknown Instrumental.mp3',
+      sampleRate,
+      durationSec: durSec,
+      left: pcm,
+      right: pcm,
+      id3: { title: 'Unknown Song', artist: 'Unknown Artist' },
+    });
+
+    const sepInitSpy = vi
+      .spyOn(audioMod.ChunkSeparator.prototype, 'init')
+      .mockResolvedValue({
+        initialized: true,
+        activeModelId: 'dsp-midside',
+        executionProvider: 'dsp',
+        isPreviewDsp: true,
+        webgpuAvailable: false,
+      });
+    const sepRunSpy = vi
+      .spyOn(audioMod.ChunkSeparator.prototype, 'separate')
+      .mockImplementation(async (chunk) => ({
+        index: chunk.index,
+        startSec: chunk.startSec,
+        durationSec: chunk.durationSec,
+        sampleRate: chunk.sampleRate,
+        modelId: 'dsp-midside',
+        inferenceMs: 5,
+        instrumentalLeft: chunk.left,
+        instrumentalRight: chunk.right,
+        vocalLeft: chunk.left,
+        vocalRight: chunk.right,
+        vocalMono16k: new Float32Array(16000 * durSec).fill(0.1),
+      }));
+
+    // Stub global AudioContext for stitcher.toAudioBuffers in Node/Vitest
+    const originalAudioCtx = (globalThis as { AudioContext?: unknown }).AudioContext;
+    class FakeAudioContext {
+      createBuffer(channels: number, length: number, sr: number) {
+        const ch = Array.from({ length: channels }, () => new Float32Array(length));
+        return {
+          sampleRate: sr,
+          numberOfChannels: channels,
+          length,
+          duration: length / sr,
+          getChannelData: (i: number) => ch[i] ?? new Float32Array(length),
+          copyToChannel: (src: Float32Array, i: number) => {
+            ch[i]?.set(src);
+          },
+        };
+      }
+      async close() {
+        return undefined;
+      }
+    }
+    (globalThis as { AudioContext?: unknown }).AudioContext = FakeAudioContext;
+
+    const emptyLyricsTrack: LyricsTrack = {
+      source: 'none',
+      isSynced: false,
+      hasWordSync: false,
+      offsetMs: 0,
+      plainLyrics: '',
+      lines: [],
+    };
+    const generatedTrack: LyricsTrack = {
+      source: 'user-pasted',
+      isSynced: true,
+      hasWordSync: false,
+      offsetMs: 0,
+      plainLyrics: 'Generated singing line',
+      lines: [{ start: 0.2, end: 1.5, text: 'Generated singing line', words: [] }],
+    };
+
+    const lookupLocalSpy = vi
+      .spyOn(captureLookup, 'resolveLocalAudioMetadataAndLyrics')
+      .mockResolvedValue({
+        metadata: {
+          id: 'local-smartfallback1',
+          title: 'Unknown Song',
+          artist: 'Unknown Artist',
+          durationSec: durSec,
+        },
+        lyrics: emptyLyricsTrack,
+        lyricConfidence: 'none',
+        lyricCandidates: [],
+      });
+    const isCachedSpy = vi.spyOn(lyricsMod, 'isWhisperModelCached');
+    const genSpy = vi.spyOn(lyricsMod, 'generateLyricsFromVocals');
+
+    try {
+      const dummyFile = new File([new Uint8Array([1, 2, 3, 4])], 'Unknown Song.mp3', {
+        type: 'audio/mpeg',
+      });
+
+      // Case A: Uncached lyric model -> finishes immediately without calling generateLyricsFromVocals, sets offerSmartFallbackGenerate: true
+      isCachedSpy.mockResolvedValueOnce(false);
+      const finalizedA: Parameters<
+        ConstructorParameters<typeof RollingCaptureController>[2]['onFinalizeSingleTabKaraoke']
+      >[0][] = [];
+      const ctrlA = new RollingCaptureController(
+        makeMockPlayback(),
+        makeMockCache(vi.fn(async () => null)),
+        {
+          onSnapshot: vi.fn(),
+          onMetadataAndLyrics: vi.fn(),
+          onCachedSongLoaded: vi.fn(),
+          onStartEmbeddedYouTubeForCapture: vi.fn(async () => undefined),
+          getEmbeddedYouTubeDurationSec: () => 0,
+          onFinalizeSingleTabKaraoke: (r) => finalizedA.push(r),
+          onNoteBarsUpdated: vi.fn(),
+          onToast: vi.fn(),
+        },
+      );
+      await ctrlA.startFromLocalAudioFile(dummyFile);
+      expect(genSpy).not.toHaveBeenCalled();
+      expect(finalizedA).toHaveLength(1);
+      expect(finalizedA[0]?.offerSmartFallbackGenerate).toBe(true);
+      await ctrlA.dispose();
+
+      // Case B: Cached lyric model -> auto-runs generateLyricsFromVocals and emits 2-step lyricGenProgress
+      isCachedSpy.mockResolvedValueOnce(true);
+      genSpy.mockImplementationOnce(async ({ onProgress }) => {
+        onProgress?.({
+          phase: 'transcribing',
+          percent: 50,
+          indeterminate: false,
+          windowIndex: 1,
+          totalWindows: 2,
+          message: 'Generating lyrics from isolated vocals…',
+        });
+        return { track: generatedTrack, lrcText: '[00:00.20] Generated singing line' };
+      });
+      const snapsB: CaptureFlowSnapshot[] = [];
+      const finalizedB: Parameters<
+        ConstructorParameters<typeof RollingCaptureController>[2]['onFinalizeSingleTabKaraoke']
+      >[0][] = [];
+      const ctrlB = new RollingCaptureController(
+        makeMockPlayback(),
+        makeMockCache(vi.fn(async () => null)),
+        {
+          onSnapshot: (s) => snapsB.push(s),
+          onMetadataAndLyrics: vi.fn(),
+          onCachedSongLoaded: vi.fn(),
+          onStartEmbeddedYouTubeForCapture: vi.fn(async () => undefined),
+          getEmbeddedYouTubeDurationSec: () => 0,
+          onFinalizeSingleTabKaraoke: (r) => finalizedB.push(r),
+          onNoteBarsUpdated: vi.fn(),
+          onToast: vi.fn(),
+        },
+      );
+      await ctrlB.startFromLocalAudioFile(dummyFile);
+      expect(genSpy).toHaveBeenCalledTimes(1);
+      expect(snapsB.some((s) => s.lyricGenProgress?.phase === 'transcribing')).toBe(true);
+      expect(finalizedB[0]?.generatedLyricsLrc).toBe('[00:00.20] Generated singing line');
+      expect(finalizedB[0]?.offerSmartFallbackGenerate).toBeUndefined();
+      await ctrlB.dispose();
+
+      // Case C: Song already HAS lyrics -> never calls isWhisperModelCached or generateLyricsFromVocals!
+      isCachedSpy.mockClear();
+      genSpy.mockClear();
+      lookupLocalSpy.mockResolvedValueOnce({
+        metadata: {
+          id: 'local-smartfallback1',
+          title: 'Known Song',
+          artist: 'Known Artist',
+          durationSec: durSec,
+        },
+        lyrics: generatedTrack,
+        lyricConfidence: 'high',
+        lyricCandidates: [],
+      });
+      const finalizedC: Parameters<
+        ConstructorParameters<typeof RollingCaptureController>[2]['onFinalizeSingleTabKaraoke']
+      >[0][] = [];
+      const ctrlC = new RollingCaptureController(
+        makeMockPlayback(),
+        makeMockCache(vi.fn(async () => null)),
+        {
+          onSnapshot: vi.fn(),
+          onMetadataAndLyrics: vi.fn(),
+          onCachedSongLoaded: vi.fn(),
+          onStartEmbeddedYouTubeForCapture: vi.fn(async () => undefined),
+          getEmbeddedYouTubeDurationSec: () => 0,
+          onFinalizeSingleTabKaraoke: (r) => finalizedC.push(r),
+          onNoteBarsUpdated: vi.fn(),
+          onToast: vi.fn(),
+        },
+      );
+      await ctrlC.startFromLocalAudioFile(dummyFile);
+      expect(isCachedSpy).not.toHaveBeenCalled();
+      expect(genSpy).not.toHaveBeenCalled();
+      expect(finalizedC[0]?.offerSmartFallbackGenerate).toBeUndefined();
+      await ctrlC.dispose();
+    } finally {
+      decodeSpy.mockRestore();
+      sepInitSpy.mockRestore();
+      sepRunSpy.mockRestore();
+      lookupLocalSpy.mockRestore();
+      isCachedSpy.mockRestore();
+      genSpy.mockRestore();
+      (globalThis as { AudioContext?: unknown }).AudioContext = originalAudioCtx;
+    }
+  });
 });

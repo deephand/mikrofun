@@ -18,14 +18,22 @@ export interface StageModalsCallbacks {
   readonly getDurationSec: () => number;
   readonly onApplyLyrics: (track: LyricsTrack) => void;
   readonly onSelectCandidate: (candidate: LyricMatchCandidate) => void;
+  readonly onGenerateLyricsFromAudio: () => void;
   readonly onPlayCachedSong: (cacheKey: string) => void;
   readonly onDeleteCachedSong: (cacheKey: string) => Promise<void>;
 }
+
+const GENERATE_LYRICS_HINT_UNCACHED =
+  'One-time ~238 MB download (saved in browser) to listen to the isolated vocals.';
+const GENERATE_LYRICS_HINT_CACHED =
+  'Lyric model saved in browser — ready to generate timed lyrics from the vocals.';
 
 /** Manages both the Choose/Paste Lyrics modal and the Saved Songs modal. */
 export class StageModalsController {
   private readonly lyricsBackdrop: HTMLElement;
   private readonly lyricsTextarea: HTMLTextAreaElement;
+  private readonly generateLyricsBtn: HTMLButtonElement;
+  private readonly generateLyricsHintEl: HTMLElement;
   private readonly candidatesSection: HTMLElement;
   private readonly candidatesList: HTMLElement;
   private readonly cacheBackdrop: HTMLElement;
@@ -38,12 +46,44 @@ export class StageModalsController {
     this.callbacks = callbacks;
     this.lyricsBackdrop = requireElement<HTMLElement>(root, '[data-testid="lyrics-modal"]');
     this.lyricsTextarea = requireElement<HTMLTextAreaElement>(root, '[data-testid="lyrics-modal-textarea"]');
+    this.generateLyricsBtn = requireElement<HTMLButtonElement>(
+      root,
+      '[data-testid="generate-lyrics-audio-btn"]',
+    );
+    this.generateLyricsHintEl = requireElement<HTMLElement>(
+      root,
+      '[data-testid="generate-lyrics-audio-hint"]',
+    );
     this.candidatesSection = requireElement<HTMLElement>(root, '[data-testid="lyrics-candidates-section"]');
     this.candidatesList = requireElement<HTMLElement>(root, '[data-testid="lyrics-candidates-list"]');
     this.cacheBackdrop = requireElement<HTMLElement>(root, '[data-testid="cache-modal"]');
     this.cacheList = requireElement<HTMLElement>(root, '[data-testid="cache-modal-list"]');
 
     this.bindEvents(root);
+  }
+
+  public setGenerateLyricsState(state: {
+    readonly hasVocalAudio: boolean;
+    readonly busy: boolean;
+    readonly modelCached: boolean;
+  }): void {
+    this.generateLyricsHintEl.textContent = state.modelCached
+      ? GENERATE_LYRICS_HINT_CACHED
+      : GENERATE_LYRICS_HINT_UNCACHED;
+    const enabled = state.hasVocalAudio && !state.busy;
+    this.generateLyricsBtn.disabled = !enabled;
+    this.generateLyricsBtn.setAttribute('aria-disabled', enabled ? 'false' : 'true');
+    if (state.busy) {
+      this.generateLyricsBtn.title = 'Generating lyrics right now…';
+    } else if (!state.hasVocalAudio) {
+      this.generateLyricsBtn.title = 'Load a song first to generate lyrics from its isolated vocals';
+    } else {
+      this.generateLyricsBtn.title = 'Generate timed lyrics from the isolated vocals';
+    }
+  }
+
+  public setLyricsTextareaValue(text: string): void {
+    this.lyricsTextarea.value = text;
   }
 
   public openLyricsModal(
@@ -254,6 +294,11 @@ export class StageModalsController {
 
     closeLyricsBtn.addEventListener('click', () => this.closeLyricsModal());
     cancelLyricsBtn.addEventListener('click', () => this.closeLyricsModal());
+    this.generateLyricsBtn.addEventListener('click', () => {
+      if (this.generateLyricsBtn.disabled) return;
+      this.closeLyricsModal();
+      this.callbacks.onGenerateLyricsFromAudio();
+    });
     this.lyricsTextarea.addEventListener('input', () => this.autoSizeLyricsTextarea());
     this.lyricsBackdrop.addEventListener('click', (e) => {
       if (e.target === this.lyricsBackdrop) this.closeLyricsModal();

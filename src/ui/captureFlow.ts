@@ -41,9 +41,12 @@ import {
   cleanAudioFilename,
   detectLyricsDrift,
   findFirstVocalOnsetSec,
+  generateLyricsFromVocals,
+  isWhisperModelCached,
   shouldApplyAutoDriftShift,
   trimTrailingWordTailsToVocalActivity,
   type CtcAlignProgress,
+  type LyricGenerationProgress,
 } from '../lyrics';
 import { DEFAULT_OFFLINE_CLARITY_MIN, extractMelodyFromVocalStem } from '../pitch';
 import type {
@@ -172,6 +175,7 @@ export interface CaptureFlowSnapshot {
     readonly percent: number;
     readonly indeterminate: boolean;
   } | null;
+  readonly lyricGenProgress?: LyricGenerationProgress | null;
 }
 
 /** Stitched stems, synced lyrics, pitch bars, and OPFS record ready for instant karaoke playback. */
@@ -185,6 +189,10 @@ export interface FinalizedSingleTabKaraoke {
   readonly savedEntry: CachedSongEntry | null;
   readonly driftOffsetMs: number;
   readonly autoSyncedPlainLyrics: boolean;
+  /** Generated `.lrc` text when Smart Fallback auto-generated lyrics from isolated vocals. */
+  readonly generatedLyricsLrc?: string;
+  /** True when no lyrics matched and the lyric model wasn't cached yet (show non-blocking prompt). */
+  readonly offerSmartFallbackGenerate?: boolean;
 }
 
 /** Create a clean idle snapshot for initial UI controller state. */
@@ -264,6 +272,7 @@ export class RollingCaptureController {
   private advancedSeparationEnabled = false;
   private aiPrecisionSyncEnabled = false;
   private step5AiSyncAbort: AbortController | null = null;
+  private stepGenAbort: AbortController | null = null;
   private melodyClarityMin = DEFAULT_OFFLINE_CLARITY_MIN;
   private pendingPlainLyrics: string | null = null;
   private manualLyricsOverride: LyricsTrack | null = null;
@@ -866,6 +875,84 @@ export class RollingCaptureController {
         }
       }
 
+      let generatedLyricsLrc: string | undefined = undefined;
+      let offerSmartFallbackGenerate = false;
+      const hasLyricsLines = Boolean(syncedLyrics && syncedLyrics.lines.length > 0);
+
+      if (!hasLyricsLines && vocalMono16k.length > 0) {
+        const modelCached = await isWhisperModelCached().catch(() => false);
+        if (modelCached) {
+          const mySession = this.sessionSeq;
+          const abort = new AbortController();
+          this.stepGenAbort = abort;
+          const emitGen = (progress: LyricGenerationProgress): void => {
+            if (mySession !== this.sessionSeq || abort.signal.aborted) return;
+            this.callbacks.onSnapshot({
+              active: true,
+              status: 'streaming',
+              stageStep: 4,
+              modelReady: true,
+              lyricsReady: true,
+              isRecording: false,
+              message: progress.message,
+              capturedSec: this.lastCapturedSec,
+              separatedSec: this.separatedDurationSec,
+              bufferAheadSec: this.separatedDurationSec,
+              targetInitialBufferSec: INITIAL_BUFFER_SEC,
+              totalDurationSec: durationSec,
+              pendingChunks: 0,
+              modelId: this.activeModelId,
+              isPreviewDsp: this.isPreviewDsp,
+              advancedSeparation: this.advancedSeparationEnabled,
+              ...(this.isLocalFileSession ? { isLocalFile: true } : {}),
+              lyricGenProgress: progress,
+            });
+          };
+          emitGen({
+            phase: 'transcribing',
+            percent: 4,
+            indeterminate: true,
+            message: 'Generating lyrics from isolated vocals…',
+          });
+          try {
+            const generated = await generateLyricsFromVocals({
+              vocalMono16k,
+              sampleRate: 16000,
+              durationSec,
+              signal: abort.signal,
+              onProgress: emitGen,
+            });
+            if (mySession !== this.sessionSeq || abort.signal.aborted) {
+              return;
+            }
+            if (generated.track.lines.length > 0) {
+              syncedLyrics = generated.track;
+              generatedLyricsLrc = generated.lrcText;
+              this.activeLyrics = syncedLyrics;
+            } else {
+              offerSmartFallbackGenerate = true;
+            }
+          } catch (err) {
+            const isAbort =
+              abort.signal.aborted ||
+              mySession !== this.sessionSeq ||
+              (err instanceof DOMException && err.name === 'AbortError') ||
+              (err instanceof Error && err.name === 'AbortError');
+            if (isAbort) {
+              return;
+            }
+            // Non-fatal: still let user sing immediately and offer manual retry
+            offerSmartFallbackGenerate = true;
+          } finally {
+            if (this.stepGenAbort === abort) {
+              this.stepGenAbort = null;
+            }
+          }
+        } else {
+          offerSmartFallbackGenerate = true;
+        }
+      }
+
       if (
         syncedLyrics &&
         syncedLyrics.isSynced &&
@@ -914,6 +1001,8 @@ export class RollingCaptureController {
           savedEntry,
           driftOffsetMs,
           autoSyncedPlainLyrics,
+          ...(generatedLyricsLrc ? { generatedLyricsLrc } : {}),
+          ...(offerSmartFallbackGenerate ? { offerSmartFallbackGenerate: true } : {}),
         });
       } finally {
         await decodeCtx.close().catch(() => undefined);
@@ -932,6 +1021,7 @@ export class RollingCaptureController {
       this.isFinalizing ||
       this.tabCapture !== null ||
       this.step5AiSyncAbort !== null ||
+      this.stepGenAbort !== null ||
       this.lastEmittedStatus !== 'idle';
     if (!hadActive) return;
 
@@ -939,6 +1029,10 @@ export class RollingCaptureController {
     if (this.step5AiSyncAbort) {
       this.step5AiSyncAbort.abort();
       this.step5AiSyncAbort = null;
+    }
+    if (this.stepGenAbort) {
+      this.stepGenAbort.abort();
+      this.stepGenAbort = null;
     }
     this.isRecordingSingleTab = false;
     this.isLocalFileSession = false;
@@ -985,6 +1079,10 @@ export class RollingCaptureController {
     if (this.step5AiSyncAbort) {
       this.step5AiSyncAbort.abort();
       this.step5AiSyncAbort = null;
+    }
+    if (this.stepGenAbort) {
+      this.stepGenAbort.abort();
+      this.stepGenAbort = null;
     }
     this.isRecordingSingleTab = false;
     this.isLocalFileSession = false;
