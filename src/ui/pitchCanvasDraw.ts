@@ -316,6 +316,16 @@ export function drawStardustSparks(
   }
 }
 
+/**
+ * Pure continuity gate preventing zero-dx vertical pills (frozen timestamps) and
+ * jarring vertical slashes (single-frame octave/noise spikes > 6 semitones).
+ */
+export function shouldConnectTrailPoints(prev: TrailPoint, curr: TrailPoint): boolean {
+  const dt = curr.timeSec - prev.timeSec;
+  if (dt <= 0.004 || dt > 0.14 + 1e-6) return false;
+  return Math.abs(curr.displayMidi - prev.displayMidi) <= 6;
+}
+
 /** 5. Render smooth quadratic-curve tapered comet voice trail + luminous double-halo head dot. */
 export function drawSingerTrail(
   ctx: CanvasRenderingContext2D,
@@ -332,7 +342,7 @@ export function drawSingerTrail(
   for (let i = 1; i < trail.length; i++) {
     const prev = trail[i - 1];
     const curr = trail[i];
-    if (!prev || !curr || curr.timeSec - prev.timeSec > 0.14) continue;
+    if (!prev || !curr || !shouldConnectTrailPoints(prev, curr)) continue;
 
     const ageRatio = (vp.songTimeSec - curr.timeSec) / trailMaxAgeSec;
     const life = Math.max(0, Math.min(1, 1 - ageRatio));
@@ -346,34 +356,34 @@ export function drawSingerTrail(
     const next = trail[i + 1];
     let endX = x1;
     let endY = y1;
-    if (next && next.timeSec - curr.timeSec <= 0.14) {
+    if (next && shouldConnectTrailPoints(curr, next)) {
       const x2 = vp.playheadX + (next.timeSec - vp.songTimeSec) * vp.pxPerSec;
       const y2 = midiToCanvasY(next.displayMidi, vp.centerMidi, vp.height, vp.verticalSpanSemitones);
       endX = (x1 + x2) * 0.5;
       endY = (y1 + y2) * 0.5;
     }
 
-    const startX = i > 1 && trail[i - 2] && prev.timeSec - (trail[i - 2]?.timeSec ?? 0) <= 0.14
-      ? (x0 + x1) * 0.5
-      : x0;
-    const startY = i > 1 && trail[i - 2] && prev.timeSec - (trail[i - 2]?.timeSec ?? 0) <= 0.14
-      ? (y0 + y1) * 0.5
-      : y0;
+    const prevPrev = i > 1 ? trail[i - 2] : undefined;
+    const hasPrevPrev = Boolean(prevPrev && shouldConnectTrailPoints(prevPrev, prev));
+    const startX = hasPrevPrev ? (x0 + x1) * 0.5 : x0;
+    const startY = hasPrevPrev ? (y0 + y1) * 0.5 : y0;
 
-    const color = gradeHexColor(curr.grade);
-    const widthCore = 0.6 + Math.pow(life, 1.35) * 3.8;
+    const isInactive = curr.grade === 'inactive';
+    const color = isInactive ? '#cbd5e1' : gradeHexColor(curr.grade);
+    const alphaScale = isInactive ? 0.55 : 1.0;
+    const widthCore = 0.5 + Math.pow(life, 1.35) * 2.6;
 
     // Soft outer comet bloom
-    ctx.globalAlpha = life * life * 0.28;
+    ctx.globalAlpha = life * life * 0.24 * alphaScale;
     ctx.strokeStyle = color;
-    ctx.lineWidth = widthCore * 2.3;
+    ctx.lineWidth = widthCore * 2.0;
     ctx.beginPath();
     ctx.moveTo(startX, startY);
     ctx.quadraticCurveTo(x1, y1, endX, endY);
     ctx.stroke();
 
     // Crisp luminous inner comet filament
-    ctx.globalAlpha = Math.pow(life, 1.15) * 0.94;
+    ctx.globalAlpha = Math.pow(life, 1.15) * 0.92 * alphaScale;
     ctx.strokeStyle = color;
     ctx.lineWidth = widthCore;
     ctx.beginPath();
@@ -387,32 +397,33 @@ export function drawSingerTrail(
   const latest = trail[trail.length - 1];
   if (latest && Math.abs(vp.songTimeSec - latest.timeSec) <= 0.18) {
     const cy = midiToCanvasY(latest.displayMidi, vp.centerMidi, vp.height, vp.verticalSpanSemitones);
-    const color = gradeHexColor(latest.grade);
+    const isInactive = latest.grade === 'inactive';
+    const color = isInactive ? '#cbd5e1' : gradeHexColor(latest.grade);
 
     // Outer ambient halo
-    const outerHalo = ctx.createRadialGradient(vp.playheadX, cy, 2, vp.playheadX, cy, 20);
-    outerHalo.addColorStop(0, color);
-    outerHalo.addColorStop(0.45, color + '55');
+    const outerHalo = ctx.createRadialGradient(vp.playheadX, cy, 2, vp.playheadX, cy, isInactive ? 14 : 18);
+    outerHalo.addColorStop(0, isInactive ? 'rgba(203, 213, 225, 0.55)' : color);
+    outerHalo.addColorStop(0.45, isInactive ? 'rgba(203, 213, 225, 0.20)' : color + '55');
     outerHalo.addColorStop(1, 'rgba(0, 0, 0, 0)');
     ctx.fillStyle = outerHalo;
     ctx.beginPath();
-    ctx.arc(vp.playheadX, cy, 20, 0, Math.PI * 2);
+    ctx.arc(vp.playheadX, cy, isInactive ? 14 : 18, 0, Math.PI * 2);
     ctx.fill();
 
     // Inner concentrated halo
-    const innerHalo = ctx.createRadialGradient(vp.playheadX, cy, 1, vp.playheadX, cy, 9);
-    innerHalo.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
+    const innerHalo = ctx.createRadialGradient(vp.playheadX, cy, 1, vp.playheadX, cy, 8);
+    innerHalo.addColorStop(0, 'rgba(255, 255, 255, 0.92)');
     innerHalo.addColorStop(0.55, color);
     innerHalo.addColorStop(1, 'rgba(0, 0, 0, 0)');
     ctx.fillStyle = innerHalo;
     ctx.beginPath();
-    ctx.arc(vp.playheadX, cy, 9, 0, Math.PI * 2);
+    ctx.arc(vp.playheadX, cy, 8, 0, Math.PI * 2);
     ctx.fill();
 
     // Crisp bright white star core
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
-    ctx.arc(vp.playheadX, cy, 4.1, 0, Math.PI * 2);
+    ctx.arc(vp.playheadX, cy, isInactive ? 3.2 : 3.9, 0, Math.PI * 2);
     ctx.fill();
   }
 }

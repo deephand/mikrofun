@@ -898,6 +898,7 @@ export class KaraokeAppController {
   }
 
   private handleSingerSample(sample: MicPitchSample): void {
+    if (!this.playback.getIsPlaying()) return;
     const result = this.scoring.evaluateSample(sample);
     this.pitchCanvas.recordSingerFrame(sample, result);
     updateScoreHud(this.refs, this.scoring.getState());

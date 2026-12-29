@@ -149,8 +149,17 @@ export class PitchStageCanvas {
     }
 
     if (displayMidi !== null) {
-      this.trail.push({ timeSec: sample.songTimeSec, displayMidi, grade: result.grade });
-      if (this.trail.length > 240) this.trail.splice(0, this.trail.length - 240);
+      const point: TrailPoint = { timeSec: sample.songTimeSec, displayMidi, grade: result.grade };
+      const last = this.trail[this.trail.length - 1];
+      if (last && sample.songTimeSec < last.timeSec - 0.05) {
+        this.trail.length = 0;
+        this.trail.push(point);
+      } else if (last && sample.songTimeSec <= last.timeSec + 0.004) {
+        this.trail[this.trail.length - 1] = point;
+      } else {
+        this.trail.push(point);
+        if (this.trail.length > 240) this.trail.splice(0, this.trail.length - 240);
+      }
 
       if (result.grade === 'perfect' || result.grade === 'good') {
         this.maybeSpawnStardust(now, displayMidi, result.grade);

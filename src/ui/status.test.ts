@@ -13,6 +13,7 @@ import {
   computeWordFillPercent,
   resolveLyricsWindowState,
 } from './lyricsOverlay';
+import { shouldConnectTrailPoints } from './pitchCanvasDraw';
 import { buildStageScrimBackground } from './stageTemplate';
 import {
   buildPipelineSteps,
@@ -504,5 +505,23 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     expect(buildStageScrimBackground(-0.2)).toBe(
       'radial-gradient(ellipse at 50% 42%, rgba(7,7,11,0.000) 0%, rgba(7,7,11,0.350) 68%, rgba(6,6,10,0.650) 100%)',
     );
+  });
+
+  it('prevents vertical pill/slash trail artifacts via shouldConnectTrailPoints', () => {
+    const base = { timeSec: 10.0, displayMidi: 60, grade: 'perfect' as const };
+    // Smooth singing frame (16 ms later, +0.4 semitone) -> connect
+    expect(shouldConnectTrailPoints(base, { timeSec: 10.016, displayMidi: 60.4, grade: 'perfect' })).toBe(true);
+    // Boundary: 6-semitone leap within 0.14 s -> connect
+    expect(shouldConnectTrailPoints(base, { timeSec: 10.14, displayMidi: 66, grade: 'good' })).toBe(true);
+    // Frozen / duplicate timestamp (dt === 0 or dt <= 0.004) -> reject (prevents vertical pill!)
+    expect(shouldConnectTrailPoints(base, { timeSec: 10.0, displayMidi: 62, grade: 'inactive' })).toBe(false);
+    expect(shouldConnectTrailPoints(base, { timeSec: 10.003, displayMidi: 61, grade: 'perfect' })).toBe(false);
+    // Backward / negative dt -> reject
+    expect(shouldConnectTrailPoints(base, { timeSec: 9.95, displayMidi: 60, grade: 'perfect' })).toBe(false);
+    // Gap > 0.14 s -> reject
+    expect(shouldConnectTrailPoints(base, { timeSec: 10.2, displayMidi: 60, grade: 'perfect' })).toBe(false);
+    // Sudden octave / noise pitch spike (> 6 semitones) -> reject (prevents vertical slash!)
+    expect(shouldConnectTrailPoints(base, { timeSec: 10.02, displayMidi: 67.2, grade: 'miss' })).toBe(false);
+    expect(shouldConnectTrailPoints(base, { timeSec: 10.02, displayMidi: 52.0, grade: 'inactive' })).toBe(false);
   });
 });
