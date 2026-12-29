@@ -64,7 +64,7 @@ describe('Model loading progress display (downloading, compiling, ready)', () =>
     expect(hud.spinning).toBe(true);
     expect(hud.progressPercent).toBe(38);
     expect(hud.indeterminate).toBe(false);
-    expect(hud.modelBadgeText).toBe('MDX AI · Loading');
+    expect(hud.modelBadgeText).toBe('AI · Loading');
     expect(hud.modelBadgeTone).toBe('amber');
     expect(hud.steps[0]?.label).toBe('1. AI Model');
     expect(hud.steps[0]?.state).toBe('active');
@@ -79,7 +79,7 @@ describe('Model loading progress display (downloading, compiling, ready)', () =>
         isPreviewDsp: false,
       }),
     );
-    expect(roformerHud.modelBadgeText).toBe('RoFormer AI');
+    expect(roformerHud.modelBadgeText).toBe('RoFormer');
     expect(roformerHud.modelBadgeTone).toBe('emerald');
   });
 
@@ -164,7 +164,7 @@ describe('5-step pipeline order (1. AI Model -> 2. Lyrics -> 3. Capture -> 4. Se
     );
     expect(recordingHud.stageStep).toBe(4);
     expect(recordingHud.spinning).toBe(true);
-    expect(recordingHud.modelBadgeText).toBe('Fast Mode');
+    expect(recordingHud.modelBadgeText).toBe('Fast');
     expect(recordingHud.statsText).toBe('Recorded 2:01 / 4:25 · Separated 112.5s');
     expect(recordingHud.steps.map((s) => `${s.label}:${s.state}`)).toEqual([
       '1. AI Model:done',

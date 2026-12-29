@@ -98,10 +98,10 @@ export class StageModalsController {
                       : 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
                 }">${
                   entry.modelId === 'dsp-midside'
-                    ? 'Fast Mode'
+                    ? 'Fast'
                     : entry.modelId === 'roformer-webgpu'
-                      ? 'RoFormer AI'
-                      : 'MDX AI'
+                      ? 'Advanced'
+                      : 'AI'
                 }</span>
                 ${entry.hasPitchBars ? '<span class="text-xs text-sky-300">Melody</span>' : ''}
                 ${entry.hasLyrics ? '<span class="text-xs text-violet-300">Lyrics</span>' : ''}

@@ -172,10 +172,10 @@ function buildHeaderMarkup(): string {
                   <div class="pt-2 border-t border-white/10 space-y-1.5">
                     <div class="flex items-center justify-between gap-2">
                       <span class="text-zinc-200 font-medium">Advanced Audio Separation</span>
-                      <button type="button" data-testid="advanced-separation-btn" aria-pressed="false" title="Switch from default MDX AI (~64 MB) to RoFormer AI (~166 MB)" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-zinc-900/80 border-white/10 text-zinc-300 hover:border-white/25 transition cursor-pointer">Off · MDX AI</button>
+                      <button type="button" data-testid="advanced-separation-btn" aria-pressed="false" title="Switch from standard AI (~64 MB) to RoFormer (~166 MB)" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-zinc-900/80 border-white/10 text-zinc-300 hover:border-white/25 transition cursor-pointer">Off</button>
                     </div>
                     <p data-testid="advanced-separation-warning" class="px-2.5 py-1.5 rounded-lg border border-amber-400/25 bg-amber-500/10 text-xs text-amber-200/90 leading-snug transition-colors">
-                      Default: MDX AI (~64 MB, cached once). Turn on for RoFormer (~166 MB) — uses significantly more RAM and takes much longer to download &amp; separate.
+                      Standard AI (~64 MB, cached once). Turn on for RoFormer (~166 MB) — uses significantly more RAM and takes much longer to download &amp; separate.
                     </p>
                     <details data-testid="custom-model-details" class="hidden pt-1">
                       <summary class="text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer select-none">Custom model URL</summary>
@@ -273,7 +273,7 @@ function buildStageMarkup(): string {
                 <span data-testid="track-lyrics-pill-label" class="group-hover:hidden">Lyrics</span>
                 <span class="hidden group-hover:inline">Provide Lyrics</span>
               </button>
-              <span data-testid="track-meta-note" class="text-xs text-zinc-400 truncate">Local browser vocal removal</span>
+              <span data-testid="track-meta-note" class="hidden text-xs text-zinc-400 truncate"></span>
             </div>
             <h1 data-testid="track-title" class="mt-1 text-base sm:text-lg font-bold text-white leading-tight truncate">
               Ready to Sing

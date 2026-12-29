@@ -445,11 +445,11 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
 
   const provider = snap.modelProgress?.executionProvider;
   const isRoformer = snap.modelId === 'roformer-webgpu' || Boolean(snap.advancedSeparation);
-  const aiName = isRoformer ? 'RoFormer AI' : 'MDX AI';
+  const aiName = isRoformer ? 'RoFormer' : 'AI';
   let modelBadgeText: string;
   let modelBadgeTone: 'amber' | 'emerald' | 'sky';
   if (snap.isPreviewDsp || provider === 'dsp') {
-    modelBadgeText = 'Fast Mode';
+    modelBadgeText = 'Fast';
     modelBadgeTone = 'amber';
   } else if (snap.status === 'loading-model') {
     modelBadgeText = `${aiName} · Loading`;

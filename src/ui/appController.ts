@@ -192,11 +192,7 @@ export class KaraokeAppController {
           buffers,
           lyrics,
           bars,
-          modelId === 'dsp-midside'
-            ? 'Saved · Fast Mode'
-            : modelId === 'roformer-webgpu'
-              ? 'Saved · RoFormer AI'
-              : 'Saved · MDX AI',
+          modelId === 'roformer-webgpu' ? 'Saved · Advanced' : 'Saved',
           modelId,
         ),
       onStartEmbeddedYouTubeForCapture: async (videoId, startSec) => {
@@ -253,11 +249,7 @@ export class KaraokeAppController {
   }
 
   private async startFinalizedSingleTabKaraoke(result: FinalizedSingleTabKaraoke): Promise<void> {
-    const sourceBadge = result.isPreviewDsp
-      ? 'Saved · Fast Mode'
-      : result.modelId === 'roformer-webgpu'
-        ? 'Saved · RoFormer AI'
-        : 'Saved · MDX AI';
+    const sourceBadge = result.modelId === 'roformer-webgpu' ? 'Saved · Advanced' : 'Saved';
 
     if (result.autoSyncedPlainLyrics) {
       this.pendingPlainLyrics = null;
@@ -342,7 +334,7 @@ export class KaraokeAppController {
     this.refs.trackArtistEl.textContent = metadata.artist;
     this.refs.trackSourceBadge.textContent = sourceLabel;
     this.refs.trackSourceBadge.classList.remove('hidden');
-    this.activeTrackIsFastMode = sourceLabel.includes('Fast Mode');
+    this.activeTrackIsFastMode = modelId === 'dsp-midside';
     this.setAmbientThumbnail(metadata.thumbnailUrl);
 
     // Gently prompt user to enable mic once a song is ready (never fire surprise getUserMedia!)
@@ -420,7 +412,9 @@ export class KaraokeAppController {
     this.lyricsOverlay.setHasActiveSong(true);
     this.refs.trackTitleEl.textContent = metadata.title;
     this.refs.trackArtistEl.textContent = metadata.artist;
-    this.refs.trackMetaNote.textContent = note ?? '';
+    const trimmedNote = note?.trim() ?? '';
+    this.refs.trackMetaNote.textContent = trimmedNote;
+    this.refs.trackMetaNote.classList.toggle('hidden', trimmedNote.length === 0);
     this.refs.jumpVocalsBtn.classList.add('hidden');
     this.refs.vocalEntryMarker.classList.add('hidden');
     this.setAmbientThumbnail(metadata.thumbnailUrl);
@@ -816,15 +810,15 @@ export class KaraokeAppController {
         this.advancedSeparation = !this.advancedSeparation;
         setTogglePillState(this.refs.advancedSeparationBtn, this.advancedSeparation, 'amber');
         this.refs.advancedSeparationBtn.textContent = this.advancedSeparation
-          ? 'On · RoFormer AI'
-          : 'Off · MDX AI';
+          ? 'On · RoFormer'
+          : 'Off';
         this.refs.customModelDetails.classList.toggle('hidden', !this.advancedSeparation);
         if (!this.advancedSeparation) {
           this.refs.customModelDetails.open = false;
         }
         this.refs.advancedSeparationWarning.textContent = this.advancedSeparation
           ? 'Warning: RoFormer (~166 MB) uses significantly more RAM and takes much longer to download & separate.'
-          : 'Default: MDX AI (~64 MB, cached once). Turn on for RoFormer (~166 MB) — uses significantly more RAM and takes much longer to download & separate.';
+          : 'Standard AI (~64 MB, cached once). Turn on for RoFormer (~166 MB) — uses significantly more RAM and takes much longer to download & separate.';
         this.refs.advancedSeparationWarning.className = this.advancedSeparation
           ? 'px-2.5 py-1.5 rounded-lg border border-amber-400/60 bg-amber-500/20 text-xs font-medium text-amber-100 leading-snug transition-colors'
           : 'px-2.5 py-1.5 rounded-lg border border-amber-400/25 bg-amber-500/10 text-xs text-amber-200/90 leading-snug transition-colors';

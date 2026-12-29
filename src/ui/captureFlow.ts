@@ -568,7 +568,7 @@ export class RollingCaptureController {
     this.isPreviewDsp = false;
     this.modelReady = false;
 
-    const modelLabel = requestedModelId === 'roformer-webgpu' ? 'RoFormer AI' : 'MDX AI';
+    const modelLabel = requestedModelId === 'roformer-webgpu' ? 'RoFormer' : 'AI';
     const initialProgress: ModelLoadProgress = {
       phase: 'downloading',
       loadedBytes: 0,
