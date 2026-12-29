@@ -56,6 +56,7 @@ export interface StageDomRefs {
   readonly micPromptEnableBtn: HTMLButtonElement;
   readonly micPromptDismissBtn: HTMLButtonElement;
   readonly lyricsConfirmPrompt: HTMLElement;
+  readonly lyricsConfirmMessageEl: HTMLElement;
   readonly lyricsPromptChooseBtn: HTMLButtonElement;
   readonly lyricsPromptKeepBtn: HTMLButtonElement;
 
@@ -160,6 +161,7 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     micPromptEnableBtn: requireElement<HTMLButtonElement>(root, '[data-testid="mic-prompt-enable"]'),
     micPromptDismissBtn: requireElement<HTMLButtonElement>(root, '[data-testid="mic-prompt-dismiss"]'),
     lyricsConfirmPrompt: requireElement<HTMLElement>(root, '[data-testid="lyrics-confirm-prompt"]'),
+    lyricsConfirmMessageEl: requireElement<HTMLElement>(root, '[data-testid="lyrics-confirm-message"]'),
     lyricsPromptChooseBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-prompt-choose"]'),
     lyricsPromptKeepBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-prompt-keep"]'),
 
@@ -253,8 +255,19 @@ export function setMicReadyPromptVisible(refs: StageDomRefs, visible: boolean): 
   refs.micReadyPrompt.classList.toggle('flex', visible);
 }
 
-/** Show or hide the non-blocking ambiguous-lyrics confirmation banner. */
-export function setLyricsConfirmPromptVisible(refs: StageDomRefs, visible: boolean): void {
+const DEFAULT_LYRICS_CONFIRM_MESSAGE =
+  'Not sure about these lyrics — pick a match or paste your own?';
+
+/** Show or hide the non-blocking ambiguous-lyrics confirmation banner with optional custom reason. */
+export function setLyricsConfirmPromptVisible(
+  refs: StageDomRefs,
+  visible: boolean,
+  message?: string | null,
+): void {
+  if (visible) {
+    refs.lyricsConfirmMessageEl.textContent =
+      message && message.trim() ? message : DEFAULT_LYRICS_CONFIRM_MESSAGE;
+  }
   refs.lyricsConfirmPrompt.classList.toggle('hidden', !visible);
   refs.lyricsConfirmPrompt.classList.toggle('flex', visible);
 }

@@ -46,6 +46,7 @@ export interface ResolvedMetadataAndLyrics {
 export async function resolveYouTubeMetadataAndLyrics(
   ref: YouTubeVideoRef,
   fallbackDurationSec = 210,
+  knownDurationSec?: number,
 ): Promise<ResolvedMetadataAndLyrics> {
   const oembed = await fetchYouTubeOEmbed(ref.videoId);
 
@@ -62,6 +63,7 @@ export async function resolveYouTubeMetadataAndLyrics(
     youtubeTitle: oembed?.title,
     youtubeChannel: oembed?.authorName,
     youtubeVideoId: ref.videoId,
+    ...(knownDurationSec && knownDurationSec > 0 ? { durationSec: knownDurationSec } : {}),
   });
 
   const sampleText = lyricsLookup.track.lines.map((l) => l.text).join(' ') || title;

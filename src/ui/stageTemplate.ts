@@ -397,7 +397,7 @@ function buildStageMarkup(): string {
         >
           <div class="flex items-center gap-2.5 min-w-0">
             <span class="w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0"></span>
-            <span class="text-xs sm:text-sm font-semibold text-amber-100">Not sure about these lyrics — pick a match or paste your own?</span>
+            <span data-testid="lyrics-confirm-message" class="text-xs sm:text-sm font-semibold text-amber-100">Not sure about these lyrics — pick a match or paste your own?</span>
           </div>
           <div class="flex items-center gap-2 shrink-0">
             <button

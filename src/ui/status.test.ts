@@ -7,7 +7,15 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import type { FrameScoreResult, LyricLine, LyricWord, ModelLoadProgress, SessionScoreState } from '../types/karaoke';
+import type {
+  FrameScoreResult,
+  LyricLine,
+  LyricsTrack,
+  LyricWord,
+  ModelLoadProgress,
+  SessionScoreState,
+} from '../types/karaoke';
+import { repairOvershiftedLyricsTrack } from './appController';
 import {
   classifyLineVisualState,
   computeWordFillPercent,
@@ -539,5 +547,35 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     expect(
       shouldConnectTrailPoints(base, { timeSec: 10.02, displayMidi: 52.0, grade: 'inactive', createdAtMs: 1020 }),
     ).toBe(false);
+  });
+
+  it('auto-repairs already-saved lyrics overshifted past track duration while keeping valid shifts intact', () => {
+    // Stale Adana Merkez saved track: +15992 ms offset pushed last line to 124.68 s on a 110.52 s track
+    const overshifted: LyricsTrack = {
+      source: 'lrclib',
+      isSynced: true,
+      hasWordSync: false,
+      offsetMs: 15992,
+      plainLyrics: '(Mesele çakal olmakta değil, yeğen)\nAdana merkez',
+      lines: [
+        { start: 16.732, end: 20.0, text: '(Mesele çakal olmakta değil, yeğen)', words: [] },
+        { start: 120.0, end: 124.682, text: 'Adana merkez', words: [] },
+      ],
+    };
+    const repaired = repairOvershiftedLyricsTrack(overshifted, 110.521);
+    expect(repaired.offsetMs).toBe(0);
+    expect(repaired.lines[0]?.start).toBeCloseTo(0.74, 2);
+    expect(repaired.lines[1]?.end).toBeCloseTo(108.69, 2);
+
+    // Legitimate +15 s MV intro shift that fits inside a 225 s video stays untouched
+    const validMv: LyricsTrack = {
+      ...overshifted,
+      offsetMs: 15000,
+      lines: [
+        { start: 20.0, end: 25.0, text: 'Line 1', words: [] },
+        { start: 215.0, end: 222.0, text: 'Line 2', words: [] },
+      ],
+    };
+    expect(repairOvershiftedLyricsTrack(validMv, 225)).toBe(validMv);
   });
 });

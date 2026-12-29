@@ -77,6 +77,10 @@ export class StageModalsController {
     this.lyricsBackdrop.classList.remove('flex');
   }
 
+  public isLyricsModalOpen(): boolean {
+    return !this.lyricsBackdrop.classList.contains('hidden');
+  }
+
   public renderLyricsCandidates(
     candidates: readonly LyricMatchCandidate[],
     activeLrclibId?: number,
@@ -91,9 +95,9 @@ export class StageModalsController {
     this.candidatesList.innerHTML = candidates
       .map((cand, index) => {
         const isSelected = activeLrclibId !== undefined && cand.id === activeLrclibId;
-        const durationPart =
+        const durationPill =
           cand.durationSec !== undefined && cand.durationSec > 0
-            ? ` · ${formatTime(cand.durationSec)}`
+            ? `<span data-testid="lyrics-candidate-duration" class="px-2 py-0.5 rounded-full text-xs font-mono tabular-nums bg-white/10 text-zinc-200 border border-white/15">${escapeHtml(formatTime(cand.durationSec))}</span>`
             : '';
         const preview = cand.previewLines.filter(Boolean).slice(0, 2).join(' / ');
         const syncBadge = cand.isSynced
@@ -111,9 +115,10 @@ export class StageModalsController {
               <div class="flex flex-wrap items-center gap-1.5 min-w-0">
                 <span class="text-xs sm:text-sm font-semibold text-zinc-100 truncate">${escapeHtml(cand.trackName)}</span>
                 ${syncBadge}
+                ${durationPill}
               </div>
               <div class="text-xs text-zinc-400 truncate">
-                ${escapeHtml(cand.artistName)}${escapeHtml(durationPart)}
+                ${escapeHtml(cand.artistName)}
               </div>
               ${
                 preview

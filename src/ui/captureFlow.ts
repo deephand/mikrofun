@@ -325,17 +325,19 @@ export class RollingCaptureController {
       );
       this.callbacks.onToast(`Instant replay loaded for "${cached.entry.metadata.title}".`, 'success');
       if (!cached.lyrics) {
-        void resolveYouTubeMetadataAndLyrics(ref, cached.entry.durationSec).then((resolved) => {
-          if (mySession === this.sessionSeq) {
-            this.callbacks.onMetadataAndLyrics(
-              resolved.metadata,
-              resolved.lyrics,
-              resolved.sponsorBlockNote,
-              resolved.lyricConfidence,
-              resolved.lyricCandidates,
-            );
-          }
-        });
+        void resolveYouTubeMetadataAndLyrics(ref, cached.entry.durationSec, cached.entry.durationSec).then(
+          (resolved) => {
+            if (mySession === this.sessionSeq) {
+              this.callbacks.onMetadataAndLyrics(
+                resolved.metadata,
+                resolved.lyrics,
+                resolved.sponsorBlockNote,
+                resolved.lyricConfidence,
+                resolved.lyricCandidates,
+              );
+            }
+          },
+        );
       }
       return;
     }

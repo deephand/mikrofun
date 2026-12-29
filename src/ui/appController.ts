@@ -19,10 +19,15 @@ import {
   type TrackAudioBuffers,
 } from '../audio';
 import {
+  LYRIC_DURATION_MISMATCH_THRESHOLD_SEC,
+  applyOffsetToTrack,
   autoSyncPlainLyricsToVocals,
+  checkLyricsDurationMatch,
   containsJapaneseScript,
   containsKanji,
   enrichLyricsTrackWithJapaneseRomaji,
+  lookupLyrics,
+  rerankCandidatesForVideoDuration,
 } from '../lyrics';
 import {
   DEFAULT_OFFLINE_CLARITY_MIN,
@@ -146,6 +151,9 @@ export class KaraokeAppController {
   private activeLyricsTrack: LyricsTrack | null = null;
   private activeLyricCandidates: readonly LyricMatchCandidate[] = [];
   private activeLyricConfidence: LyricMatchConfidence = 'none';
+  private activeLyricDurationSec: number | undefined = undefined;
+  private activeLyricDurationMismatchReason: string | null = null;
+  private knownVideoDurationSec = 0;
   private lyricsConfirmedByUser = false;
   private activeThumbnailUrl: string | undefined = undefined;
   private activeTrackIsFastMode = false;
@@ -242,6 +250,9 @@ export class KaraokeAppController {
         );
         this.activeLyricCandidates = [];
         this.activeLyricConfidence = hasSavedLyrics ? 'high' : 'none';
+        this.activeLyricDurationSec = undefined;
+        this.activeLyricDurationMismatchReason = null;
+        this.knownVideoDurationSec = meta.durationSec > 0 ? meta.durationSec : 0;
         this.lyricsConfirmedByUser = hasSavedLyrics;
         setLyricsConfirmPromptVisible(this.refs, false);
         this.mountLoadedBuffers(
@@ -446,6 +457,14 @@ export class KaraokeAppController {
       );
     }
 
+    if (effectiveLyrics) {
+      const repaired = repairOvershiftedLyricsTrack(effectiveLyrics, duration);
+      if (repaired !== effectiveLyrics) {
+        effectiveLyrics = repaired;
+        lyricsUpdated = true;
+      }
+    }
+
     if (resetLyrics) {
       if (effectiveLyrics) {
         this.applyLyricsTrack(effectiveLyrics, trackShouldAutoRomanize(effectiveLyrics, metadata.language));
@@ -482,6 +501,10 @@ export class KaraokeAppController {
       void this.persistActiveTrackLyrics(effectiveLyrics);
     }
 
+    if (duration > 0) {
+      this.evaluateActiveLyricsForVideoDuration(duration);
+    }
+
     if (remountYouTube) {
       if (metadata.youtubeVideoId) {
         void this.mountYouTubeBackdrop(metadata.youtubeVideoId, 0, false, true);
@@ -502,6 +525,36 @@ export class KaraokeAppController {
       this.activeLyricCandidates,
       this.activeLyricsTrack?.lrclibId,
     );
+
+    const meta = this.activeSongMetadata;
+    if (this.activeLyricCandidates.length === 0 && meta) {
+      const targetSongId = meta.id;
+      const knownDur = this.activeDurationSec > 0 ? this.activeDurationSec : undefined;
+      void lookupLyrics({
+        title: meta.title,
+        artist: meta.artist,
+        ...(meta.rawTitle ? { youtubeTitle: meta.rawTitle } : {}),
+        ...(meta.channelName ? { youtubeChannel: meta.channelName } : {}),
+        ...(meta.youtubeVideoId ? { youtubeVideoId: meta.youtubeVideoId } : {}),
+        ...(knownDur ? { durationSec: knownDur } : {}),
+      })
+        .then((res) => {
+          if (this.activeSongMetadata?.id !== targetSongId || res.candidates.length === 0) {
+            return;
+          }
+          this.activeLyricCandidates = res.candidates;
+          if (this.modals.isLyricsModalOpen()) {
+            this.modals.openLyricsModal(
+              this.activeLyricsPlain,
+              this.activeLyricCandidates,
+              this.activeLyricsTrack?.lrclibId,
+            );
+          }
+        })
+        .catch(() => {
+          // Non-fatal: manual paste remains immediately available.
+        });
+    }
   }
 
   private applyMetadataAndLyrics(
@@ -514,6 +567,8 @@ export class KaraokeAppController {
     this.activeVocalEntrySec = 0;
     this.activeLyricCandidates = candidates;
     this.activeLyricConfidence = confidence;
+    this.activeLyricDurationSec = resolveCandidateDurationForTrack(lyrics, candidates);
+    this.activeLyricDurationMismatchReason = null;
     this.lyricsOverlay.setHasActiveSong(true);
     this.refs.trackTitleEl.textContent = metadata.title;
     this.refs.trackArtistEl.textContent = metadata.artist;
@@ -526,7 +581,17 @@ export class KaraokeAppController {
     if (!this.pendingPlainLyrics) {
       this.applyLyricsTrack(lyrics, trackShouldAutoRomanize(lyrics, metadata.language));
     }
-    this.syncAmbiguousLyricsPrompt();
+    const knownDur =
+      this.knownVideoDurationSec > 0
+        ? this.knownVideoDurationSec
+        : this.activeDurationSec > 0
+          ? this.activeDurationSec
+          : this.ytPlayer.getDurationSec();
+    if (knownDur > 0) {
+      this.evaluateActiveLyricsForVideoDuration(knownDur);
+    } else {
+      this.syncAmbiguousLyricsPrompt();
+    }
   }
 
   private applyLyricsTrack(track: LyricsTrack, autoRomanize: boolean): void {
@@ -545,6 +610,8 @@ export class KaraokeAppController {
   private applySelectedCandidate(candidate: LyricMatchCandidate): void {
     this.lyricsConfirmedByUser = true;
     this.activeLyricConfidence = 'high';
+    this.activeLyricDurationSec = candidate.durationSec;
+    this.activeLyricDurationMismatchReason = null;
     setLyricsConfirmPromptVisible(this.refs, false);
     this.lyricUserOffsetMs = 0;
     setSignedMsText(this.refs.lyricOffsetValueEl, 0);
@@ -592,6 +659,8 @@ export class KaraokeAppController {
   private applyManualLyrics(track: LyricsTrack): void {
     this.lyricsConfirmedByUser = true;
     this.activeLyricConfidence = 'high';
+    this.activeLyricDurationSec = undefined;
+    this.activeLyricDurationMismatchReason = null;
     setLyricsConfirmPromptVisible(this.refs, false);
     this.lyricUserOffsetMs = 0;
     setSignedMsText(this.refs.lyricOffsetValueEl, 0);
@@ -666,6 +735,61 @@ export class KaraokeAppController {
     );
   }
 
+  /** Re-rank candidates & flag > 5 s duration mismatches once real video duration is known. */
+  private evaluateActiveLyricsForVideoDuration(videoDurationSec: number): void {
+    if (!Number.isFinite(videoDurationSec) || videoDurationSec <= 0) return;
+    this.knownVideoDurationSec = videoDurationSec;
+
+    if (!this.activeLyricsTrack) return;
+
+    if (!this.lyricsConfirmedByUser && this.activeLyricCandidates.length > 1) {
+      const reranked = rerankCandidatesForVideoDuration(this.activeLyricCandidates, videoDurationSec);
+      this.activeLyricCandidates = reranked;
+      const best = reranked[0];
+      if (best && best.id !== this.activeLyricsTrack.lrclibId) {
+        const currentDelta =
+          this.activeLyricDurationSec !== undefined && this.activeLyricDurationSec > 0
+            ? Math.abs(videoDurationSec - this.activeLyricDurationSec)
+            : Infinity;
+        const bestDelta =
+          best.durationSec !== undefined && best.durationSec > 0
+            ? Math.abs(videoDurationSec - best.durationSec)
+            : Infinity;
+        if (currentDelta - bestDelta >= LYRIC_DURATION_MISMATCH_THRESHOLD_SEC) {
+          this.activeLyricsTrack = best.track;
+          this.activeLyricDurationSec = best.durationSec;
+          this.activeLyricsPlain = best.track.plainLyrics;
+          const shouldRomanize = trackShouldAutoRomanize(best.track, this.activeSongMetadata?.language);
+          if (shouldRomanize) {
+            this.lyricsOverlay.setShowRomanization(true);
+            setTogglePillState(this.refs.romanizationBtn, true, 'sky');
+          }
+          this.lyricsOverlay.setTrack(best.track, this.lyricUserOffsetMs);
+          this.lyricsOverlay.update(this.playback.getCurrentTime());
+          this.updateLyricsPresenceUi(best.track.lines.length > 0 || best.track.plainLyrics.trim().length > 0);
+          this.applyEffectiveNoteBars(false);
+          if (this.captureSnapshot.active) {
+            this.captureFlow.setManualLyricsOverride(best.track);
+          }
+          this.maybeEnrichJapaneseRomaji(best.track);
+        }
+      }
+    }
+
+    const check = checkLyricsDurationMatch(
+      this.activeLyricsTrack,
+      this.activeLyricDurationSec,
+      videoDurationSec,
+      LYRIC_DURATION_MISMATCH_THRESHOLD_SEC,
+    );
+    if (check.isMismatch && !this.lyricsConfirmedByUser) {
+      this.activeLyricDurationMismatchReason = check.reason;
+    } else if (!check.isMismatch) {
+      this.activeLyricDurationMismatchReason = null;
+    }
+    this.syncAmbiguousLyricsPrompt();
+  }
+
   /** Asynchronously enrich Kanji Romaji via lazy `@patdx/kuromoji` without blocking playback. */
   private maybeEnrichJapaneseRomaji(track: LyricsTrack): void {
     const seq = ++this.romajiEnrichmentSeq;
@@ -690,8 +814,10 @@ export class KaraokeAppController {
   }
 
   private syncAmbiguousLyricsPrompt(): void {
-    const needsReview = !this.lyricsConfirmedByUser && this.activeLyricConfidence === 'ambiguous';
-    setLyricsConfirmPromptVisible(this.refs, needsReview);
+    const needsReview =
+      !this.lyricsConfirmedByUser &&
+      (this.activeLyricConfidence === 'ambiguous' || this.activeLyricDurationMismatchReason !== null);
+    setLyricsConfirmPromptVisible(this.refs, needsReview, this.activeLyricDurationMismatchReason);
     updateTrackLyricsPill(this.refs, this.hasLoadedLyrics, needsReview);
   }
 
@@ -761,7 +887,9 @@ export class KaraokeAppController {
 
   private updateLyricsPresenceUi(hasLyrics: boolean): void {
     this.hasLoadedLyrics = hasLyrics;
-    const needsReview = !this.lyricsConfirmedByUser && this.activeLyricConfidence === 'ambiguous';
+    const needsReview =
+      !this.lyricsConfirmedByUser &&
+      (this.activeLyricConfidence === 'ambiguous' || this.activeLyricDurationMismatchReason !== null);
     updateTrackLyricsPill(this.refs, hasLyrics, needsReview);
     if ((hasLyrics || this.hasLoadedTrack) && this.refs.trackArtistEl.textContent?.includes('open Saved')) {
       this.refs.trackArtistEl.textContent = '';
@@ -995,6 +1123,9 @@ export class KaraokeAppController {
         this.setSettingsOpen(false);
         this.activeLyricCandidates = [];
         this.activeLyricConfidence = 'none';
+        this.activeLyricDurationSec = undefined;
+        this.activeLyricDurationMismatchReason = null;
+        this.knownVideoDurationSec = 0;
         this.lyricsConfirmedByUser = false;
         setMicReadyPromptVisible(this.refs, false);
         setLyricsConfirmPromptVisible(this.refs, false);
@@ -1122,6 +1253,7 @@ export class KaraokeAppController {
       onLyricsPromptKeep: () => {
         this.lyricsConfirmedByUser = true;
         this.activeLyricConfidence = 'high';
+        this.activeLyricDurationMismatchReason = null;
         setLyricsConfirmPromptVisible(this.refs, false);
         updateTrackLyricsPill(this.refs, this.hasLoadedLyrics, false);
       },
@@ -1182,6 +1314,10 @@ export class KaraokeAppController {
       if (nowMs - this.lastYtSyncMs >= YT_SYNC_INTERVAL_MS) {
         this.lastYtSyncMs = nowMs;
         if (playing) this.ytPlayer.syncToMasterClock(songTime);
+        const ytDur = this.ytPlayer.getDurationSec();
+        if (ytDur > 0 && Math.abs(ytDur - this.knownVideoDurationSec) >= 1) {
+          this.evaluateActiveLyricsForVideoDuration(ytDur);
+        }
         this.refs.ytBackdropLayer.style.opacity =
           this.videoBackgroundVisible && !this.ytPlayer.isAdOrUnsynced() ? '1' : '0';
         this.refreshLiveStatusPill();
@@ -1259,4 +1395,46 @@ function trackNeedsJapaneseKanjiRomaji(track: LyricsTrack): boolean {
     line.words.some((w) => Boolean(w.romanized && /[a-z]/i.test(w.romanized))),
   );
   return !hasAlphabeticWordRomaji;
+}
+
+function resolveCandidateDurationForTrack(
+  track: LyricsTrack,
+  candidates: readonly LyricMatchCandidate[],
+): number | undefined {
+  if (track.lrclibId !== undefined) {
+    const matched = candidates.find((c) => c.id === track.lrclibId);
+    if (matched?.durationSec && matched.durationSec > 0) {
+      return matched.durationSec;
+    }
+  }
+  if (track.source.startsWith('lrclib')) {
+    const top = candidates[0];
+    if (top?.durationSec && top.durationSec > 0) {
+      return top.durationSec;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Self-heal already-cached songs whose lyrics were previously over-shifted past the end
+ * of the audio by a spurious positive SponsorBlock intro offset (e.g. Adana Merkez `+16 s`).
+ */
+export function repairOvershiftedLyricsTrack(
+  track: LyricsTrack,
+  durationSec: number,
+): LyricsTrack {
+  if (!track.isSynced || track.lines.length === 0 || track.offsetMs <= 0 || durationSec <= 0) {
+    return track;
+  }
+  const lastLine = track.lines[track.lines.length - 1];
+  if (!lastLine) return track;
+  const offsetSec = track.offsetMs / 1000;
+  if (lastLine.end > durationSec + 3.0 && lastLine.end - offsetSec <= durationSec + 3.0) {
+    return {
+      ...applyOffsetToTrack(track, -track.offsetMs),
+      offsetMs: 0,
+    };
+  }
+  return track;
 }

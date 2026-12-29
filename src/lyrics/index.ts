@@ -21,13 +21,17 @@ export {
 } from './lrcParser';
 
 export {
+  LYRIC_DURATION_MISMATCH_THRESHOLD_SEC,
+  checkLyricsDurationMatch,
   createManualLyricsTrack,
   fetchSponsorBlockIntro,
   lookupLyrics,
   parseSponsorBlockSegments,
+  rerankCandidatesForVideoDuration,
   scoreLrclibCandidate,
   type FetchLike,
   type LrclibCandidateRecord,
+  type LyricDurationCheck,
   type SponsorBlockIntroResult,
 } from './lrclibClient';
 

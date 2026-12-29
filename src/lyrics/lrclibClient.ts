@@ -31,12 +31,14 @@ export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promis
 interface SponsorBlockRawSegment {
   readonly category?: string;
   readonly segment?: readonly number[];
+  readonly videoDuration?: number;
 }
 
 /** Parsed SponsorBlock `music_offtopic` intro offset and mid-song skit intervals. */
 export interface SponsorBlockIntroResult {
   readonly introOffsetMs: number;
   readonly midSkits: ReadonlyArray<{ readonly start: number; readonly end: number }>;
+  readonly videoDurationSec?: number;
 }
 
 /** Partial shape of an LRCLIB `/api/get` or `/api/v2/search` record. */
@@ -102,7 +104,16 @@ export function parseSponsorBlockSegments(
   introStartToleranceSec = 5.0,
 ): SponsorBlockIntroResult {
   const intervals: Array<{ start: number; end: number }> = [];
+  let videoDurationSec: number | undefined;
   for (const seg of rawSegments) {
+    if (
+      videoDurationSec === undefined &&
+      typeof seg.videoDuration === 'number' &&
+      Number.isFinite(seg.videoDuration) &&
+      seg.videoDuration > 0
+    ) {
+      videoDurationSec = seg.videoDuration;
+    }
     if (seg.category !== 'music_offtopic' || !seg.segment || seg.segment.length !== 2) {
       continue;
     }
@@ -114,6 +125,7 @@ export function parseSponsorBlockSegments(
   }
   intervals.sort((a, b) => a.start - b.start);
 
+  const effectiveDur = durationSec ?? videoDurationSec;
   let introCursorEnd = 0;
   let hasIntro = false;
   const midSkits: Array<{ start: number; end: number }> = [];
@@ -124,7 +136,7 @@ export function parseSponsorBlockSegments(
     if (isLeadingIntro || isChainedIntro) {
       hasIntro = true;
       introCursorEnd = Math.max(introCursorEnd, seg.end);
-    } else if (durationSec !== undefined && seg.end >= durationSec - 5.0) {
+    } else if (effectiveDur !== undefined && seg.end >= effectiveDur - 5.0) {
       // Trailing outro credits — do not treat as mid-song skit.
       continue;
     } else {
@@ -135,6 +147,7 @@ export function parseSponsorBlockSegments(
   return {
     introOffsetMs: hasIntro ? Math.round(introCursorEnd * 1000 * 100) / 100 : 0,
     midSkits,
+    ...(videoDurationSec !== undefined ? { videoDurationSec } : {}),
   };
 }
 
@@ -375,9 +388,142 @@ function extractPreviewLines(lines: readonly LyricLine[], plainLyrics: string): 
     .slice(0, 2);
 }
 
+/** Default tolerance (seconds) before flagging a lyric-vs-video duration mismatch. */
+export const LYRIC_DURATION_MISMATCH_THRESHOLD_SEC = 5.0;
+
+/** Result of comparing a lyric track / candidate duration against a YouTube video duration. */
+export interface LyricDurationCheck {
+  readonly isMismatch: boolean;
+  readonly deltaSec: number | null;
+  readonly lyricDurationSec: number | null;
+  readonly videoDurationSec: number;
+  readonly reason: string | null;
+}
+
+function formatDurationMinutesSeconds(sec: number): string {
+  const rounded = Math.max(0, Math.round(sec));
+  const minutes = Math.floor(rounded / 60);
+  const seconds = rounded % 60;
+  return `${minutes}:${String(seconds).padStart(2, '0')}`;
+}
+
+/**
+ * Check whether an active lyric track matches the real video duration within `thresholdSec`
+ * (default `5.0 s`) and does not run past the end of the video (`> videoDurationSec + 3.0 s`).
+ */
+export function checkLyricsDurationMatch(
+  track: LyricsTrack,
+  candidateDurationSec: number | undefined,
+  videoDurationSec: number,
+  thresholdSec = LYRIC_DURATION_MISMATCH_THRESHOLD_SEC,
+): LyricDurationCheck {
+  if (!Number.isFinite(videoDurationSec) || videoDurationSec <= 0) {
+    return {
+      isMismatch: false,
+      deltaSec: null,
+      lyricDurationSec: null,
+      videoDurationSec,
+      reason: null,
+    };
+  }
+
+  const effectiveLyricDur =
+    candidateDurationSec !== undefined &&
+    Number.isFinite(candidateDurationSec) &&
+    candidateDurationSec > 0
+      ? candidateDurationSec + (track.offsetMs > 0 ? track.offsetMs / 1000 : 0)
+      : null;
+
+  const deltaSec =
+    effectiveLyricDur !== null
+      ? Math.round((videoDurationSec - effectiveLyricDur) * 1000) / 1000
+      : null;
+
+  const lastLine = track.lines[track.lines.length - 1];
+  const lastLineEnd = lastLine ? Math.max(lastLine.end, lastLine.start) : null;
+
+  if (track.isSynced && lastLineEnd !== null && lastLineEnd > videoDurationSec + 3.0) {
+    return {
+      isMismatch: true,
+      deltaSec,
+      lyricDurationSec: effectiveLyricDur,
+      videoDurationSec,
+      reason: 'These lyrics run past the end of this video — pick another match or paste your own?',
+    };
+  }
+
+  if (effectiveLyricDur !== null && Math.abs(videoDurationSec - effectiveLyricDur) > thresholdSec) {
+    return {
+      isMismatch: true,
+      deltaSec,
+      lyricDurationSec: effectiveLyricDur,
+      videoDurationSec,
+      reason: `These lyrics are for a ${formatDurationMinutesSeconds(effectiveLyricDur)} version, but this video is ${formatDurationMinutesSeconds(videoDurationSec)} — pick another match or paste your own?`,
+    };
+  }
+
+  return {
+    isMismatch: false,
+    deltaSec,
+    lyricDurationSec: effectiveLyricDur,
+    videoDurationSec,
+    reason: null,
+  };
+}
+
+/**
+ * Re-rank existing `LyricMatchCandidate` entries once the real video duration is known,
+ * preferring versions whose duration sits within `±5 s` of `videoDurationSec` without
+ * letting a completely unrelated title/artist overtake a strong match.
+ */
+export function rerankCandidatesForVideoDuration(
+  candidates: readonly LyricMatchCandidate[],
+  videoDurationSec: number,
+): readonly LyricMatchCandidate[] {
+  if (candidates.length <= 1 || !Number.isFinite(videoDurationSec) || videoDurationSec <= 0) {
+    return candidates;
+  }
+
+  const adjusted = candidates.map((candidate, index) => {
+    const effectiveDur =
+      candidate.durationSec !== undefined &&
+      Number.isFinite(candidate.durationSec) &&
+      candidate.durationSec > 0
+        ? candidate.durationSec + (candidate.track.offsetMs > 0 ? candidate.track.offsetMs / 1000 : 0)
+        : null;
+
+    const lastLine = candidate.track.lines[candidate.track.lines.length - 1];
+    const lastLineEnd = lastLine ? Math.max(lastLine.end, lastLine.start) : null;
+
+    let durationAdj = 0;
+    if (candidate.track.isSynced && lastLineEnd !== null && lastLineEnd > videoDurationSec + 3.0) {
+      durationAdj = -0.18;
+    } else if (effectiveDur !== null) {
+      const delta = Math.abs(effectiveDur - videoDurationSec);
+      if (delta <= 2.0) {
+        durationAdj = 0.14;
+      } else if (delta <= LYRIC_DURATION_MISMATCH_THRESHOLD_SEC) {
+        durationAdj = 0.1;
+      } else if (delta > 8.0) {
+        durationAdj = -Math.min(0.18, 0.06 + (delta - 8.0) / 120);
+      }
+    }
+
+    return {
+      candidate,
+      index,
+      adjustedScore: candidate.score + durationAdj,
+    };
+  });
+
+  adjusted.sort((a, b) => b.adjustedScore - a.adjustedScore || a.index - b.index);
+  return adjusted.map((entry) => entry.candidate);
+}
+
 function buildTrackFromRecord(
   record: LrclibCandidateRecord,
   sponsorBlock: SponsorBlockIntroResult,
+  effectiveVideoDurationSec?: number,
   collectWarnings?: string[],
 ): { track: LyricsTrack; previewLines: string[] } {
   // Parse native word-synced YAML `lyricsfile` first when present, else standard LRC.
@@ -392,16 +538,39 @@ function buildTrackFromRecord(
     hasWordSync = lines.some((ln) => ln.words.length > 0);
   }
 
-  // SponsorBlock double-shift guard: skip shift if LRCLIB already starts after the MV intro.
-  let appliedSbOffsetMs = sponsorBlock.introOffsetMs;
+  // SponsorBlock intro shift guard: ONLY apply +sbIntroSec when ALL THREE hold:
+  // 1. sbIntroSec > 0 && firstLine.start < sbIntroSec (not already shifted)
+  // 2. Video is genuinely longer than the LRCLIB track by >= max(3.0, sbIntroSec * 0.45)
+  // 3. Shifting will not push the last lyric line past effectiveVideoDurationSec + 3.0 s
+  let appliedSbOffsetMs = 0;
   const firstLine = lines[0];
-  if (sponsorBlock.introOffsetMs > 5000 && firstLine) {
+  const lastLine = lines[lines.length - 1];
+  if (sponsorBlock.introOffsetMs > 0 && firstLine) {
     const sbIntroSec = sponsorBlock.introOffsetMs / 1000;
+    const lastLineEnd = lastLine ? Math.max(lastLine.end, lastLine.start) : firstLine.start;
+
     if (firstLine.start >= sbIntroSec) {
-      appliedSbOffsetMs = 0;
       collectWarnings?.push(
         `LRCLIB timestamps already start at ${firstLine.start.toFixed(2)}s (>= SponsorBlock intro ${sbIntroSec.toFixed(2)}s); skipped SponsorBlock shift to avoid double-offsetting.`,
       );
+    } else if (
+      effectiveVideoDurationSec !== undefined &&
+      typeof record.duration === 'number' &&
+      record.duration > 0 &&
+      effectiveVideoDurationSec - record.duration < Math.max(3.0, sbIntroSec * 0.45)
+    ) {
+      collectWarnings?.push(
+        `Skipped SponsorBlock +${sbIntroSec.toFixed(1)}s intro shift because video duration (${effectiveVideoDurationSec.toFixed(1)}s) does not exceed LRCLIB track (${record.duration.toFixed(1)}s).`,
+      );
+    } else if (
+      effectiveVideoDurationSec !== undefined &&
+      lastLineEnd + sbIntroSec > effectiveVideoDurationSec + 3.0
+    ) {
+      collectWarnings?.push(
+        `Skipped SponsorBlock +${sbIntroSec.toFixed(1)}s intro shift because shifted lyrics (${(lastLineEnd + sbIntroSec).toFixed(1)}s) would run past video end (${effectiveVideoDurationSec.toFixed(1)}s).`,
+      );
+    } else {
+      appliedSbOffsetMs = sponsorBlock.introOffsetMs;
     }
   }
 
@@ -428,21 +597,28 @@ function buildTrackFromRecord(
   };
 }
 
+function durationBucket(durationSec: number | undefined): string {
+  return typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0
+    ? String(Math.round(durationSec / 5))
+    : 'na';
+}
+
 function selectRecordsForV2Hydration(
   ranked: readonly LrclibCandidateRecord[],
   limit = MAX_V2_HYDRATE_CANDIDATES,
 ): LrclibCandidateRecord[] {
   const chosen: LrclibCandidateRecord[] = [];
   const chosenIds = new Set<number>();
-  const seenArtistTrack = new Set<string>();
+  const seenArtistTrackBucket = new Set<string>();
 
-  // Pass 1: prefer distinct (artist, track) pairs so duplicate copies of one artist don't crowd out alternatives.
+  // Pass 1: prefer distinct (artist, track, 5s duration bucket) entries so both competing
+  // artists and distinct-length cuts (e.g. studio vs live) get hydrated.
   for (const rec of ranked) {
     if (chosen.length >= limit) break;
     if (rec.id !== undefined && chosenIds.has(rec.id)) continue;
-    const key = `${foldToAscii(rec.artistName ?? '')}|${foldToAscii(rec.trackName ?? rec.name ?? '')}`;
-    if (seenArtistTrack.has(key)) continue;
-    seenArtistTrack.add(key);
+    const key = `${foldToAscii(rec.artistName ?? '')}|${foldToAscii(rec.trackName ?? rec.name ?? '')}|${durationBucket(rec.duration)}`;
+    if (seenArtistTrackBucket.has(key)) continue;
+    seenArtistTrackBucket.add(key);
     if (rec.id !== undefined) chosenIds.add(rec.id);
     chosen.push(rec);
   }
@@ -466,6 +642,7 @@ interface ScoredCandidateRecord {
 function buildDeduplicatedCandidates(
   scoredRecords: readonly ScoredCandidateRecord[],
   sponsorBlock: SponsorBlockIntroResult,
+  effectiveVideoDurationSec?: number,
   winnerWarnings?: string[],
 ): LyricMatchCandidate[] {
   const result: LyricMatchCandidate[] = [];
@@ -484,6 +661,7 @@ function buildDeduplicatedCandidates(
     const { track, previewLines } = buildTrackFromRecord(
       rec,
       sponsorBlock,
+      effectiveVideoDurationSec,
       isWinner ? winnerWarnings : undefined,
     );
     if (!track.isSynced && !track.plainLyrics.trim()) {
@@ -493,7 +671,7 @@ function buildDeduplicatedCandidates(
     const artistName = (rec.artistName ?? '').trim();
     const trackName = (rec.trackName ?? rec.name ?? '').trim();
     const firstPreview = previewLines[0] ?? '';
-    const sig = `${foldToAscii(artistName)}|${foldToAscii(trackName)}|${foldToAscii(firstPreview)}`;
+    const sig = `${foldToAscii(artistName)}|${foldToAscii(trackName)}|${foldToAscii(firstPreview)}|${durationBucket(rec.duration)}`;
     if (seenSignatures.has(sig)) {
       continue;
     }
@@ -749,7 +927,14 @@ export async function lookupLyrics(
     );
   }
 
-  const finalCandidates = buildDeduplicatedCandidates(scoredRecords, sponsorBlock, warnings);
+  const effectiveVideoDurationSec = req.durationSec ?? sponsorBlock.videoDurationSec;
+
+  const finalCandidates = buildDeduplicatedCandidates(
+    scoredRecords,
+    sponsorBlock,
+    effectiveVideoDurationSec,
+    warnings,
+  );
   const winner = finalCandidates[0];
 
   if (!winner) {
@@ -773,8 +958,8 @@ export async function lookupLyrics(
   }
 
   const durationDeltaSec =
-    req.durationSec !== undefined && winner.durationSec !== undefined
-      ? Math.round((req.durationSec - winner.durationSec) * 1000) / 1000
+    effectiveVideoDurationSec !== undefined && winner.durationSec !== undefined
+      ? Math.round((effectiveVideoDurationSec - winner.durationSec) * 1000) / 1000
       : undefined;
 
   if (durationDeltaSec !== undefined && Math.abs(durationDeltaSec) > 2.5) {
@@ -783,7 +968,14 @@ export async function lookupLyrics(
     );
   }
 
-  const confidence = classifyMatchConfidence(matchStrategy, finalCandidates, artist, title);
+  let confidence = classifyMatchConfidence(matchStrategy, finalCandidates, artist, title);
+  if (
+    confidence === 'high' &&
+    effectiveVideoDurationSec !== undefined &&
+    checkLyricsDurationMatch(winner.track, winner.durationSec, effectiveVideoDurationSec).isMismatch
+  ) {
+    confidence = 'ambiguous';
+  }
 
   return {
     track: winner.track,

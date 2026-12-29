@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { LyricLine, LyricsTrack } from '../types/karaoke';
+import type { LyricLine, LyricMatchCandidate, LyricsTrack } from '../types/karaoke';
 import {
+  LYRIC_DURATION_MISMATCH_THRESHOLD_SEC,
   alignWordsWithCtc,
   applyOffsetToTrack,
   autoSyncPlainLyricsToVocals,
+  checkLyricsDurationMatch,
   cleanYouTubeTitle,
   computeVocalActivityMask,
   containsJapaneseScript,
@@ -21,6 +23,7 @@ import {
   parseLrc,
   parseLyricsfileYaml,
   parseSponsorBlockSegments,
+  rerankCandidatesForVideoDuration,
   romanizeForCtc,
   romanizeJapaneseText,
   scoreLrclibCandidate,
@@ -260,7 +263,7 @@ describe('lrclibClient & SponsorBlock guard', () => {
     expect(resA.track.lines[0]?.start).toBeCloseTo(35.99, 2);
     expect(resA.warnings.some((w) => w.includes('double-offsetting'))).toBe(true);
 
-    // Case B: LRCLIB starts at 5.82s (< 74.94s SB intro) -> MUST apply +74941 ms shift!
+    // Case B: Album track (295 s) starts at 5.82 s on 367 s MV with 74.94 s SB intro -> MUST apply +74941 ms shift!
     const mockUnshiftedFetch: FetchLike = async (input) => {
       const url = String(input);
       if (url.includes('sponsor.ajay.app')) {
@@ -271,7 +274,7 @@ describe('lrclibClient & SponsorBlock guard', () => {
           id: 4737809,
           trackName: 'Hello',
           artistName: 'Adele',
-          duration: 366,
+          duration: 295,
           syncedLyrics: "[00:05.82] Hello, it's me\n[00:11.47] I was wondering",
           plainLyrics: "Hello, it's me\nI was wondering",
         });
@@ -290,6 +293,158 @@ describe('lrclibClient & SponsorBlock guard', () => {
     );
     expect(resB.track.offsetMs).toBeCloseTo(74941, 0);
     expect(resB.track.lines[0]?.start).toBeCloseTo(80.761, 2);
+  });
+
+  it('rejects spurious SponsorBlock intro shift on Adana Merkez (yiOl97ljsLY) and applies legitimate MV intro shift', async () => {
+    // Regression: yiOl97ljsLY (Adana Merkez) — SponsorBlock flags 0..15.992 s spoken intro,
+    // videoDuration=110.521, while LRCLIB (duration 111.0) ALREADY includes the spoken intro at 0:00.74!
+    const mockAdanaFetch: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.includes('sponsor.ajay.app')) {
+        return makeMockResponse(200, [
+          { category: 'music_offtopic', segment: [0, 15.992], videoDuration: 110.521 },
+        ]);
+      }
+      if (url.includes('/api/get')) {
+        return makeMockResponse(200, {
+          id: 901234,
+          trackName: 'Adana Merkez',
+          artistName: 'İsyan Tetick',
+          duration: 111.0,
+          syncedLyrics:
+            '[00:00.74](Mesele çakal olmakta değil yeğen)\n[00:17.20]Adana merkez patlıyor herkes\n[01:45.00]Yükselen Sesler Records',
+          plainLyrics: '(Mesele çakal olmakta değil yeğen)\nAdana merkez patlıyor herkes',
+        });
+      }
+      return makeMockResponse(404, {});
+    };
+
+    const adanaRes = await lookupLyrics(
+      {
+        artist: 'İsyan Tetick',
+        title: 'Adana Merkez',
+        youtubeVideoId: 'yiOl97ljsLY',
+      },
+      mockAdanaFetch,
+    );
+    expect(adanaRes.track.offsetMs).toBe(0);
+    expect(adanaRes.track.lines[0]?.start).toBeCloseTo(0.74, 2);
+    expect(adanaRes.confidence).toBe('high');
+
+    // Positive case: real MV with extra 15 s skit (videoDuration=225, LRCLIB duration=210, sb=[0,15]) -> +15000 ms applied!
+    const mockRealMvFetch: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.includes('sponsor.ajay.app')) {
+        return makeMockResponse(200, [
+          { category: 'music_offtopic', segment: [0, 15.0], videoDuration: 225 },
+        ]);
+      }
+      if (url.includes('/api/get')) {
+        return makeMockResponse(200, {
+          id: 901235,
+          trackName: 'Demo Hit',
+          artistName: 'Demo Band',
+          duration: 210,
+          syncedLyrics: '[00:04.00]First verse line\n[03:20.00]Final chorus line',
+          plainLyrics: 'First verse line\nFinal chorus line',
+        });
+      }
+      return makeMockResponse(404, {});
+    };
+
+    const mvRes = await lookupLyrics(
+      {
+        artist: 'Demo Band',
+        title: 'Demo Hit',
+        youtubeVideoId: 'REALMV12345',
+      },
+      mockRealMvFetch,
+    );
+    expect(mvRes.track.offsetMs).toBeCloseTo(15000, 0);
+    expect(mvRes.track.lines[0]?.start).toBeCloseTo(19.0, 2);
+    expect(mvRes.confidence).toBe('high');
+  });
+
+  it('detects >5 s lyric-vs-video duration mismatches, preserves distinct-length cuts, and re-ranks candidates for video duration', () => {
+    expect(LYRIC_DURATION_MISMATCH_THRESHOLD_SEC).toBe(5.0);
+
+    const studioTrack: LyricsTrack = {
+      source: 'lrclib',
+      lrclibId: 11,
+      isSynced: true,
+      hasWordSync: false,
+      offsetMs: 0,
+      lines: [
+        { start: 10, end: 15, text: 'Line one', words: [] },
+        { start: 200, end: 210, text: 'Last studio line', words: [] },
+      ],
+      plainLyrics: 'Line one\nLast studio line',
+    };
+
+    // <= 5 s delta -> ok
+    const okCheck = checkLyricsDurationMatch(studioTrack, 215, 219);
+    expect(okCheck.isMismatch).toBe(false);
+    expect(okCheck.reason).toBeNull();
+
+    // > 5 s delta (3:35 lyric vs 4:12 video) -> mismatch with formatted M:SS copy
+    const mismatchCheck = checkLyricsDurationMatch(studioTrack, 215, 252);
+    expect(mismatchCheck.isMismatch).toBe(true);
+    expect(mismatchCheck.reason).toBe(
+      'These lyrics are for a 3:35 version, but this video is 4:12 — pick another match or paste your own?',
+    );
+
+    // Synced lyrics running past end of video (> videoDuration + 3 s) -> mismatch
+    const overflowCheck = checkLyricsDurationMatch(studioTrack, 180, 180);
+    expect(overflowCheck.isMismatch).toBe(true);
+    expect(overflowCheck.reason).toBe(
+      'These lyrics run past the end of this video — pick another match or paste your own?',
+    );
+
+    // Re-ranking prefers 3:35 studio over 4:12 live when video is 3:36 (without letting unrelated song overtake)
+    const liveTrack: LyricsTrack = {
+      ...studioTrack,
+      lrclibId: 12,
+      lines: [
+        { start: 12, end: 17, text: 'Line one', words: [] },
+        { start: 240, end: 248, text: 'Last live line', words: [] },
+      ],
+    };
+    const candidates: LyricMatchCandidate[] = [
+      {
+        id: 12,
+        artistName: 'Demo Band',
+        trackName: 'Demo Hit',
+        durationSec: 252, // 4:12 live (listed first)
+        isSynced: true,
+        previewLines: ['Line one'],
+        score: 0.92,
+        track: liveTrack,
+      },
+      {
+        id: 11,
+        artistName: 'Demo Band',
+        trackName: 'Demo Hit',
+        durationSec: 215, // 3:35 studio
+        isSynced: true,
+        previewLines: ['Line one'],
+        score: 0.9,
+        track: studioTrack,
+      },
+      {
+        id: 99,
+        artistName: 'Random Unrelated',
+        trackName: 'Other Song',
+        durationSec: 216, // exact duration match, but poor title/artist score
+        isSynced: true,
+        previewLines: ['Unrelated'],
+        score: 0.4,
+        track: studioTrack,
+      },
+    ];
+
+    const reranked = rerankCandidatesForVideoDuration(candidates, 216);
+    expect(reranked[0]?.id).toBe(11); // 3:35 studio wins!
+    expect(reranked[2]?.id).toBe(99); // unrelated song stays last!
   });
 
   it('builds manual pasted lyrics tracks for both LRC and plain text', () => {
