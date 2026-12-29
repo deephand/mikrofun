@@ -26,6 +26,7 @@ import {
   buildCacheKey,
   computeLocalAudioSongId,
   createCrossfadeWindow,
+  createOnnxSessionWithFallback,
   createStereoAudioBuffer,
   createWebGpuMdxStft,
   decodeLocalAudioFile,
@@ -51,6 +52,7 @@ import {
   sliceStereoBufferToChunks,
 } from './index';
 import type {
+  OnnxSessionCreateOptions,
   SeparationWorkerRequest,
   SeparationWorkerResponse,
   WebGpuBufferLike,
@@ -1651,5 +1653,173 @@ describe('webgpuMdxStft.ts — 15x512 WGSL STFT/iSTFT parity & mocked GPUDevice 
     // dispose() destroys every single engine buffer cleanly
     engine.dispose();
     expect(ok.getStats().buffers.slice(0, initialBufCount).every((b) => b.destroyed)).toBe(true);
+  });
+
+  it('tries at most ONE WebGPU session, signals webgpu-failed instead of bloating WASM heap, and uses low-RAM WASM flags', async () => {
+    const mockNavWithAdapter = {
+      gpu: {
+        requestAdapter: async () => ({ name: 'mock-adapter' }),
+      },
+    };
+
+    // 1. WebGPU session creation fails -> attempts ONLY ONCE and signals 'webgpu-failed' (never creates WASM in same worker!)
+    const seenOpts: OnnxSessionCreateOptions[] = [];
+    const failedRes = await createOnnxSessionWithFallback(
+      async (opts) => {
+        seenOpts.push(opts);
+        throw new Error('Safari WebGPU shader limit');
+      },
+      { preferWebGpu: true, navigatorOverride: mockNavWithAdapter }
+    );
+
+    expect(seenOpts).toEqual([
+      {
+        executionProviders: ['webgpu'],
+        preferredOutputLocation: 'gpu-buffer',
+      },
+    ]);
+    expect(failedRes.status).toBe('webgpu-failed');
+    if (failedRes.status === 'webgpu-failed') {
+      expect(failedRes.webgpuDiagnostic).toContain('WebGPU init failed: Safari WebGPU shader limit');
+    }
+
+    // 2. WebGPU succeeds on single attempt -> returns status='ok', provider='webgpu', no diagnostic
+    const okGpuRes = await createOnnxSessionWithFallback(
+      async () => ({ kind: 'webgpu-session' }),
+      { preferWebGpu: true, navigatorOverride: mockNavWithAdapter }
+    );
+    expect(okGpuRes.status).toBe('ok');
+    if (okGpuRes.status === 'ok') {
+      expect(okGpuRes.provider).toBe('webgpu');
+      expect(okGpuRes.webgpuDiagnostic).toBeUndefined();
+    }
+
+    // 3. Fresh WASM worker (preferWebGpu: false) uses low-RAM flags (enableCpuMemArena: false, enableMemPattern: false)
+    const wasmOpts: OnnxSessionCreateOptions[] = [];
+    const wasmRes = await createOnnxSessionWithFallback(
+      async (opts) => {
+        wasmOpts.push(opts);
+        return { kind: 'wasm-clean' };
+      },
+      { preferWebGpu: false }
+    );
+    expect(wasmOpts).toEqual([
+      {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'extended',
+        enableCpuMemArena: false,
+        enableMemPattern: false,
+      },
+    ]);
+    expect(wasmRes.status).toBe('ok');
+    if (wasmRes.status === 'ok') {
+      expect(wasmRes.provider).toBe('wasm');
+    }
+
+    // 4. Worker missing navigator.gpu or returning null adapter -> skips WebGPU BEFORE creating any session
+    const noGpuRes = await createOnnxSessionWithFallback(
+      async () => ({ kind: 'wasm-only' }),
+      { preferWebGpu: true, navigatorOverride: {} }
+    );
+    expect(noGpuRes.status).toBe('ok');
+    if (noGpuRes.status === 'ok') {
+      expect(noGpuRes.provider).toBe('wasm');
+      expect(noGpuRes.webgpuDiagnostic).toBe('WebGPU API unavailable in worker');
+    }
+
+    const nullAdapterRes = await createOnnxSessionWithFallback(
+      async () => ({ kind: 'wasm-only' }),
+      {
+        preferWebGpu: true,
+        navigatorOverride: { gpu: { requestAdapter: async () => null } },
+      }
+    );
+    expect(nullAdapterRes.status).toBe('ok');
+    if (nullAdapterRes.status === 'ok') {
+      expect(nullAdapterRes.provider).toBe('wasm');
+      expect(nullAdapterRes.webgpuDiagnostic).toBe('No GPU adapter returned');
+    }
+  });
+
+  it('terminates bloated worker #1 on webgpu-failed, respawns clean WASM worker #2, and preserves webgpuDiagnostic', async () => {
+    const globalWithWorker = globalThis as unknown as { Worker?: unknown };
+    const origWorker = globalWithWorker.Worker;
+    const spawnedWorkers: { preferWebGpu: boolean | undefined; terminated: boolean }[] = [];
+
+    try {
+      globalWithWorker.Worker = class MockRespawnWorker {
+        onmessage: ((event: MessageEvent<SeparationWorkerResponse>) => void) | null = null;
+        onerror: ((event: ErrorEvent) => void) | null = null;
+        private readonly record: { preferWebGpu: boolean | undefined; terminated: boolean };
+
+        constructor() {
+          this.record = { preferWebGpu: undefined, terminated: false };
+          spawnedWorkers.push(this.record);
+        }
+
+        postMessage(msg: SeparationWorkerRequest): void {
+          if (msg.type === 'init') {
+            this.record.preferWebGpu = msg.preferWebGpu;
+            setTimeout(() => {
+              if (msg.preferWebGpu) {
+                this.onmessage?.({
+                  data: {
+                    type: 'webgpu-failed',
+                    requestId: msg.requestId,
+                    webgpuDiagnostic: 'WebGPU init failed: device lost',
+                  },
+                } as MessageEvent<SeparationWorkerResponse>);
+              } else {
+                this.onmessage?.({
+                  data: {
+                    type: 'init-ok',
+                    requestId: msg.requestId,
+                    activeModelId: msg.modelId,
+                    executionProvider: 'wasm',
+                    isPreviewDsp: false,
+                    webgpuStftActive: false,
+                  },
+                } as MessageEvent<SeparationWorkerResponse>);
+              }
+            }, 0);
+          } else if (msg.type === 'dispose') {
+            this.onmessage?.({
+              data: { type: 'disposed', requestId: msg.requestId },
+            } as MessageEvent<SeparationWorkerResponse>);
+          }
+        }
+
+        terminate(): void {
+          this.record.terminated = true;
+        }
+      };
+
+      const separator = new ChunkSeparator();
+      const status = await separator.init({
+        modelId: 'mdx-voc-ft-webgpu',
+        modelUrl: DEFAULT_MDX_VOC_FT_URL,
+      });
+
+      // Worker #1 tried WebGPU and was terminated immediately on 'webgpu-failed'
+      expect(spawnedWorkers).toHaveLength(2);
+      expect(spawnedWorkers[0]?.preferWebGpu).toBe(true);
+      expect(spawnedWorkers[0]?.terminated).toBe(true);
+      // Worker #2 spawned cleanly with preferWebGpu=false and stays live
+      expect(spawnedWorkers[1]?.preferWebGpu).toBe(false);
+      expect(spawnedWorkers[1]?.terminated).toBe(false);
+
+      expect(status.executionProvider).toBe('wasm');
+      expect(status.webgpuStftActive).toBe(false);
+      expect(status.webgpuDiagnostic).toBe('WebGPU init failed: device lost');
+
+      await separator.dispose();
+      expect(spawnedWorkers[1]?.terminated).toBe(true);
+    } finally {
+      if (origWorker === undefined) {
+        delete globalWithWorker.Worker;
+      } else {
+        globalWithWorker.Worker = origWorker;
+      }
+    }
   });
 });

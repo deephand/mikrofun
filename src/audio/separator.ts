@@ -107,6 +107,8 @@ export interface SeparatorStatus {
   readonly webgpuAvailable: boolean;
   /** True when the custom WebGPU WGSL MDX STFT/iSTFT + IO-binding engine is active. */
   readonly webgpuStftActive: boolean;
+  /** Concise reason why WebGPU fell back to CPU/WASM (omitted when WebGPU is active). */
+  readonly webgpuDiagnostic?: string;
   readonly note?: string;
 }
 
@@ -143,7 +145,9 @@ export class ChunkSeparator {
   async init(options: SeparatorInitOptions): Promise<SeparatorStatus> {
     await this.dispose();
     const webgpuAvailable = await isWebGpuAvailable();
-    const preferWebGpu = (options.preferWebGpu ?? true) && webgpuAvailable;
+    // Always let the worker probe `navigator.gpu` directly when `preferWebGpu` is not explicitly disabled,
+    // so we both activate WebGPU if worker-available and surface exact fallback diagnostics if unavailable.
+    const preferWebGpu = options.preferWebGpu ?? true;
 
     if (typeof Worker === 'undefined') {
       if (options.modelId !== 'dsp-midside' && options.modelUrl) {
@@ -168,41 +172,62 @@ export class ChunkSeparator {
       return this.status;
     }
 
-    const worker = new Worker(new URL('./separation.worker.ts', import.meta.url), {
-      type: 'module',
-    });
-    worker.onmessage = (event: MessageEvent<SeparationWorkerResponse>) => {
-      this.handleWorkerResponse(event.data);
-    };
-    worker.onerror = (event: ErrorEvent) => {
-      const err = new Error(event.message || 'Separation worker crashed.');
-      this.rejectAllPending(err);
-    };
-    this.worker = worker;
+    const spawnAndInitWorker = async (
+      workerPreferWebGpu: boolean
+    ): Promise<SeparationWorkerResponse> => {
+      const worker = new Worker(new URL('./separation.worker.ts', import.meta.url), {
+        type: 'module',
+      });
+      worker.onmessage = (event: MessageEvent<SeparationWorkerResponse>) => {
+        this.handleWorkerResponse(event.data);
+      };
+      worker.onerror = (event: ErrorEvent) => {
+        const err = new Error(event.message || 'Separation worker crashed.');
+        this.rejectAllPending(err);
+      };
+      this.worker = worker;
 
-    const response = await this.sendRequest(
-      {
-        type: 'init',
-        requestId: this.allocateRequestId(),
-        modelId: options.modelId,
-        modelUrl: options.modelUrl,
-        preferWebGpu,
-      },
-      undefined,
-      options.onProgress
-    );
+      return this.sendRequest(
+        {
+          type: 'init',
+          requestId: this.allocateRequestId(),
+          modelId: options.modelId,
+          modelUrl: options.modelUrl,
+          preferWebGpu: workerPreferWebGpu,
+        },
+        undefined,
+        options.onProgress
+      );
+    };
+
+    let response = await spawnAndInitWorker(preferWebGpu);
+    let carriedWebGpuDiagnostic: string | undefined;
+
+    // CRITICAL iOS MEMORY FIX: If WebGPU session creation failed, terminate the worker immediately
+    // so 100% of its Emscripten WebAssembly.Memory & GPU allocations are freed before spawning a
+    // brand-new clean WASM worker (WASM memory never shrinks inside a surviving worker).
+    if (response.type === 'webgpu-failed') {
+      carriedWebGpuDiagnostic = response.webgpuDiagnostic;
+      const failedWorker = this.worker;
+      this.worker = null;
+      this.rejectAllPending(new Error('Respawning clean WASM worker after WebGPU failure.'));
+      failedWorker?.terminate();
+      response = await spawnAndInitWorker(false);
+    }
 
     if (response.type !== 'init-ok') {
       throw new Error('Unexpected worker response during separator initialization.');
     }
 
+    const finalDiagnostic = carriedWebGpuDiagnostic ?? response.webgpuDiagnostic;
     this.status = {
       initialized: true,
       activeModelId: response.activeModelId,
       executionProvider: response.executionProvider,
       isPreviewDsp: response.isPreviewDsp,
-      webgpuAvailable,
+      webgpuAvailable: webgpuAvailable || response.executionProvider === 'webgpu',
       webgpuStftActive: Boolean(response.webgpuStftActive),
+      ...(finalDiagnostic !== undefined ? { webgpuDiagnostic: finalDiagnostic } : {}),
       ...(response.note !== undefined ? { note: response.note } : {}),
     };
     return this.status;

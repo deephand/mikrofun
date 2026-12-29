@@ -80,7 +80,13 @@ export type SeparationWorkerResponse =
       readonly executionProvider: 'webgpu' | 'wasm' | 'dsp';
       readonly isPreviewDsp: boolean;
       readonly webgpuStftActive?: boolean;
+      readonly webgpuDiagnostic?: string;
       readonly note?: string;
+    }
+  | {
+      readonly type: 'webgpu-failed';
+      readonly requestId: number;
+      readonly webgpuDiagnostic: string;
     }
   | {
       readonly type: 'separated';
@@ -455,6 +461,124 @@ async function releaseSession(): Promise<void> {
   }
 }
 
+/** Options passed to `ort.InferenceSession.create` during single-attempt worker initialization. */
+export interface OnnxSessionCreateOptions {
+  readonly executionProviders: readonly ('webgpu' | 'wasm')[];
+  readonly graphOptimizationLevel?: 'disabled' | 'basic' | 'extended' | 'layout' | 'all';
+  readonly preferredOutputLocation?: 'gpu-buffer' | 'cpu';
+  readonly enableCpuMemArena?: boolean;
+  readonly enableMemPattern?: boolean;
+}
+
+/** Result of `createOnnxSessionWithFallback` (either an active session or a `webgpu-failed` respawn signal). */
+export type OnnxSessionFallbackResult<TSession> =
+  | {
+      readonly status: 'ok';
+      readonly session: TSession;
+      readonly provider: 'webgpu' | 'wasm';
+      readonly webgpuDiagnostic?: string;
+    }
+  | {
+      readonly status: 'webgpu-failed';
+      readonly webgpuDiagnostic: string;
+    };
+
+interface NavigatorGpuProbe {
+  readonly gpu?: {
+    requestAdapter(options?: {
+      readonly powerPreference?: 'low-power' | 'high-performance';
+    }): Promise<unknown | null>;
+  };
+}
+
+function formatShortDiagnostic(prefix: string, err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const singleLine = raw.replace(/\s+/g, ' ').trim();
+  const combined = singleLine ? `${prefix}: ${singleLine}` : prefix;
+  return combined.length > 120 ? `${combined.slice(0, 117)}…` : combined;
+}
+
+async function probeWorkerWebGpu(
+  nav: NavigatorGpuProbe | undefined
+): Promise<{ readonly available: boolean; readonly diagnostic?: string }> {
+  if (!nav?.gpu || typeof nav.gpu.requestAdapter !== 'function') {
+    return { available: false, diagnostic: 'WebGPU API unavailable in worker' };
+  }
+  try {
+    const adapter =
+      (await nav.gpu.requestAdapter({ powerPreference: 'high-performance' })) ??
+      (await nav.gpu.requestAdapter());
+    if (!adapter) {
+      return { available: false, diagnostic: 'No GPU adapter returned' };
+    }
+    return { available: true };
+  } catch (err) {
+    return { available: false, diagnostic: formatShortDiagnostic('GPU adapter error', err) };
+  }
+}
+
+/**
+ * Memory-safe ONNX session initializer for mobile Safari & desktop:
+ *  - Probes `navigator.gpu.requestAdapter()` BEFORE creating any ONNX session.
+ *  - When WebGPU is available, executes **AT MOST ONE** `InferenceSession.create` call
+ *    (`['webgpu']` + `preferredOutputLocation: 'gpu-buffer'`). If it fails, returns
+ *    `{ status: 'webgpu-failed', webgpuDiagnostic }` WITHOUT creating a second session in
+ *    this worker so `ChunkSeparator` can `worker.terminate()` and reclaim 100% of Emscripten
+ *    `WebAssembly.Memory` before spawning a clean WASM worker.
+ *  - When WebGPU is unavailable (no session created yet) or `preferWebGpu === false`, creates
+ *    a single low-RAM WASM session (`enableCpuMemArena: false`, `enableMemPattern: false`).
+ */
+export async function createOnnxSessionWithFallback<TSession>(
+  createSession: (options: OnnxSessionCreateOptions) => Promise<TSession>,
+  options: {
+    readonly preferWebGpu: boolean;
+    readonly navigatorOverride?: NavigatorGpuProbe | undefined;
+    readonly onAttemptProvider?: (provider: 'webgpu' | 'wasm') => void;
+  }
+): Promise<OnnxSessionFallbackResult<TSession>> {
+  let webgpuDiagnostic: string | undefined;
+
+  if (options.preferWebGpu) {
+    const nav =
+      options.navigatorOverride !== undefined
+        ? options.navigatorOverride
+        : (globalThis as unknown as { readonly navigator?: NavigatorGpuProbe }).navigator;
+    const probe = await probeWorkerWebGpu(nav);
+
+    if (!probe.available) {
+      webgpuDiagnostic = probe.diagnostic ?? 'WebGPU API unavailable in worker';
+      console.warn(`[MikroFun] Skipping WebGPU (${webgpuDiagnostic}); using low-RAM WASM.`);
+    } else {
+      options.onAttemptProvider?.('webgpu');
+      try {
+        const session = await createSession({
+          executionProviders: ['webgpu'],
+          preferredOutputLocation: 'gpu-buffer',
+        });
+        return { status: 'ok', session, provider: 'webgpu' };
+      } catch (err) {
+        const diag = formatShortDiagnostic('WebGPU init failed', err);
+        console.warn(`[MikroFun] WebGPU session failed (${diag}); signaling worker respawn for clean WASM:`, err);
+        return { status: 'webgpu-failed', webgpuDiagnostic: diag };
+      }
+    }
+  }
+
+  options.onAttemptProvider?.('wasm');
+  const wasmSession = await createSession({
+    executionProviders: ['wasm'],
+    graphOptimizationLevel: 'extended',
+    enableCpuMemArena: false,
+    enableMemPattern: false,
+  });
+  return {
+    status: 'ok',
+    session: wasmSession,
+    provider: 'wasm',
+    ...(webgpuDiagnostic !== undefined ? { webgpuDiagnostic } : {}),
+  };
+}
+
 async function handleInit(
   requestId: number,
   modelId: SeparationModelId,
@@ -488,7 +612,8 @@ async function handleInit(
 
   let modelBytes: Uint8Array | null = await loadModelBytesWithCacheAndMirrors(requestId, modelUrl);
   const modelByteLength = modelBytes.byteLength;
-  const ort = await import('onnxruntime-web');
+  // Use the native WebGPU EP bundle (`ort.webgpu.bundle.min.mjs` + asyncify WASM) required for Safari 26 / iOS 26.
+  const ort = await import('onnxruntime-web/webgpu');
   // Single-threaded WASM avoids SharedArrayBuffer errors on static hosts without COOP/COEP headers (e.g. GitHub Pages).
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.simd = true;
@@ -498,80 +623,57 @@ async function handleInit(
     // Ignore read-only or unavailable webgpu flags.
   }
 
-  const providers: ('webgpu' | 'wasm')[] = preferWebGpu ? ['webgpu', 'wasm'] : ['wasm'];
   let chosenProvider: 'webgpu' | 'wasm' = 'wasm';
+  let webgpuDiagnostic: string | undefined;
 
-  for (const provider of providers) {
-    postInitProgress(requestId, {
-      phase: 'compiling',
-      loadedBytes: modelByteLength,
-      totalBytes: modelByteLength,
-      percent: 100,
-      executionProvider: provider,
-      message:
-        provider === 'webgpu'
-          ? 'Compiling WebGPU vocal-removal model…'
-          : 'Initializing WASM vocal-removal model…',
-    });
-
-    if (provider === 'webgpu') {
-      const webgpuEp = [{ name: 'webgpu' as const, powerPreference: 'high-performance' as const }];
-      try {
-        // First try zero-copy WebGPU IO Binding (`preferredOutputLocation: 'gpu-buffer'`).
-        const session = await ort.InferenceSession.create(modelBytes, {
-          executionProviders: webgpuEp,
-          graphOptimizationLevel: 'extended',
-          preferredOutputLocation: 'gpu-buffer',
-        });
-        ortSession = session as unknown as OrtSessionLike;
-        ortTensorCtor = ort.Tensor as unknown as OrtTensorCtorLike;
-        activeModelId = modelId;
-        activeOnnxArch = detectOnnxArchitecture(ortSession, modelId);
-        chosenProvider = 'webgpu';
-        break;
-      } catch (ioErr) {
-        console.warn(
-          '[MikroFun] WebGPU session with preferredOutputLocation="gpu-buffer" failed, retrying standard WebGPU:',
-          ioErr
-        );
+  try {
+    const result = await createOnnxSessionWithFallback(
+      async (sessionOpts) => {
+        if (!modelBytes) {
+          throw new Error('Model buffer unavailable.');
+        }
+        return ort.InferenceSession.create(modelBytes, sessionOpts);
+      },
+      {
+        preferWebGpu,
+        onAttemptProvider: (provider) => {
+          postInitProgress(requestId, {
+            phase: 'compiling',
+            loadedBytes: modelByteLength,
+            totalBytes: modelByteLength,
+            percent: 100,
+            executionProvider: provider,
+            message:
+              provider === 'webgpu'
+                ? 'Compiling WebGPU vocal-removal model…'
+                : 'Initializing WASM vocal-removal model…',
+          });
+        },
       }
+    );
 
-      try {
-        const session = await ort.InferenceSession.create(modelBytes, {
-          executionProviders: webgpuEp,
-          graphOptimizationLevel: 'extended',
-        });
-        ortSession = session as unknown as OrtSessionLike;
-        ortTensorCtor = ort.Tensor as unknown as OrtTensorCtorLike;
-        activeModelId = modelId;
-        activeOnnxArch = detectOnnxArchitecture(ortSession, modelId);
-        chosenProvider = 'webgpu';
-        break;
-      } catch (webgpuErr) {
-        console.warn('[MikroFun] WebGPU session failed, falling back to WASM:', webgpuErr);
-      }
-      continue;
-    }
-
-    try {
-      const session = await ort.InferenceSession.create(modelBytes, {
-        executionProviders: ['wasm'],
-        graphOptimizationLevel: 'extended',
+    if (result.status === 'webgpu-failed') {
+      workerScope.postMessage({
+        type: 'webgpu-failed',
+        requestId,
+        webgpuDiagnostic: result.webgpuDiagnostic,
       });
-      ortSession = session as unknown as OrtSessionLike;
-      ortTensorCtor = ort.Tensor as unknown as OrtTensorCtorLike;
-      activeModelId = modelId;
-      activeOnnxArch = detectOnnxArchitecture(ortSession, modelId);
-      chosenProvider = 'wasm';
-      break;
-    } catch (wasmErr) {
-      console.warn('[MikroFun] WASM session initialization failed:', wasmErr);
-      throw new Error(`Failed to initialize ONNX model '${modelId}' from ${modelUrl}.`);
+      return;
     }
-  }
 
-  // Release the ~67 MB model byte buffer immediately after session creation so mobile browsers can reclaim RAM.
-  modelBytes = null;
+    ortSession = result.session as unknown as OrtSessionLike;
+    ortTensorCtor = ort.Tensor as unknown as OrtTensorCtorLike;
+    activeModelId = modelId;
+    activeOnnxArch = detectOnnxArchitecture(ortSession, modelId);
+    chosenProvider = result.provider;
+    webgpuDiagnostic = result.webgpuDiagnostic;
+  } catch (wasmErr) {
+    console.warn('[MikroFun] WASM session initialization failed:', wasmErr);
+    throw new Error(`Failed to initialize ONNX model '${modelId}' from ${modelUrl}.`);
+  } finally {
+    // Release the ~67 MB model byte buffer immediately after session creation so mobile browsers can reclaim RAM.
+    modelBytes = null;
+  }
 
   // Initialize custom WebGPU WGSL MDX STFT/iSTFT on ORT's WebGPU device (created with full adapter limits).
   if (chosenProvider === 'webgpu' && activeOnnxArch === 'mdx-4d') {
@@ -579,6 +681,8 @@ async function handleInit(
       ?.device as WebGpuDeviceLike | undefined;
     if (gpuDevice && typeof gpuDevice.createShaderModule === 'function') {
       webGpuStft = await createWebGpuMdxStft(gpuDevice);
+    } else {
+      console.warn('[MikroFun] ort.env.webgpu.device unavailable after WebGPU init — using CPU STFT.');
     }
   }
 
@@ -601,6 +705,7 @@ async function handleInit(
     executionProvider: chosenProvider,
     isPreviewDsp: false,
     webgpuStftActive: webGpuStft !== null,
+    ...(webgpuDiagnostic !== undefined ? { webgpuDiagnostic } : {}),
   });
 }
 
@@ -800,33 +905,35 @@ async function runOnnxChunk(chunk: AudioChunk): Promise<SeparatedChunk> {
   };
 }
 
-workerScope.onmessage = (event: MessageEvent<SeparationWorkerRequest>) => {
-  const msg = event.data;
-  void (async () => {
-    try {
-      if (msg.type === 'init') {
-        await handleInit(msg.requestId, msg.modelId, msg.modelUrl, msg.preferWebGpu);
-      } else if (msg.type === 'separate') {
-        const result = ortSession
-          ? await runOnnxChunk(msg.chunk)
-          : runMidSideDsp(msg.chunk, activeModelId);
-        workerScope.postMessage(
-          { type: 'separated', requestId: msg.requestId, result },
-          [
-            result.instrumentalLeft.buffer,
-            result.instrumentalRight.buffer,
-            result.vocalLeft.buffer,
-            result.vocalRight.buffer,
-            result.vocalMono16k.buffer,
-          ]
-        );
-      } else if (msg.type === 'dispose') {
-        await releaseSession();
-        workerScope.postMessage({ type: 'disposed', requestId: msg.requestId });
+if (typeof workerScope.postMessage === 'function') {
+  workerScope.onmessage = (event: MessageEvent<SeparationWorkerRequest>) => {
+    const msg = event.data;
+    void (async () => {
+      try {
+        if (msg.type === 'init') {
+          await handleInit(msg.requestId, msg.modelId, msg.modelUrl, msg.preferWebGpu);
+        } else if (msg.type === 'separate') {
+          const result = ortSession
+            ? await runOnnxChunk(msg.chunk)
+            : runMidSideDsp(msg.chunk, activeModelId);
+          workerScope.postMessage(
+            { type: 'separated', requestId: msg.requestId, result },
+            [
+              result.instrumentalLeft.buffer,
+              result.instrumentalRight.buffer,
+              result.vocalLeft.buffer,
+              result.vocalRight.buffer,
+              result.vocalMono16k.buffer,
+            ]
+          );
+        } else if (msg.type === 'dispose') {
+          await releaseSession();
+          workerScope.postMessage({ type: 'disposed', requestId: msg.requestId });
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Unknown worker separation error.';
+        workerScope.postMessage({ type: 'error', requestId: msg.requestId, message });
       }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unknown worker separation error.';
-      workerScope.postMessage({ type: 'error', requestId: msg.requestId, message });
-    }
-  })();
-};
+    })();
+  };
+}

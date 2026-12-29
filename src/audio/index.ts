@@ -33,7 +33,13 @@ export type { StitchedStereoSlice } from './overlapAdd';
 
 export { ChunkSeparator, isWebGpuAvailable, separateMidSideChunk } from './separator';
 export type { SeparatorInitOptions, SeparatorStatus } from './separator';
-export type { SeparationWorkerRequest, SeparationWorkerResponse } from './separation.worker';
+export { createOnnxSessionWithFallback } from './separation.worker';
+export type {
+  OnnxSessionCreateOptions,
+  OnnxSessionFallbackResult,
+  SeparationWorkerRequest,
+  SeparationWorkerResponse,
+} from './separation.worker';
 
 export {
   DEFAULT_MDX_VOC_FT_URL,
