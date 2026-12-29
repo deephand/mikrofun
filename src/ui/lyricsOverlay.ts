@@ -440,15 +440,22 @@ export class LyricsOverlayController {
       wordsEl.className =
         'flex flex-wrap items-baseline justify-start gap-x-2.5 gap-y-1 text-2xl sm:text-3xl md:text-[2.35rem] font-black tracking-tight leading-[1.18] max-w-full';
 
+      const romTexts = this.showRomanization
+        ? displayWords.map((word) => (word.romanized && word.romanized.trim()) || romanizeForCtc(word.word))
+        : [];
+      const hasReadableRomaji = this.showRomanization && /[a-z0-9]/i.test(romTexts.join(' '));
+
       let romanizedEl: HTMLDivElement | null = null;
-      if (this.showRomanization) {
+      if (hasReadableRomaji) {
         romanizedEl = document.createElement('div');
         romanizedEl.className =
           'hidden mt-1.5 flex-wrap items-center justify-start gap-x-2 gap-y-0.5 text-sm sm:text-base font-medium tracking-wide text-sky-300/90';
       }
 
       const wordNodes: WordDomNode[] = [];
-      for (const word of displayWords) {
+      for (let wIdx = 0; wIdx < displayWords.length; wIdx++) {
+        const word = displayWords[wIdx];
+        if (!word) continue;
         const span = document.createElement('span');
         span.className = 'ams-word';
         span.dataset['wordState'] = 'upcoming';
@@ -460,8 +467,7 @@ export class LyricsOverlayController {
         if (romanizedEl) {
           romSpan = document.createElement('span');
           romSpan.className = 'transition-colors duration-150';
-          const romText = (word.romanized && word.romanized.trim()) || romanizeForCtc(word.word);
-          romSpan.textContent = romText;
+          romSpan.textContent = romTexts[wIdx] ?? '';
           romanizedEl.appendChild(romSpan);
         }
 

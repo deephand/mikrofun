@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { MicPitchSample, NoteBar } from '../types/karaoke';
+import type { LyricLine, MicPitchSample, NoteBar } from '../types/karaoke';
 import {
   DEFAULT_OFFLINE_CLARITY_MIN,
   KaraokeScoringEngine,
@@ -9,6 +9,7 @@ import {
   detectBluetoothMicWarning,
   detectPitchMpm,
   extractMelodyFromVocalStem,
+  filterBarsToLyricWindows,
   hzToMidi,
   midiToHz,
   midiToNoteName,
@@ -288,6 +289,55 @@ describe('Offline melody extractor & rap tagger (melodyExtractor.ts)', () => {
       expect(f.timeSec).toBeGreaterThanOrEqual(2.2 - 0.35);
       expect(f.timeSec).toBeLessThanOrEqual(3.0 + 0.35);
     }
+  });
+
+  it('filterBarsToLyricWindows drops phantom intro/interlude bars while keeping lyric & ±0.65s padded bars', () => {
+    const sampleContour = [
+      { timeSec: 25.0, midi: 60.1 },
+      { timeSec: 25.2, midi: 60.0 },
+    ] as const;
+    const bars: readonly NoteBar[] = [
+      // Phantom solo-instrument bleed during 24s instrumental intro (0..24s)
+      { id: 0, startSec: 2.0, endSec: 2.8, midi: 64, noteName: 'E4', isRap: false },
+      { id: 1, startSec: 12.5, endSec: 13.4, midi: 67, noteName: 'G4', isRap: false },
+      { id: 2, startSec: 22.8, endSec: 23.2, midi: 62, noteName: 'D4', isRap: false }, // ends 0.8s before line 1 -> outside 0.65s pad
+      // Breathy attack overlapping the leading 0.65s padding of line 1 (24.0 - 0.65 = 23.35)
+      { id: 3, startSec: 23.1, endSec: 23.5, midi: 60, noteName: 'C4', isRap: false },
+      // Core sung note inside line 1 (24.0..28.0) with vibrato contour preserved
+      { id: 4, startSec: 24.8, endSec: 25.6, midi: 60, noteName: 'C4', isRap: false, contour: sampleContour },
+      // Trailing vibrato overlapping the trailing 0.65s padding of line 1 (28.0 + 0.65 = 28.65)
+      { id: 5, startSec: 28.4, endSec: 28.9, midi: 62, noteName: 'D4', isRap: false },
+      // Phantom bleed during mid-song instrumental break (28.65..39.35)
+      { id: 6, startSec: 33.0, endSec: 34.2, midi: 65, noteName: 'F4', isRap: false },
+      // Sung note inside line 2 (40.0..44.0)
+      { id: 7, startSec: 40.5, endSec: 41.3, midi: 64, noteName: 'E4', isRap: false },
+      // Phantom outro bleed well past line 2 (44.0 + 0.65 = 44.65)
+      { id: 8, startSec: 47.0, endSec: 48.0, midi: 60, noteName: 'C4', isRap: false },
+    ];
+
+    const lines: readonly LyricLine[] = [
+      { start: 24.0, end: 28.0, text: 'First sung line', words: [] },
+      { start: 40.0, end: 44.0, text: 'Second sung line', words: [] },
+    ];
+
+    // Empty lines returns all bars unchanged (same reference).
+    expect(filterBarsToLyricWindows(bars, [])).toBe(bars);
+
+    // Default userOffsetMs = 0, padSec = 0.65
+    const filtered = filterBarsToLyricWindows(bars, lines);
+    expect(filtered.map((b) => b.id)).toEqual([3, 4, 5, 7]);
+    // Preserves bar IDs and vibrato contours non-destructively.
+    expect(filtered[1]?.contour).toEqual(sampleContour);
+
+    // Positive userOffsetMs (+1000 ms shifts line 1 window to [24.35, 29.65]):
+    // drops bar 3 (ends 23.5 < 24.35), keeps 4, 5, 7.
+    const shiftedPos = filterBarsToLyricWindows(bars, lines, 1000);
+    expect(shiftedPos.map((b) => b.id)).toEqual([4, 5, 7]);
+
+    // Negative userOffsetMs (-1000 ms shifts line 1 window to [22.35, 27.65]):
+    // brings bar 2 (22.8..23.2) inside window, drops bar 5 (starts 28.4 > 27.65).
+    const shiftedNeg = filterBarsToLyricWindows(bars, lines, -1000);
+    expect(shiftedNeg.map((b) => b.id)).toEqual([2, 3, 4, 7]);
   });
 });
 

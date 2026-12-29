@@ -32,6 +32,7 @@ export {
   DEFAULT_OFFLINE_CLARITY_MIN,
   extractMelodyFromVocalStem,
   extractMelodyWithBackend,
+  filterBarsToLyricWindows,
   quantizeFramesToBars,
   type ActiveTimeInterval,
   type MelodyExtractionOptions,

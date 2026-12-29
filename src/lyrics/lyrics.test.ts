@@ -6,17 +6,22 @@ import {
   autoSyncPlainLyricsToVocals,
   cleanYouTubeTitle,
   computeVocalActivityMask,
+  containsJapaneseScript,
+  containsKanji,
   createManualLyricsTrack,
   detectLyricsDrift,
   detectScriptLanguageHint,
   detectVocalSpans,
+  enrichLyricsTrackWithJapaneseRomaji,
   foldToAscii,
   interpolateLineWords,
+  kanaToRomaji,
   lookupLyrics,
   parseLrc,
   parseLyricsfileYaml,
   parseSponsorBlockSegments,
   romanizeForCtc,
+  romanizeJapaneseText,
   scoreLrclibCandidate,
   stringSimilarity,
   viterbiCtcAlign,
@@ -674,6 +679,105 @@ describe('romanize', () => {
     expect(detectScriptLanguageHint('Gidecek yerim mi var ağları')).toBe('tr');
     expect(detectScriptLanguageHint('Ich könnte Fußabdrücke sehen')).toBe('de');
     expect(detectScriptLanguageHint('Hello world')).toBe('en');
+  });
+
+  it('converts Hiragana & Katakana to Modified Hepburn Romaji synchronously (Tier 1)', () => {
+    expect(containsJapaneseScript('先端を握り、付けましょう兄貴！')).toBe(true);
+    expect(containsKanji('先端を握り、付けましょう兄貴！')).toBe(true);
+    expect(containsJapaneseScript('Hello world')).toBe(false);
+    expect(containsKanji('ひらがな')).toBe(false);
+
+    // Basic hiragana, katakana & digraphs
+    expect(kanaToRomaji('きゃしゃちゃじゃ')).toBe('kyashachaja');
+    expect(kanaToRomaji('ふぁてぃシェチェヴァ')).toBe('fatishecheva');
+
+    // Sokuon consonant doubling (っ / ッ)
+    expect(kanaToRomaji('まって')).toBe('matte');
+    expect(kanaToRomaji('こっち')).toBe('kotchi');
+    expect(kanaToRomaji('さっか')).toBe('sakka');
+
+    // Prolonged sound mark (ー)
+    expect(kanaToRomaji('ラーメン')).toBe('raamen');
+    expect(kanaToRomaji('スター')).toBe('sutaa');
+
+    // Syllabic ん / ン before vowel or y
+    expect(kanaToRomaji('しんや')).toBe("shin'ya");
+    expect(kanaToRomaji('かんい')).toBe("kan'i");
+    expect(kanaToRomaji('にほん')).toBe('nihon');
+
+    // Punctuation & synchronous romanizeForCtc integration
+    expect(kanaToRomaji('こんにちは、せかい！すごい？はい。')).toBe('konnichiha, sekai! sugoi? hai.');
+    expect(romanizeForCtc('ラーメン！')).toBe('raamen!');
+  });
+
+  it('converts real Japanese Kanji + grammatical particles to Hepburn Romaji via @patdx/kuromoji (Tier 2)', async () => {
+    const line1 = await romanizeJapaneseText('先端を握り、付けましょう兄貴！');
+    expect(line1).toContain('sentan');
+    expect(line1).toContain('nigiri');
+    expect(line1).toContain('tsukemashou');
+    expect(line1).toContain('aniki');
+
+    const line2 = await romanizeJapaneseText('柱も桁も、入れましょう兄貴！');
+    expect(line2).toContain('hashira');
+    expect(line2).toContain('keta');
+    expect(line2).toContain('iremashou');
+    expect(line2).toContain('aniki');
+
+    const particles = await romanizeJapaneseText('私は学校へ行きます');
+    expect(particles).toBe('watashi wa gakkou e ikimasu');
+
+    // Sokuon across verb stem + conjunctive particle boundary (言っ + て)
+    const sokuonVerb = await romanizeJapaneseText('言ってみたい');
+    expect(sokuonVerb).toBe('ittemitai');
+  });
+
+  it('enriches Japanese LyricsTrack lines with grouped singing phrases, romanized readings, and monotonic word timings', async () => {
+    const rawTrack: LyricsTrack = {
+      source: 'lrclib',
+      isSynced: true,
+      hasWordSync: false,
+      offsetMs: 0,
+      lines: [
+        { start: 2.0, end: 5.0, text: '先端を握り、付けましょう兄貴！', words: [] },
+        { start: 5.5, end: 8.5, text: '柱も桁も、入れましょう兄貴！', words: [] },
+        {
+          start: 9.0,
+          end: 11.5,
+          text: '私は 学校へ 行きます',
+          words: [
+            { word: '私は', start: 9.0, end: 9.8 },
+            { word: '学校へ', start: 9.8, end: 10.7 },
+            { word: '行きます', start: 10.7, end: 11.5 },
+          ],
+        },
+      ],
+      plainLyrics: '先端を握り、付けましょう兄貴！\n柱も桁も、入れましょう兄貴！\n私は 学校へ 行きます',
+    };
+
+    const enriched = await enrichLyricsTrackWithJapaneseRomaji(rawTrack);
+    expect(enriched.hasWordSync).toBe(true);
+    expect(enriched.lines).toHaveLength(3);
+
+    // Line 0 (unspaced): grouped into natural phrases with monotonic timings and romaji
+    const l0 = enriched.lines[0];
+    expect(l0?.words.length).toBeGreaterThanOrEqual(3);
+    expect(l0?.words.map((w) => w.romanized).join(' ')).toContain('sentan o');
+    expect(l0?.words.map((w) => w.romanized).join(' ')).toContain('tsukemashou');
+    expect(l0?.words.map((w) => w.romanized).join(' ')).toContain('aniki!');
+    expect(l0?.words[0]?.start).toBeCloseTo(2.0, 2);
+    for (let i = 1; i < (l0?.words.length ?? 0); i++) {
+      const prev = l0?.words[i - 1];
+      const curr = l0?.words[i];
+      expect(curr!.start).toBeGreaterThanOrEqual(prev!.end - 1e-4);
+      expect(curr!.end).toBeGreaterThanOrEqual(curr!.start);
+      expect(curr!.end).toBeLessThanOrEqual(l0!.end + 1e-4);
+    }
+
+    // Line 2 (pre-spaced): preserves exact timestamps and populates romanized on each word
+    const l2 = enriched.lines[2];
+    expect(l2?.words.map((w) => w.romanized)).toEqual(['watashi wa', 'gakkou e', 'ikimasu']);
+    expect(l2?.words[0]?.start).toBe(9.0);
+    expect(l2?.words[2]?.end).toBe(11.5);
   });
 });
 

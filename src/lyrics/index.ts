@@ -31,7 +31,22 @@ export {
   type SponsorBlockIntroResult,
 } from './lrclibClient';
 
-export { detectScriptLanguageHint, romanizeForCtc } from './romanize';
+export {
+  containsJapaneseScript,
+  containsKanji,
+  detectScriptLanguageHint,
+  kanaToRomaji,
+  romanizeForCtc,
+} from './romanize';
+
+export {
+  enrichLyricsTrackWithJapaneseRomaji,
+  groupTokensIntoJapanesePhrases,
+  loadJapaneseTokenizer,
+  romanizeJapaneseText,
+  type JapanesePhrase,
+  type JapaneseTokenizer,
+} from './japaneseRomaji';
 
 export {
   alignWordsWithCtc,

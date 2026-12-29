@@ -18,8 +18,18 @@ import {
   type PlaybackMonitorMode,
   type TrackAudioBuffers,
 } from '../audio';
-import { autoSyncPlainLyricsToVocals } from '../lyrics';
-import { DEFAULT_OFFLINE_CLARITY_MIN, KaraokeScoringEngine, extractMelodyFromVocalStem } from '../pitch';
+import {
+  autoSyncPlainLyricsToVocals,
+  containsJapaneseScript,
+  containsKanji,
+  enrichLyricsTrackWithJapaneseRomaji,
+} from '../lyrics';
+import {
+  DEFAULT_OFFLINE_CLARITY_MIN,
+  KaraokeScoringEngine,
+  extractMelodyFromVocalStem,
+  filterBarsToLyricWindows,
+} from '../pitch';
 import type {
   LyricMatchCandidate,
   LyricMatchConfidence,
@@ -142,7 +152,9 @@ export class KaraokeAppController {
   private activeSongMetadata: SongMetadata | null = null;
   private activeTrackBuffers: TrackAudioBuffers | null = null;
   private activeModelId: SeparationModelId = 'mdx-voc-ft-webgpu';
+  private rawNoteBars: readonly NoteBar[] = [];
   private activeNoteBars: readonly NoteBar[] = [];
+  private romajiEnrichmentSeq = 0;
   private activeVocalMono16k: { readonly samples: Float32Array; readonly sampleRate: number } | null = null;
   private pendingPlainLyrics: string | null = null;
   private autoResumeMicOnPlay = false;
@@ -436,8 +448,9 @@ export class KaraokeAppController {
 
     if (resetLyrics) {
       if (effectiveLyrics) {
-        this.applyLyricsTrack(effectiveLyrics, metadata.language === 'ko');
+        this.applyLyricsTrack(effectiveLyrics, trackShouldAutoRomanize(effectiveLyrics, metadata.language));
       } else {
+        this.romajiEnrichmentSeq += 1;
         this.activeLyricsTrack = null;
         this.lyricsOverlay.setTrack(null, 0);
         this.updateLyricsPresenceUi(false);
@@ -446,23 +459,22 @@ export class KaraokeAppController {
       this.updateLyricsPresenceUi(this.hasLoadedLyrics);
     }
 
-    let effectiveBars = bars;
+    let rawBars = bars;
     if (
       this.activeTrackIsFastMode &&
       effectiveLyrics?.isSynced &&
       effectiveLyrics.lines.length > 0 &&
       (lyricsUpdated || bars.length === 0)
     ) {
-      effectiveBars = extractMelodyFromVocalStem(this.activeVocalMono16k.samples, 16000, 0, {
+      rawBars = extractMelodyFromVocalStem(this.activeVocalMono16k.samples, 16000, 0, {
         includeRapBars: false,
         clarityMin: this.melodyClarityMin,
-        activeIntervals: effectiveLyrics.lines,
       }).bars;
     }
 
     this.scoring.reset();
     this.simSinger.resetClock();
-    this.setNoteBars(effectiveBars, true);
+    this.setNoteBars(rawBars, true);
     updateScoreHud(this.refs, this.scoring.getState());
     this.applyPitchCue(null);
 
@@ -512,7 +524,7 @@ export class KaraokeAppController {
     this.refs.vocalEntryMarker.classList.add('hidden');
     this.setAmbientThumbnail(metadata.thumbnailUrl);
     if (!this.pendingPlainLyrics) {
-      this.applyLyricsTrack(lyrics, metadata.language === 'ko');
+      this.applyLyricsTrack(lyrics, trackShouldAutoRomanize(lyrics, metadata.language));
     }
     this.syncAmbiguousLyricsPrompt();
   }
@@ -526,6 +538,8 @@ export class KaraokeAppController {
     setTogglePillState(this.refs.romanizationBtn, autoRomanize, 'sky');
     this.lyricsOverlay.setTrack(track, 0);
     this.updateLyricsPresenceUi(track.lines.length > 0 || track.plainLyrics.trim().length > 0);
+    this.applyEffectiveNoteBars(false);
+    this.maybeEnrichJapaneseRomaji(track);
   }
 
   private applySelectedCandidate(candidate: LyricMatchCandidate): void {
@@ -558,12 +572,20 @@ export class KaraokeAppController {
       this.captureFlow.setManualLyricsOverride(chosenTrack);
     }
 
+    const shouldRomanize = trackShouldAutoRomanize(chosenTrack, this.activeSongMetadata?.language);
+    if (shouldRomanize) {
+      this.lyricsOverlay.setShowRomanization(true);
+      setTogglePillState(this.refs.romanizationBtn, true, 'sky');
+    }
+
     this.activeLyricsTrack = chosenTrack;
     this.activeLyricsPlain = chosenTrack.plainLyrics;
     this.lyricsOverlay.setTrack(chosenTrack, 0);
     this.updateLyricsPresenceUi(chosenTrack.lines.length > 0 || chosenTrack.plainLyrics.trim().length > 0);
     this.refreshFastModeBarsForLyrics(chosenTrack);
+    this.applyEffectiveNoteBars(false);
     void this.persistActiveTrackLyrics(chosenTrack);
+    this.maybeEnrichJapaneseRomaji(chosenTrack);
     showStageToast(this.refs.toastContainer, 'Lyrics updated!', 'success');
   }
 
@@ -573,6 +595,12 @@ export class KaraokeAppController {
     setLyricsConfirmPromptVisible(this.refs, false);
     this.lyricUserOffsetMs = 0;
     setSignedMsText(this.refs.lyricOffsetValueEl, 0);
+
+    const shouldRomanize = trackShouldAutoRomanize(track, this.activeSongMetadata?.language);
+    if (shouldRomanize) {
+      this.lyricsOverlay.setShowRomanization(true);
+      setTogglePillState(this.refs.romanizationBtn, true, 'sky');
+    }
 
     if (!track.isSynced && track.plainLyrics.trim()) {
       const vocal = this.getActiveVocalMono16k();
@@ -593,7 +621,9 @@ export class KaraokeAppController {
         this.lyricsOverlay.setTrack(autoSynced, 0);
         this.updateLyricsPresenceUi(autoSynced.lines.length > 0 || autoSynced.plainLyrics.trim().length > 0);
         this.refreshFastModeBarsForLyrics(autoSynced);
+        this.applyEffectiveNoteBars(false);
         void this.persistActiveTrackLyrics(autoSynced);
+        this.maybeEnrichJapaneseRomaji(autoSynced);
         showStageToast(
           this.refs.toastContainer,
           'Auto-synced pasted lyrics to the vocals. Fine-tune anytime in Settings → Lyric Offset.',
@@ -609,6 +639,7 @@ export class KaraokeAppController {
       this.activeLyricsPlain = track.plainLyrics;
       this.lyricsOverlay.setTrack(track, 0);
       this.updateLyricsPresenceUi(true);
+      this.maybeEnrichJapaneseRomaji(track);
       showStageToast(
         this.refs.toastContainer,
         'Plain lyrics saved — will auto-sync to vocals as soon as capture finishes.',
@@ -625,12 +656,37 @@ export class KaraokeAppController {
     this.lyricsOverlay.setTrack(track, 0);
     this.updateLyricsPresenceUi(track.lines.length > 0 || track.plainLyrics.trim().length > 0);
     this.refreshFastModeBarsForLyrics(track);
+    this.applyEffectiveNoteBars(false);
     void this.persistActiveTrackLyrics(track);
+    this.maybeEnrichJapaneseRomaji(track);
     showStageToast(
       this.refs.toastContainer,
       `Applied ${track.lines.length} synced lyric lines.`,
       'success',
     );
+  }
+
+  /** Asynchronously enrich Kanji Romaji via lazy `@patdx/kuromoji` without blocking playback. */
+  private maybeEnrichJapaneseRomaji(track: LyricsTrack): void {
+    const seq = ++this.romajiEnrichmentSeq;
+    if (!trackNeedsJapaneseKanjiRomaji(track)) {
+      return;
+    }
+    void enrichLyricsTrackWithJapaneseRomaji(track)
+      .then((enriched) => {
+        if (seq !== this.romajiEnrichmentSeq) return;
+        this.activeLyricsTrack = enriched;
+        this.activeLyricsPlain = enriched.plainLyrics;
+        if (this.captureSnapshot.active) {
+          this.captureFlow.setManualLyricsOverride(enriched);
+        }
+        this.lyricsOverlay.setTrack(enriched, this.lyricUserOffsetMs);
+        this.lyricsOverlay.update(this.playback.getCurrentTime());
+        void this.persistActiveTrackLyrics(enriched);
+      })
+      .catch(() => {
+        // Non-fatal: Tier-1 synchronous Kana Romaji remains active if CDN is unreachable.
+      });
   }
 
   private syncAmbiguousLyricsPrompt(): void {
@@ -639,7 +695,7 @@ export class KaraokeAppController {
     updateTrackLyricsPill(this.refs, this.hasLoadedLyrics, needsReview);
   }
 
-  /** Persist newly provided lyrics back into browser Saved Songs storage when a song is loaded. */
+  /** Persist newly provided or Romaji-enriched lyrics back into browser Saved Songs storage. */
   private async persistActiveTrackLyrics(lyrics: LyricsTrack): Promise<void> {
     const metadata = this.activeSongMetadata;
     const buffers = this.activeTrackBuffers;
@@ -661,7 +717,7 @@ export class KaraokeAppController {
         vocalLeft: vocL,
         vocalRight: vocR,
         lyrics,
-        pitchBars: this.activeNoteBars,
+        pitchBars: this.rawNoteBars.length > 0 ? this.rawNoteBars : this.activeNoteBars,
       });
       await this.refreshCacheUi(false);
     } catch {
@@ -680,21 +736,16 @@ export class KaraokeAppController {
       {
         includeRapBars: false,
         clarityMin: this.melodyClarityMin,
-        activeIntervals: track.lines,
       },
     );
     this.setNoteBars(refreshed.bars, true);
   }
 
-  /** Re-extract Melody Ribbon bars live (~30 ms) when the user adjusts the Advanced Melody Clarity slider. */
+  /** Re-extract raw Melody Ribbon bars live (~30 ms) when the user adjusts the Melody Clarity slider. */
   private reextractActiveMelodyLive(): void {
     if (!this.activeVocalMono16k || this.activeVocalMono16k.samples.length === 0) {
       return;
     }
-    const useFastIntervals =
-      this.activeTrackIsFastMode &&
-      this.activeLyricsTrack?.isSynced &&
-      this.activeLyricsTrack.lines.length > 0;
     const refreshed = extractMelodyFromVocalStem(
       this.activeVocalMono16k.samples,
       this.activeVocalMono16k.sampleRate,
@@ -702,12 +753,10 @@ export class KaraokeAppController {
       {
         includeRapBars: !this.activeTrackIsFastMode,
         clarityMin: this.melodyClarityMin,
-        ...(useFastIntervals && this.activeLyricsTrack
-          ? { activeIntervals: this.activeLyricsTrack.lines }
-          : {}),
       },
     );
-    this.setNoteBars(refreshed.bars, false);
+    this.rawNoteBars = refreshed.bars;
+    this.applyEffectiveNoteBars(false);
   }
 
   private updateLyricsPresenceUi(hasLyrics: boolean): void {
@@ -720,10 +769,25 @@ export class KaraokeAppController {
   }
 
   private setNoteBars(bars: readonly NoteBar[], resetVisuals: boolean): void {
-    this.activeNoteBars = bars;
-    this.scoring.setNoteBars(bars);
-    this.simSinger.setNoteBars(bars);
-    this.pitchCanvas.setNoteBars(bars, resetVisuals);
+    this.rawNoteBars = bars;
+    this.applyEffectiveNoteBars(resetVisuals);
+  }
+
+  /** Non-destructively gate raw melody bars to synced lyric windows (`±0.65 s` padding). */
+  private applyEffectiveNoteBars(resetVisuals: boolean): void {
+    const effective =
+      this.activeLyricsTrack?.isSynced && this.activeLyricsTrack.lines.length > 0
+        ? filterBarsToLyricWindows(
+            this.rawNoteBars,
+            this.activeLyricsTrack.lines,
+            this.lyricUserOffsetMs,
+            0.65,
+          )
+        : this.rawNoteBars;
+    this.activeNoteBars = effective;
+    this.scoring.setNoteBars(effective);
+    this.simSinger.setNoteBars(effective);
+    this.pitchCanvas.setNoteBars(effective, resetVisuals);
   }
 
   private async mountYouTubeBackdrop(
@@ -1031,6 +1095,7 @@ export class KaraokeAppController {
         this.lyricsOverlay.setUserOffsetMs(this.lyricUserOffsetMs);
         this.lyricsOverlay.update(this.playback.getCurrentTime());
         setSignedMsText(this.refs.lyricOffsetValueEl, this.lyricUserOffsetMs);
+        this.applyEffectiveNoteBars(false);
       },
       onMelodyClarityChange: (clarityMin) => {
         const clamped = Math.max(0.4, Math.min(0.85, Math.round(clarityMin * 100) / 100));
@@ -1171,4 +1236,27 @@ function saveMelodyClarity(value: number): void {
   } catch {
     // Ignore storage quota / private browsing errors.
   }
+}
+
+function extractCombinedTrackText(track: LyricsTrack): string {
+  const lineText = track.lines.map((l) => l.text).join(' ');
+  return `${lineText} ${track.plainLyrics}`.trim();
+}
+
+function trackShouldAutoRomanize(track: LyricsTrack, languageHint?: string): boolean {
+  if (languageHint === 'ko' || languageHint === 'ja') return true;
+  const combined = extractCombinedTrackText(track);
+  if (!combined) return false;
+  return /[\uac00-\ud7a3]/.test(combined) || containsJapaneseScript(combined);
+}
+
+function trackNeedsJapaneseKanjiRomaji(track: LyricsTrack): boolean {
+  const combined = extractCombinedTrackText(track);
+  if (!combined || !containsJapaneseScript(combined) || !containsKanji(combined)) {
+    return false;
+  }
+  const hasAlphabeticWordRomaji = track.lines.some((line) =>
+    line.words.some((w) => Boolean(w.romanized && /[a-z]/i.test(w.romanized))),
+  );
+  return !hasAlphabeticWordRomaji;
 }

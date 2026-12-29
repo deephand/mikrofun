@@ -12,7 +12,7 @@
  * and rap-detection pipeline.
  */
 
-import type { NoteBar, PitchFrame } from '../types/karaoke';
+import type { LyricLine, NoteBar, PitchFrame } from '../types/karaoke';
 import {
   DEFAULT_MAX_SINGING_HZ,
   DEFAULT_MIN_SINGING_HZ,
@@ -579,4 +579,44 @@ export async function extractMelodyWithBackend(
   const frames = smoothOctaveContinuity(filteredFrames);
   const bars = quantizeFramesToBars(frames, undefined, options);
   return { frames, bars };
+}
+
+/** Default boundary padding (seconds) preserved around lyric lines when filtering phantom instrumental bars. */
+const DEFAULT_LYRIC_WINDOW_PAD_SEC = 0.65;
+
+/**
+ * Filter extracted `NoteBar[]` non-destructively to windows covered by synchronized lyric lines,
+ * removing phantom solo-instrument bleed during instrumental intros, interludes, and outros while
+ * preserving breathy phrase attacks and trailing melismas within `±padSec` (default `0.65 s`).
+ *
+ * - Returns `bars` unchanged when `lines` is empty.
+ * - Shifts each lyric window by `userOffsetMs / 1000`:
+ *   `[line.start + offsetSec - padSec, line.end + offsetSec + padSec]`.
+ * - Keeps any bar overlapping any padded lyric window, preserving original IDs and contours.
+ */
+export function filterBarsToLyricWindows(
+  bars: readonly NoteBar[],
+  lines: readonly LyricLine[],
+  userOffsetMs: number = 0,
+  padSec: number = DEFAULT_LYRIC_WINDOW_PAD_SEC,
+): readonly NoteBar[] {
+  if (lines.length === 0 || bars.length === 0) {
+    return bars;
+  }
+
+  const offsetSec = Number.isFinite(userOffsetMs) ? userOffsetMs / 1000 : 0;
+  const safePad = Number.isFinite(padSec) && padSec >= 0 ? padSec : DEFAULT_LYRIC_WINDOW_PAD_SEC;
+
+  return bars.filter((bar) => {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line) continue;
+      const winStart = line.start + offsetSec - safePad;
+      const winEnd = line.end + offsetSec + safePad;
+      if (bar.endSec >= winStart && bar.startSec <= winEnd) {
+        return true;
+      }
+    }
+    return false;
+  });
 }
