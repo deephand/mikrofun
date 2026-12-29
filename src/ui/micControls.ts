@@ -17,7 +17,7 @@ export class MicSessionController {
 
   private audioCtx: AudioContext | null = null;
   private tracker: LiveMicTracker | null = null;
-  private speakerEchoCancellation = false;
+  private speakerEchoCancellation = true;
   private manualOffsetMs = 0;
 
   public constructor(
@@ -28,6 +28,8 @@ export class MicSessionController {
     this.refs = refs;
     this.getSongTimeSec = getSongTimeSec;
     this.onSample = onSample;
+    setTogglePillState(this.refs.speakerModeBtn, this.speakerEchoCancellation, 'sky');
+    this.refs.speakerModeBtn.textContent = this.speakerEchoCancellation ? 'Speaker Mode · On' : 'Speaker Mode';
   }
 
   /** Return true when live microphone pitch tracking is actively running. */
@@ -72,6 +74,7 @@ export class MicSessionController {
   public toggleSpeakerMode(): void {
     this.speakerEchoCancellation = !this.speakerEchoCancellation;
     setTogglePillState(this.refs.speakerModeBtn, this.speakerEchoCancellation, 'sky');
+    this.refs.speakerModeBtn.textContent = this.speakerEchoCancellation ? 'Speaker Mode · On' : 'Speaker Mode';
     if (this.tracker?.isRunning()) {
       this.stop();
       void this.toggle();

@@ -24,6 +24,7 @@ import type {
   LyricsTrack,
   MicPitchSample,
   NoteBar,
+  SeparationModelId,
   SongMetadata,
   YouTubePlaybackStatus,
 } from '../types/karaoke';
@@ -107,8 +108,13 @@ export class KaraokeAppController {
   private activeLyricsPlain = '';
   private activeThumbnailUrl: string | undefined = undefined;
   private activeTrackIsFastMode = false;
+  private activeSongMetadata: SongMetadata | null = null;
+  private activeTrackBuffers: TrackAudioBuffers | null = null;
+  private activeModelId: SeparationModelId = 'mdx-voc-ft-webgpu';
+  private activeNoteBars: readonly NoteBar[] = [];
   private activeVocalMono16k: { readonly samples: Float32Array; readonly sampleRate: number } | null = null;
   private pendingPlainLyrics: string | null = null;
+  private autoResumeMicOnPlay = false;
   private ytMountSeq = 0;
   private ytFallbackTimerId: number | null = null;
   private rafId = 0;
@@ -187,6 +193,7 @@ export class KaraokeAppController {
             : modelId === 'roformer-webgpu'
               ? 'Saved · RoFormer AI'
               : 'Saved · MDX AI',
+          modelId,
         ),
       onStartEmbeddedYouTubeForCapture: async (videoId, startSec) => {
         await this.playback.pause();
@@ -259,6 +266,7 @@ export class KaraokeAppController {
       result.lyrics,
       result.bars,
       sourceBadge,
+      result.modelId,
       true,
       false,
     );
@@ -299,11 +307,15 @@ export class KaraokeAppController {
     lyrics: LyricsTrack | null,
     bars: readonly NoteBar[],
     sourceLabel: string,
+    modelId: SeparationModelId = 'mdx-voc-ft-webgpu',
     resetLyrics = true,
     remountYouTube = true,
   ): void {
     const duration = this.playback.loadFromBuffers(buffers);
     this.activeDurationSec = duration;
+    this.activeSongMetadata = { ...metadata, durationSec: duration };
+    this.activeTrackBuffers = buffers;
+    this.activeModelId = modelId;
     this.hasStartedPlayback = false;
     this.hasLoadedTrack = true;
     this.isLoadingTrack = false;
@@ -382,6 +394,10 @@ export class KaraokeAppController {
     updateScoreHud(this.refs, this.scoring.getState());
     this.applyPitchCue(null);
 
+    if (lyricsUpdated && effectiveLyrics) {
+      void this.persistActiveTrackLyrics(effectiveLyrics);
+    }
+
     if (remountYouTube) {
       if (metadata.youtubeVideoId) {
         void this.mountYouTubeBackdrop(metadata.youtubeVideoId, 0, false, true);
@@ -441,6 +457,7 @@ export class KaraokeAppController {
         this.lyricsOverlay.setTrack(autoSynced, 0);
         this.updateLyricsPresenceUi(autoSynced.lines.length > 0 || autoSynced.plainLyrics.trim().length > 0);
         this.refreshFastModeBarsForLyrics(autoSynced);
+        void this.persistActiveTrackLyrics(autoSynced);
         showStageToast(
           this.refs.toastContainer,
           'Auto-synced pasted lyrics to the vocals. Fine-tune anytime in Settings → Lyric Offset.',
@@ -470,11 +487,42 @@ export class KaraokeAppController {
     this.lyricsOverlay.setTrack(track, 0);
     this.updateLyricsPresenceUi(track.lines.length > 0 || track.plainLyrics.trim().length > 0);
     this.refreshFastModeBarsForLyrics(track);
+    void this.persistActiveTrackLyrics(track);
     showStageToast(
       this.refs.toastContainer,
       `Applied ${track.lines.length} synced lyric lines.`,
       'success',
     );
+  }
+
+  /** Persist newly provided lyrics back into browser Saved Songs storage when a song is loaded. */
+  private async persistActiveTrackLyrics(lyrics: LyricsTrack): Promise<void> {
+    const metadata = this.activeSongMetadata;
+    const buffers = this.activeTrackBuffers;
+    if (!metadata || !buffers) {
+      return;
+    }
+    try {
+      const instL = buffers.instrumental.getChannelData(0);
+      const instR =
+        buffers.instrumental.numberOfChannels > 1 ? buffers.instrumental.getChannelData(1) : instL;
+      const vocL = buffers.vocals.getChannelData(0);
+      const vocR = buffers.vocals.numberOfChannels > 1 ? buffers.vocals.getChannelData(1) : vocL;
+      await this.cache.saveSong({
+        metadata,
+        modelId: this.activeModelId,
+        sampleRate: buffers.instrumental.sampleRate,
+        instrumentalLeft: instL,
+        instrumentalRight: instR,
+        vocalLeft: vocL,
+        vocalRight: vocR,
+        lyrics,
+        pitchBars: this.activeNoteBars,
+      });
+      await this.refreshCacheUi(false);
+    } catch {
+      // Non-fatal: browser storage may be unavailable in private browsing.
+    }
   }
 
   private refreshFastModeBarsForLyrics(track: LyricsTrack): void {
@@ -506,6 +554,7 @@ export class KaraokeAppController {
   }
 
   private setNoteBars(bars: readonly NoteBar[], resetVisuals: boolean): void {
+    this.activeNoteBars = bars;
     this.scoring.setNoteBars(bars);
     this.simSinger.setNoteBars(bars);
     this.pitchCanvas.setNoteBars(bars, resetVisuals);
@@ -630,6 +679,11 @@ export class KaraokeAppController {
       this.refs.playPauseBtn.textContent = '▶';
       this.applyPitchCue(null);
     } else {
+      if (this.autoResumeMicOnPlay && !this.micSession.isActive() && !this.simSinger.isEnabled()) {
+        this.autoResumeMicOnPlay = false;
+        setMicReadyPromptVisible(this.refs, false);
+        void this.micSession.toggle();
+      }
       this.hasStartedPlayback = true;
       await this.playback.play();
       this.ytPlayer.mute();
@@ -698,6 +752,7 @@ export class KaraokeAppController {
       onGuideVocalChange: (ratio) => this.playback.setGuideVocalLevel(ratio),
       onMonitorModeChange: (mode) => this.setMonitorMode(mode),
       onToggleMic: () => {
+        this.autoResumeMicOnPlay = false;
         setMicReadyPromptVisible(this.refs, false);
         void this.micSession.toggle();
       },
@@ -706,6 +761,7 @@ export class KaraokeAppController {
         this.simSinger.setEnabled(next);
         setTogglePillState(this.refs.simSingingBtn, next, 'emerald');
         if (next) {
+          this.autoResumeMicOnPlay = false;
           setMicReadyPromptVisible(this.refs, false);
           showStageToast(
             this.refs.toastContainer,
@@ -841,7 +897,17 @@ export class KaraokeAppController {
       }
       if (!playing && this.refs.playPauseBtn.textContent === '❚❚') {
         this.refs.playPauseBtn.textContent = '▶';
+        this.ytPlayer.pause();
         this.applyPitchCue(null);
+        if (this.micSession.isActive()) {
+          this.micSession.stop();
+          this.autoResumeMicOnPlay = true;
+          showStageToast(
+            this.refs.toastContainer,
+            'Song finished — microphone turned off.',
+            'info',
+          );
+        }
         this.refreshLiveStatusPill();
       }
 

@@ -167,7 +167,7 @@ function buildHeaderMarkup(): string {
                   </label>
                   <div class="flex items-center justify-between gap-2">
                     <span class="text-zinc-300">Loudspeaker AEC</span>
-                    <button type="button" data-testid="speaker-mode-btn" aria-pressed="false" title="Enable echoCancellation when singing over speakers" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-zinc-900/80 border-white/10 text-zinc-300 hover:border-white/25 transition cursor-pointer">Speaker Mode</button>
+                    <button type="button" data-testid="speaker-mode-btn" aria-pressed="true" title="Enable echoCancellation when singing over speakers" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-sky-500/25 border-sky-400/60 text-sky-100 transition cursor-pointer">Speaker Mode · On</button>
                   </div>
                   <div class="pt-2 border-t border-white/10 space-y-1.5">
                     <div class="flex items-center justify-between gap-2">
@@ -267,7 +267,7 @@ function buildStageMarkup(): string {
                 type="button"
                 data-testid="open-lyrics-modal"
                 data-action="open-lyrics"
-                title="Provide Lyrics"
+                aria-label="Provide Lyrics"
                 class="group inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-white/15 bg-white/8 hover:bg-violet-500/30 hover:border-violet-300/70 text-xs font-semibold text-zinc-200 hover:text-white transition cursor-pointer"
               >
                 <span data-testid="track-lyrics-pill-label" class="group-hover:hidden">Lyrics</span>
@@ -383,7 +383,7 @@ function buildStageMarkup(): string {
               data-testid="capture-step-2"
               data-action="open-lyrics"
               data-step-state="pending"
-              title="Provide Lyrics"
+              aria-label="Provide Lyrics"
               class="group px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 hover:border-violet-300/80 hover:bg-violet-500/35 hover:text-white text-zinc-400 font-medium transition cursor-pointer"
             >
               <span data-testid="capture-step-2-label" class="group-hover:hidden">2. Lyrics</span>
