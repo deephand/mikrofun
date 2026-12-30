@@ -495,4 +495,123 @@ describe('Karaoke scoring engine (scoring.ts)', () => {
     expect(summary.rank).toBe('S');
     expect(summary.counts.miss).toBe(0);
   });
+
+  it('eliminates 2–3 octave hallucinations (Mattiel A5 -> G#2 regression) and keeps contours cliff-free', () => {
+    const sr = 16000;
+    const gap = new Float32Array(Math.round(0.18 * sr));
+
+    // Alto vocal melody (A3 = 57, B3 = 59, C4 = 60)
+    const noteA3 = synthesizeHarmonicVocal(midiToHz(57), 0.65, sr, { amplitude: 0.35 });
+    const noteB3 = synthesizeHarmonicVocal(midiToHz(59), 0.65, sr, { amplitude: 0.35 });
+    const noteC4 = synthesizeHarmonicVocal(midiToHz(60), 0.65, sr, { amplitude: 0.35 });
+
+    // Multi-frame A5 (880 Hz, MIDI 81) harmonic overtone bleed (2 octaves above A3)
+    const a5Bleed = synthesizeHarmonicVocal(880, 0.25, sr, { amplitude: 0.3 });
+
+    // Multi-frame G#2 (103.83 Hz, MIDI 44) noisy bass/sub-harmonic bleed (~0.65 clarity) + clean sub-octave bleed
+    const gs2NoisyBleed = synthesizeHarmonicVocal(midiToHz(44), 0.25, sr, { amplitude: 0.22 });
+    let seed = 0x2468ace1;
+    for (let i = 0; i < gs2NoisyBleed.length; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      gs2NoisyBleed[i] = (gs2NoisyBleed[i] ?? 0) + ((seed / 0xffffffff) * 2 - 1) * 0.14;
+    }
+    const gs2CleanBleed = synthesizeHarmonicVocal(midiToHz(44), 0.22, sr, { amplitude: 0.25 });
+
+    const segments = [
+      gap,
+      noteA3,
+      a5Bleed,
+      noteB3,
+      gs2NoisyBleed,
+      noteC4,
+      gs2CleanBleed,
+      noteA3,
+      gap,
+    ];
+    const totalLen = segments.reduce((sum, s) => sum + s.length, 0);
+    const stem = new Float32Array(totalLen);
+    let cursor = 0;
+    for (const seg of segments) {
+      stem.set(seg, cursor);
+      cursor += seg.length;
+    }
+
+    const { bars } = extractMelodyFromVocalStem(stem, sr, 0, { includeRapBars: false });
+    expect(bars.length).toBeGreaterThanOrEqual(4);
+
+    // ZERO A5 (MIDI 81) and ZERO G#2 (MIDI 44) octave-hallucinated bars!
+    expect(bars.some((b) => b.midi === 81 || b.noteName === 'A5')).toBe(false);
+    expect(bars.some((b) => b.midi === 44 || b.noteName === 'G#2')).toBe(false);
+
+    // Every extracted bar stays cleanly within the alto vocal register (<= 12 st total span).
+    const minMidi = Math.min(...bars.map((b) => b.midi));
+    const maxMidi = Math.max(...bars.map((b) => b.midi));
+    expect(maxMidi - minMidi).toBeLessThanOrEqual(12);
+    expect(minMidi).toBeGreaterThanOrEqual(52);
+    expect(maxMidi).toBeLessThanOrEqual(66);
+
+    // Zero outlier vertical cliff points in any bar contour (|pt.midi - bar.midi| <= 4 st).
+    for (const bar of bars) {
+      for (const pt of bar.contour ?? []) {
+        expect(Math.abs(pt.midi - bar.midi)).toBeLessThanOrEqual(4);
+      }
+    }
+  });
+
+  it('emits hasVibrato strictly for sustained same-bar 4–8.5 Hz vibrato (>= 250 ms), never for cross-bar or short jitter', () => {
+    const bars: NoteBar[] = [
+      { id: 0, startSec: 1.0, endSec: 1.24, midi: 60, noteName: 'C4', isRap: false },
+      { id: 1, startSec: 1.3, endSec: 1.54, midi: 62, noteName: 'D4', isRap: false },
+      { id: 2, startSec: 2.0, endSec: 3.0, midi: 64, noteName: 'E4', isRap: false },
+      { id: 3, startSec: 3.5, endSec: 4.5, midi: 65, noteName: 'F4', isRap: false },
+    ];
+    const engine = new KaraokeScoringEngine(bars);
+
+    // 1. Short jitter (< 250 ms) across bar 0 and bar 1 must NEVER trigger hasVibrato.
+    for (let i = 0; i < 10; i++) {
+      const t = 1.02 + i * 0.02;
+      const jit = (i % 2 === 0 ? 0.3 : -0.3);
+      const res = engine.evaluateSample(makeSample({ songTimeSec: t, midi: 60 + jit }));
+      expect(res.hasVibrato).toBe(false);
+    }
+    for (let i = 0; i < 10; i++) {
+      const t = 1.32 + i * 0.02;
+      const jit = (i % 2 === 0 ? 0.3 : -0.3);
+      const res = engine.evaluateSample(makeSample({ songTimeSec: t, midi: 62 + jit }));
+      expect(res.hasVibrato).toBe(false);
+    }
+
+    // 2. Fast alternating frame jitter (25 Hz, outside 4–8.5 Hz) over 500 ms on bar 2 -> hasVibrato: false.
+    for (let i = 0; i < 25; i++) {
+      const t = 2.08 + i * 0.02;
+      const fastJit = (i % 2 === 0 ? 0.35 : -0.35);
+      const res = engine.evaluateSample(makeSample({ songTimeSec: t, midi: 64 + fastJit }));
+      expect(res.hasVibrato).toBe(false);
+    }
+
+    // 3. Genuine sustained 6 Hz ±0.6 st vibrato within bar 3 (>= 250 ms) -> hasVibrato: true!
+    let sawVibrato = false;
+    for (let i = 0; i < 30; i++) {
+      const t = 3.58 + i * 0.02;
+      const vib = 0.6 * Math.sin(2 * Math.PI * 6.0 * (t - 3.58));
+      const res = engine.evaluateSample(makeSample({ songTimeSec: t, midi: 65 + vib }));
+      if (i < 12) {
+        // Under 240 ms cannot trigger vibrato yet
+        expect(res.hasVibrato).toBe(false);
+      }
+      if (res.hasVibrato) {
+        sawVibrato = true;
+      }
+    }
+    expect(sawVibrato).toBe(true);
+
+    // 4. An unvoiced gap resets the vibrato buffer immediately.
+    const gapRes = engine.evaluateSample(
+      makeSample({ songTimeSec: 4.2, voiced: false, midi: 0, frequencyHz: 0 }),
+    );
+    expect(gapRes.hasVibrato).toBe(false);
+    const afterGapRes = engine.evaluateSample(makeSample({ songTimeSec: 4.22, midi: 65.2 }));
+    expect(afterGapRes.hasVibrato).toBe(false);
+  });
 });
+

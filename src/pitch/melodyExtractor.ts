@@ -16,9 +16,10 @@ import type { LyricLine, NoteBar, PitchFrame } from '../types/karaoke';
 import {
   DEFAULT_MAX_SINGING_HZ,
   DEFAULT_MIN_SINGING_HZ,
-  detectPitchMpm,
-  hzToMidi,
+  detectPitchCandidatesMpm,
+  effectiveClarityMinForHz,
   midiToNoteName,
+  type MpmPitchCandidate,
 } from './mpm';
 
 /** 20 ms hop between offline melody frames (50 Hz frame rate). */
@@ -240,6 +241,128 @@ function computeHighBandEnergyRatio(samples: Float32Array): number {
   return totalEnergy > 1e-10 ? diffEnergy / totalEnergy : 0;
 }
 
+interface DraftBar {
+  startSec: number;
+  endSec: number;
+  midi: number;
+  isRap: boolean;
+  contour?: Array<{ readonly timeSec: number; readonly midi: number }>;
+}
+
+/** Compute duration-weighted median MIDI across melodic draft bars so short bleed spikes cannot skew register. */
+function durationWeightedMedianMidi(bars: readonly DraftBar[]): number {
+  if (bars.length === 0) return DEFAULT_RAP_MIDI;
+  const sorted = [...bars].sort((a, b) => a.midi - b.midi);
+  let totalDur = 0;
+  for (const b of sorted) {
+    totalDur += Math.max(0.02, b.endSec - b.startSec);
+  }
+  const half = totalDur * 0.5;
+  let acc = 0;
+  for (const b of sorted) {
+    acc += Math.max(0.02, b.endSec - b.startSec);
+    if (acc >= half) return b.midi;
+  }
+  return sorted[sorted.length - 1]?.midi ?? DEFAULT_RAP_MIDI;
+}
+
+/**
+ * Post-quantization vocal-register guard:
+ *  1. Estimates core song vocal register from sustained melodic bars (preferring MIDI 46..78).
+ *  2. Folds bars displaced by ±12 or ±24 semitones back into the true octave when folding
+ *     lands within <= 6 st of neighboring bars / local phrase and <= 12 st of core register
+ *     (shifting `bar.contour` by the identical octave offset).
+ *  3. Drops isolated extreme harmonic/bass bleed bars (> 16 st outside core register with
+ *     no smooth melodic bridge within <= 7 st of an adjacent bar).
+ */
+function normalizeBarRegisterAndOutliers(drafts: readonly DraftBar[]): DraftBar[] {
+  if (drafts.length < 2) {
+    return [...drafts];
+  }
+
+  const totalDurAll = drafts.reduce((sum, b) => sum + Math.max(0.02, b.endSec - b.startSec), 0);
+  const sustainedInVocalBand = drafts.filter(
+    (b) => b.endSec - b.startSec >= 0.12 && b.midi >= 46 && b.midi <= 78,
+  );
+  const bandDur = sustainedInVocalBand.reduce(
+    (sum, b) => sum + Math.max(0.02, b.endSec - b.startSec),
+    0,
+  );
+  const coreMedianMidi =
+    sustainedInVocalBand.length >= 2 && bandDur >= totalDurAll * 0.4
+      ? durationWeightedMedianMidi(sustainedInVocalBand)
+      : durationWeightedMedianMidi(drafts);
+
+  // Pass 1: Octave-fold bars displaced ±12 / ±24 st off local phrase & core register.
+  const folded: DraftBar[] = drafts.map((b) => ({
+    ...b,
+    ...(b.contour ? { contour: b.contour.map((pt) => ({ ...pt })) } : {}),
+  }));
+
+  const octaveShifts = [-24, -12, 12, 24] as const;
+  for (let i = 0; i < folded.length; i++) {
+    const bar = folded[i];
+    if (!bar) continue;
+
+    const neighborMidis: number[] = [];
+    for (let j = Math.max(0, i - 2); j <= Math.min(folded.length - 1, i + 2); j++) {
+      if (j === i) continue;
+      const nb = folded[j];
+      if (!nb) continue;
+      const timeGap = nb.startSec > bar.endSec ? nb.startSec - bar.endSec : bar.startSec - nb.endSec;
+      if (timeGap <= 3.0 && Math.abs(nb.midi - coreMedianMidi) <= 14) {
+        neighborMidis.push(nb.midi);
+      }
+    }
+    const localRefMidi = neighborMidis.length > 0 ? median(neighborMidis) : coreMedianMidi;
+
+    if (Math.abs(bar.midi - coreMedianMidi) > 10 || Math.abs(bar.midi - localRefMidi) > 11) {
+      let bestShift = 0;
+      let bestDist = Math.abs(bar.midi - localRefMidi);
+      for (const shift of octaveShifts) {
+        const candidate = bar.midi + shift;
+        const dist = Math.abs(candidate - localRefMidi);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestShift = shift;
+        }
+      }
+      if (
+        bestShift !== 0 &&
+        bestDist <= 6 &&
+        Math.abs(bar.midi + bestShift - coreMedianMidi) <= 12
+      ) {
+        bar.midi += bestShift;
+        if (bar.contour) {
+          bar.contour = bar.contour.map((pt) => ({
+            timeSec: pt.timeSec,
+            midi: pt.midi + bestShift,
+          }));
+        }
+      }
+    }
+  }
+
+  // Pass 2: Reject isolated extreme harmonic/bass bleed outliers (> 16 st off core register with no bridge).
+  return folded.filter((bar, idx) => {
+    const distCore = Math.abs(bar.midi - coreMedianMidi);
+    if (distCore <= 16) return true;
+
+    const prev = idx > 0 ? folded[idx - 1] : undefined;
+    const next = idx + 1 < folded.length ? folded[idx + 1] : undefined;
+    const hasBridge = (nb: DraftBar | undefined): boolean => {
+      if (!nb) return false;
+      const gap = nb.startSec > bar.endSec ? nb.startSec - bar.endSec : bar.startSec - nb.endSec;
+      return (
+        gap <= 1.5 &&
+        Math.abs(nb.midi - bar.midi) <= 7 &&
+        Math.abs(nb.midi - coreMedianMidi) < distCore
+      );
+    };
+    return hasBridge(prev) || hasBridge(next);
+  });
+}
+
 /**
  * Quantize smoothed `PitchFrame[]` into SingStar/UltraStar-style `NoteBar[]`,
  * preserving ~45 ms visual separation gaps between touching notes and optionally
@@ -259,14 +382,6 @@ export function quantizeFramesToBars(
     frames.length >= 2
       ? Math.max(0.005, (frames[1]?.timeSec ?? HOP_SEC) - (frames[0]?.timeSec ?? 0))
       : HOP_SEC;
-
-  interface DraftBar {
-    startSec: number;
-    endSec: number;
-    midi: number;
-    isRap: boolean;
-    contour?: Array<{ readonly timeSec: number; readonly midi: number }>;
-  }
 
   const melodicDrafts: DraftBar[] = [];
   let spanIndices: number[] = [];
@@ -313,7 +428,7 @@ export function quantizeFramesToBars(
       const quantizedMidi = Math.round(median(midis));
       const contour = spanIndices
         .map((idx) => frames[idx])
-        .filter((f): f is PitchFrame => Boolean(f && f.voiced && f.midi > 0))
+        .filter((f): f is PitchFrame => Boolean(f && f.voiced && f.midi > 0 && Math.abs(f.midi - quantizedMidi) <= 4))
         .map((f) => ({ timeSec: f.timeSec, midi: f.midi }));
       melodicDrafts.push({ startSec, endSec, midi: quantizedMidi, isRap: false, contour });
     }
@@ -384,6 +499,14 @@ export function quantizeFramesToBars(
     }
   }
   flushMelodicSpan();
+
+  // Fold ±12/±24 st octave-error bars back into the song's vocal register and drop isolated
+  // extreme harmonic/bass bleed outliers (> 16 st off register with no smooth melodic bridge).
+  const normalizedMelodicDrafts = normalizeBarRegisterAndOutliers(melodicDrafts);
+  melodicDrafts.length = 0;
+  for (const draft of normalizedMelodicDrafts) {
+    melodicDrafts.push(draft);
+  }
 
   // Compute song's median vocal pitch so rap bars sit naturally in the visual center of the lane.
   const songMedianMidi =
@@ -516,9 +639,118 @@ export function quantizeFramesToBars(
 }
 
 /**
+ * Register-guided Viterbi / DP candidate selector across per-frame NSDF key maxima.
+ * Anchors frames with competing harmonic/sub-harmonic peaks to the song's core vocal
+ * register and local phrase continuity, eliminating 2–3 octave harmonic/bass cliffs.
+ */
+function selectRegisterGuidedCandidates(
+  validCandidatesPerFrame: readonly (readonly MpmPitchCandidate[])[],
+  coreRegisterMidi: number | null,
+): Array<MpmPitchCandidate | null> {
+  const n = validCandidatesPerFrame.length;
+  const chosen = new Array<MpmPitchCandidate | null>(n).fill(null);
+
+  const emissionScore = (c: MpmPitchCandidate): number => {
+    let score = 2.2 * c.clarity + (c.isPrimaryMpm ? 0.15 : 0);
+    if (coreRegisterMidi !== null) {
+      const dist = Math.abs(c.midi - coreRegisterMidi);
+      if (dist > 10) {
+        score -= 0.08 * (dist - 10);
+      }
+    }
+    return score;
+  };
+
+  const transitionCost = (prevMidi: number, currMidi: number): number => {
+    const jump = Math.abs(currMidi - prevMidi);
+    return jump <= 7 ? -0.02 * jump : -0.14 - 0.12 * (jump - 7);
+  };
+
+  // Run Viterbi over contiguous voiced phrase chains (bridging short gaps <= 15 frames = 300 ms).
+  const maxChainGapFrames = 15;
+  let chainIndices: number[] = [];
+  let gapSinceLast = 0;
+
+  const solveChain = (indices: readonly number[]): void => {
+    if (indices.length === 0) return;
+    const len = indices.length;
+    const dpScores: Float64Array[] = [];
+    const backPtrs: Int32Array[] = [];
+
+    for (let step = 0; step < len; step++) {
+      const frameIdx = indices[step]!;
+      const cands = validCandidatesPerFrame[frameIdx]!;
+      const scores = new Float64Array(cands.length);
+      const ptrs = new Int32Array(cands.length).fill(-1);
+
+      if (step === 0) {
+        for (let c = 0; c < cands.length; c++) {
+          scores[c] = emissionScore(cands[c]!);
+        }
+      } else {
+        const prevFrameIdx = indices[step - 1]!;
+        const prevCands = validCandidatesPerFrame[prevFrameIdx]!;
+        const prevScores = dpScores[step - 1]!;
+        for (let c = 0; c < cands.length; c++) {
+          const emit = emissionScore(cands[c]!);
+          let bestVal = -Infinity;
+          let bestPrev = 0;
+          for (let p = 0; p < prevCands.length; p++) {
+            const val = (prevScores[p] ?? -Infinity) + transitionCost(prevCands[p]!.midi, cands[c]!.midi) + emit;
+            if (val > bestVal) {
+              bestVal = val;
+              bestPrev = p;
+            }
+          }
+          scores[c] = bestVal;
+          ptrs[c] = bestPrev;
+        }
+      }
+
+      dpScores.push(scores);
+      backPtrs.push(ptrs);
+    }
+
+    const lastScores = dpScores[len - 1]!;
+    let bestIdx = 0;
+    let bestFinal = -Infinity;
+    for (let c = 0; c < lastScores.length; c++) {
+      if ((lastScores[c] ?? -Infinity) > bestFinal) {
+        bestFinal = lastScores[c]!;
+        bestIdx = c;
+      }
+    }
+
+    for (let step = len - 1; step >= 0; step--) {
+      const frameIdx = indices[step]!;
+      chosen[frameIdx] = validCandidatesPerFrame[frameIdx]![bestIdx] ?? null;
+      bestIdx = backPtrs[step]![bestIdx] ?? 0;
+    }
+  };
+
+  for (let i = 0; i < n; i++) {
+    const cands = validCandidatesPerFrame[i];
+    if (cands && cands.length > 0) {
+      if (chainIndices.length > 0 && gapSinceLast > maxChainGapFrames) {
+        solveChain(chainIndices);
+        chainIndices = [];
+      }
+      chainIndices.push(i);
+      gapSinceLast = 0;
+    } else if (chainIndices.length > 0) {
+      gapSinceLast++;
+    }
+  }
+  solveChain(chainIndices);
+
+  return chosen;
+}
+
+/**
  * Extract frame-wise vocal pitch + SingStar/UltraStar `NoteBar[]` from a 16 kHz mono vocal stem.
  *
- * Uses pure-TypeScript MPM with 20 ms hop (~80–150 ms for a 30 s clip), acoustic silence gating
+ * Uses multi-candidate MPM with 20 ms hop (~80–150 ms for a 30 s clip), frequency-tiered
+ * low-end clarity gating, register-guided Viterbi pitch tracking, acoustic silence gating
  * (`-48 dBFS` absolute and `-28 dB` relative to local phrase peak), octave-continuity smoothing,
  * ~45 ms visual separation gaps, and optional `isRap` tagging (`options.includeRapBars`, default `true`).
  */
@@ -541,8 +773,11 @@ export function extractMelodyFromVocalStem(
       ? 1
       : Math.floor((mono16k.length - windowSamples) / hopSamples) + 1;
 
-  const rawFrames: PitchFrame[] = [];
+  const frameTimes: number[] = [];
+  const rawRms: number[] = [];
   const rawRmsDb: number[] = [];
+  const rawMaxClarity: number[] = [];
+  const rawCandidatesPerFrame: Array<readonly MpmPitchCandidate[]> = [];
   const zcrPerFrame: number[] = [];
   const highBandRatioPerFrame: number[] = [];
   const sliceBuf = new Float32Array(windowSamples);
@@ -554,50 +789,92 @@ export function extractMelodyFromVocalStem(
     sliceBuf.set(mono16k.subarray(offset, offset + avail), 0);
 
     const timeSec = startTimeSec + (offset + windowSamples * 0.5) / sampleRate;
-    const mpm = detectPitchMpm(
+    const res = detectPitchCandidatesMpm(
       sliceBuf,
       sampleRate,
       DEFAULT_MIN_SINGING_HZ,
       DEFAULT_MAX_SINGING_HZ,
-      clarityMin,
       OFFLINE_MPM_MIN_RMS,
+      6,
     );
-    const db = rmsToDbfs(mpm.rms);
+    const db = rmsToDbfs(res.rms);
+    frameTimes.push(timeSec);
+    rawRms.push(res.rms);
     rawRmsDb.push(db);
+    rawMaxClarity.push(res.globalMax);
+    rawCandidatesPerFrame.push(res.candidates);
     zcrPerFrame.push(computeZeroCrossingRate(sliceBuf));
     highBandRatioPerFrame.push(computeHighBandEnergyRatio(sliceBuf));
-
-    const inActiveInterval = isWithinActiveIntervals(timeSec, activeIntervals);
-    const midi = mpm.f0Hz > 0 ? hzToMidi(mpm.f0Hz) : 0;
-    rawFrames.push({
-      timeSec,
-      frequencyHz: mpm.f0Hz,
-      midi,
-      confidence: mpm.clarity,
-      rms: mpm.rms,
-      voiced:
-        inActiveInterval &&
-        mpm.f0Hz > 0 &&
-        mpm.clarity >= clarityMin &&
-        db > SILENCE_FLOOR_DBFS,
-    });
   }
 
-  // Apply local phrase peak silence gating (-28 dB below ±1 s local peak) to kill reverb tails.
+  // Apply local phrase peak silence gating (-28 dB below ±1 s local peak) and
+  // frequency-tiered low-end clarity gating (`>= 0.78` below 130 Hz, `>= 0.70` in 130–180 Hz).
   const localPeaks = computeLocalPeakDbfs(rawRmsDb, Math.round(1.0 / HOP_SEC));
-  const gatedFrames: PitchFrame[] = rawFrames.map((f, i) => {
+  const validCandidatesPerFrame: Array<readonly MpmPitchCandidate[]> = [];
+  const highConfRegisterMidis: number[] = [];
+  const fallbackRegisterMidis: number[] = [];
+
+  for (let i = 0; i < numFrames; i++) {
+    const timeSec = frameTimes[i] ?? 0;
     const db = rawRmsDb[i] ?? -100;
     const peak = localPeaks[i] ?? -100;
-    const voiced =
-      f.voiced &&
-      f.confidence >= clarityMin &&
+    const passesEnergy =
+      isWithinActiveIntervals(timeSec, activeIntervals) &&
       db > SILENCE_FLOOR_DBFS &&
-      db > peak - LOCAL_PEAK_DROP_DB &&
-      isWithinActiveIntervals(f.timeSec, activeIntervals);
+      db > peak - LOCAL_PEAK_DROP_DB;
 
-    return voiced
-      ? f
-      : { ...f, voiced: false, frequencyHz: 0, midi: 0 };
+    if (!passesEnergy) {
+      validCandidatesPerFrame.push([]);
+      continue;
+    }
+
+    const cands = (rawCandidatesPerFrame[i] ?? []).filter(
+      (c) => c.clarity >= effectiveClarityMinForHz(c.f0Hz, clarityMin),
+    );
+    validCandidatesPerFrame.push(cands);
+
+    const primary = cands.find((c) => c.isPrimaryMpm) ?? cands[0];
+    if (primary && primary.f0Hz >= 120 && primary.f0Hz <= 750) {
+      fallbackRegisterMidis.push(primary.midi);
+      if (primary.clarity >= 0.78) {
+        highConfRegisterMidis.push(primary.midi);
+      }
+    }
+  }
+
+  const coreRegisterMidi =
+    highConfRegisterMidis.length >= 5
+      ? median(highConfRegisterMidis)
+      : fallbackRegisterMidis.length >= 3
+        ? median(fallbackRegisterMidis)
+        : null;
+
+  const selectedCandidates = selectRegisterGuidedCandidates(
+    validCandidatesPerFrame,
+    coreRegisterMidi,
+  );
+
+  const gatedFrames: PitchFrame[] = selectedCandidates.map((cand, i) => {
+    const timeSec = frameTimes[i] ?? 0;
+    const rms = rawRms[i] ?? 0;
+    if (!cand) {
+      return {
+        timeSec,
+        frequencyHz: 0,
+        midi: 0,
+        confidence: rawMaxClarity[i] ?? 0,
+        rms,
+        voiced: false,
+      };
+    }
+    return {
+      timeSec,
+      frequencyHz: cand.f0Hz,
+      midi: cand.midi,
+      confidence: cand.clarity,
+      rms,
+      voiced: true,
+    };
   });
 
   const frames = smoothOctaveContinuity(gatedFrames);

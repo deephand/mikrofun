@@ -238,6 +238,7 @@ export class KaraokeScoringEngine {
         accuracy: 0,
         semitoneError: null,
         isRap: false,
+        hasVibrato: false,
       };
     }
 
@@ -245,6 +246,8 @@ export class KaraokeScoringEngine {
 
     // 1. Rap / spoken bar: score strictly on rhythmic energy / vocal presence.
     if (bar.isRap) {
+      this.vibratoBuffer.length = 0;
+      this.lastVibratoBarId = null;
       const hit = sample.rms >= RAP_ENERGY_THRESHOLD || sample.voiced;
       if (!hit && inGraceWindow) {
         return {
@@ -253,6 +256,7 @@ export class KaraokeScoringEngine {
           accuracy: 0,
           semitoneError: null,
           isRap: true,
+          hasVibrato: false,
         };
       }
       const accuracy = hit ? 1.0 : 0;
@@ -264,11 +268,13 @@ export class KaraokeScoringEngine {
         accuracy,
         semitoneError: null,
         isRap: true,
+        hasVibrato: false,
       };
     }
 
     // 2. Melodic note bar: compare pitch with optional octave invariance and transpose.
     if (!sample.voiced || sample.midi <= 0) {
+      this.vibratoBuffer.length = 0;
       // Forgive silence/breath during attack scoop (60 ms) and release tail (50 ms).
       if (inGraceWindow) {
         return {
@@ -277,6 +283,7 @@ export class KaraokeScoringEngine {
           accuracy: 0,
           semitoneError: null,
           isRap: false,
+          hasVibrato: false,
         };
       }
       this.recordFrame(bar.id, 0, 'miss', sample.rms, false);
@@ -286,6 +293,7 @@ export class KaraokeScoringEngine {
         accuracy: 0,
         semitoneError: null,
         isRap: false,
+        hasVibrato: false,
       };
     }
 
@@ -293,8 +301,9 @@ export class KaraokeScoringEngine {
     const signedErr = signedSemitoneError(sample.midi, targetMidi, this.config.octaveInvariant);
     let { accuracy, grade } = scoreSemitoneError(Math.abs(signedErr), this.config);
 
-    // Track sustained vibrato inside this bar: if natural 4–8 Hz vibrato is centered on
-    // target, forgive wave excursions past 0.5 st and award vibrato prosody credit.
+    // Track sustained vibrato inside this bar: if natural 4–8.5 Hz vibrato is centered on
+    // target over >= 250 ms within the same bar, forgive wave excursions past 0.5 st and
+    // emit `hasVibrato: true` + vibrato prosody credit.
     if (this.lastVibratoBarId !== bar.id) {
       this.vibratoBuffer.length = 0;
       this.lastVibratoBarId = bar.id;
@@ -323,6 +332,7 @@ export class KaraokeScoringEngine {
         accuracy: 0,
         semitoneError: signedErr,
         isRap: false,
+        hasVibrato: false,
       };
     }
 
@@ -333,6 +343,7 @@ export class KaraokeScoringEngine {
       accuracy,
       semitoneError: signedErr,
       isRap: false,
+      hasVibrato: rewardedVibrato,
     };
   }
 

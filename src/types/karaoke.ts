@@ -405,6 +405,8 @@ export interface FrameScoreResult {
   readonly semitoneError: number | null;
   /** True when the frame falls inside a rap/spoken bar. */
   readonly isRap: boolean;
+  /** True when genuine sustained same-bar vocal vibrato (4–8.5 Hz, >= 250 ms) is detected. */
+  readonly hasVibrato?: boolean;
 }
 
 /** Aggregate live karaoke session score on a 10,000-point SingStar/UltraStar scale. */

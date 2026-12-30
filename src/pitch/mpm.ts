@@ -57,6 +57,22 @@ export function midiToNoteName(midi: number): string {
   return `${name}${octave}`;
 }
 
+/** Single refined NSDF key-maximum candidate for multi-candidate / Viterbi pitch tracking. */
+export interface MpmPitchCandidate {
+  readonly f0Hz: number;
+  readonly midi: number;
+  readonly clarity: number;
+  /** True when this peak is the first key maximum clearing `0.93 * globalMax`. */
+  readonly isPrimaryMpm: boolean;
+}
+
+/** Multi-candidate MPM analysis result for one audio frame. */
+export interface MpmCandidatesResult {
+  readonly candidates: readonly MpmPitchCandidate[];
+  readonly globalMax: number;
+  readonly rms: number;
+}
+
 /**
  * Frequency-tiered NSDF clarity threshold for human singing.
  * Low chest/bass tones require a stricter periodicity threshold (`0.88` below 200 Hz)
@@ -68,6 +84,25 @@ export function clarityThresholdForHz(hz: number): number {
   if (hz >= 500) return 0.78;
   const ratio = (hz - 200) / (500 - 200);
   return 0.88 - ratio * 0.1;
+}
+
+/**
+ * Resolve the effective NSDF clarity minimum for `hz` when an offline `clarityMinOverride`
+ * is provided: always enforces a frequency-aware low-end clarity floor below `180 Hz`
+ * (`>= 0.78` below `130 Hz`, `>= 0.70` in `130–180 Hz`) so bass/sub-harmonic bleed cannot
+ * slip through at a flat `0.55` threshold.
+ */
+export function effectiveClarityMinForHz(hz: number, clarityMinOverride?: number): number {
+  if (clarityMinOverride === undefined) {
+    return clarityThresholdForHz(hz);
+  }
+  if (hz < 130) {
+    return Math.max(clarityMinOverride, 0.78);
+  }
+  if (hz < 180) {
+    return Math.max(clarityMinOverride, 0.70);
+  }
+  return clarityMinOverride;
 }
 
 /** Compute DC-removed signal copy and RMS energy so microphone DC bias cannot skew NSDF. */
@@ -144,35 +179,34 @@ function parabolicInterpolate(nsdf: Float32Array, tau: number): { lag: number; v
 }
 
 /**
- * Estimate monophonic singing pitch using the McLeod Pitch Method (MPM).
- *
- * Clamped by default to C2–C6 (`65–1050 Hz`) with frequency-tiered clarity gating
- * (`0.88` below 200 Hz -> `0.78` above 500 Hz).
+ * Extract multiple refined NSDF key-maximum pitch candidates for one frame so offline
+ * melody extraction can resolve competing octave / harmonic / sub-harmonic peaks using
+ * song-level vocal register and phrase continuity (Viterbi tracking).
  */
-export function detectPitchMpm(
+export function detectPitchCandidatesMpm(
   samples: Float32Array,
   sampleRate: number,
   minHz: number = DEFAULT_MIN_SINGING_HZ,
   maxHz: number = DEFAULT_MAX_SINGING_HZ,
-  clarityMinOverride?: number,
   minRmsOverride?: number,
-): MpmPitchResult {
+  maxCandidates: number = 6,
+): MpmCandidatesResult {
   const n = samples.length;
   if (n < 32 || sampleRate <= 0) {
-    return { f0Hz: 0, clarity: 0, rms: 0, voiced: false };
+    return { candidates: [], globalMax: 0, rms: 0 };
   }
 
   const { centered, rms } = removeDcAndMeasureRms(samples);
   const minRms = minRmsOverride ?? DEFAULT_MPM_MIN_RMS;
   if (rms < minRms) {
-    return { f0Hz: 0, clarity: 0, rms, voiced: false };
+    return { candidates: [], globalMax: 0, rms };
   }
 
   const minLag = Math.max(2, Math.floor(sampleRate / maxHz));
   // Keep 1 extra sample past maxLag so parabolic interpolation always has a valid right neighbor.
   const maxLag = Math.min(Math.floor(n / 2) - 1, Math.ceil(sampleRate / minHz) + 1);
   if (maxLag <= minLag + 1) {
-    return { f0Hz: 0, clarity: 0, rms, voiced: false };
+    return { candidates: [], globalMax: 0, rms };
   }
 
   const nsdf = computeNsdf(centered, maxLag);
@@ -183,7 +217,6 @@ export function detectPitchMpm(
     tau++;
   }
 
-  // Collect the key maximum (highest peak) inside every positive lobe.
   const keyMaxima: Array<{ tau: number; value: number }> = [];
   let globalMax = 0;
 
@@ -208,26 +241,79 @@ export function detectPitchMpm(
   }
 
   if (keyMaxima.length === 0 || globalMax <= 0) {
-    return { f0Hz: 0, clarity: 0, rms, voiced: false };
+    return { candidates: [], globalMax: 0, rms };
   }
 
-  // Pick the first key maximum that clears `0.93 * globalMax` (prevents sub-octave errors).
-  const threshold = MPM_KEY_MAX_CUTOFF * globalMax;
-  const chosen = keyMaxima.find((peak) => peak.value >= threshold) ?? keyMaxima[0];
+  const primaryThreshold = MPM_KEY_MAX_CUTOFF * globalMax;
+  const primaryPeak = keyMaxima.find((peak) => peak.value >= primaryThreshold) ?? keyMaxima[0];
+  const candidateFloor = Math.max(0.4, 0.72 * globalMax);
+
+  const refinedAll: MpmPitchCandidate[] = [];
+  for (const peak of keyMaxima) {
+    if (peak !== primaryPeak && peak.value < candidateFloor) continue;
+    const refined = parabolicInterpolate(nsdf, peak.tau);
+    const f0Hz = refined.lag > 0 ? sampleRate / refined.lag : 0;
+    if (f0Hz < minHz || f0Hz > maxHz) continue;
+    refinedAll.push({
+      f0Hz,
+      midi: hzToMidi(f0Hz),
+      clarity: refined.value,
+      isPrimaryMpm: peak === primaryPeak,
+    });
+  }
+
+  if (refinedAll.length <= maxCandidates) {
+    return { candidates: refinedAll, globalMax, rms };
+  }
+
+  // Always retain the primary MPM peak plus the highest-clarity remaining candidates.
+  const primary = refinedAll.find((c) => c.isPrimaryMpm);
+  const others = refinedAll
+    .filter((c) => !c.isPrimaryMpm)
+    .sort((a, b) => b.clarity - a.clarity)
+    .slice(0, primary ? maxCandidates - 1 : maxCandidates);
+
+  return {
+    candidates: primary ? [primary, ...others] : others,
+    globalMax,
+    rms,
+  };
+}
+
+/**
+ * Estimate monophonic singing pitch using the McLeod Pitch Method (MPM).
+ *
+ * Clamped by default to C2–C6 (`65–1050 Hz`) with frequency-tiered clarity gating
+ * (`0.88` below 200 Hz -> `0.78` above 500 Hz, and a low-end clarity floor below 180 Hz
+ * even when an offline `clarityMinOverride` is supplied).
+ */
+export function detectPitchMpm(
+  samples: Float32Array,
+  sampleRate: number,
+  minHz: number = DEFAULT_MIN_SINGING_HZ,
+  maxHz: number = DEFAULT_MAX_SINGING_HZ,
+  clarityMinOverride?: number,
+  minRmsOverride?: number,
+): MpmPitchResult {
+  const { candidates, rms } = detectPitchCandidatesMpm(
+    samples,
+    sampleRate,
+    minHz,
+    maxHz,
+    minRmsOverride,
+    4,
+  );
+  const chosen = candidates.find((c) => c.isPrimaryMpm) ?? candidates[0];
   if (!chosen) {
     return { f0Hz: 0, clarity: 0, rms, voiced: false };
   }
 
-  const refined = parabolicInterpolate(nsdf, chosen.tau);
-  const f0Hz = refined.lag > 0 ? sampleRate / refined.lag : 0;
-  const inRange = f0Hz >= minHz && f0Hz <= maxHz;
-  const clarity = refined.value;
-  const minClarity = clarityMinOverride ?? clarityThresholdForHz(f0Hz);
-  const voiced = inRange && clarity >= minClarity;
+  const minClarity = effectiveClarityMinForHz(chosen.f0Hz, clarityMinOverride);
+  const voiced = chosen.clarity >= minClarity;
 
   return {
-    f0Hz: voiced ? f0Hz : 0,
-    clarity,
+    f0Hz: voiced ? chosen.f0Hz : 0,
+    clarity: chosen.clarity,
     rms,
     voiced,
   };
