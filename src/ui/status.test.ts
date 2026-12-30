@@ -29,7 +29,8 @@ import {
   resolveLyricsWindowState,
 } from './lyricsOverlay';
 import { formatMicErrorMessage } from './micControls';
-import { shouldConnectTrailPoints } from './pitchCanvasDraw';
+import { computeMedianMidi, resolvePopupLabel } from './pitchCanvas';
+import { shouldConnectSilkMelodyNotes, shouldConnectTrailPoints } from './pitchCanvasDraw';
 import { buildStageScrimBackground } from './stageTemplate';
 import { formatSignedSecText } from './stageView';
 import {
@@ -950,5 +951,42 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
       });
       (globalThis as { document?: unknown }).document = origDocument;
     }
+  });
+
+  it('keeps pitch camera centered on median register, skips >12 st silk-thread cliffs, and gates VIBRATO popup strictly on hasVibrato', () => {
+    // Median pitch camera ignores single-bar A5 (81) / G#2 (44) outliers
+    expect(computeMedianMidi([])).toBeNull();
+    expect(computeMedianMidi([57, 59, 60, 58, 81])).toBe(59);
+    expect(computeMedianMidi([44, 57, 59, 60, 58, 81])).toBe(58.5);
+
+    // Silk melody thread connects normal phrase steps (<= 12 st, <= 0.85 s) and skips vertical cliffs
+    expect(shouldConnectSilkMelodyNotes(1.0, 1.2, 57, 60)).toBe(true);
+    expect(shouldConnectSilkMelodyNotes(1.0, 1.84, 57, 69)).toBe(true);
+    expect(shouldConnectSilkMelodyNotes(1.0, 1.05, 81, 44)).toBe(false); // 37 st cliff skipped!
+    expect(shouldConnectSilkMelodyNotes(1.0, 1.1, 57, 70)).toBe(false); // 13 st jump skipped!
+    expect(shouldConnectSilkMelodyNotes(1.0, 2.0, 57, 59)).toBe(false); // > 0.85 s silence skipped!
+
+    // VIBRATO popup requires grade === 'perfect' && hasVibrato === true
+    const baseFrame: FrameScoreResult = {
+      activeNoteId: 1,
+      grade: 'perfect',
+      accuracy: 0.98,
+      semitoneError: 0.05,
+      isRap: false,
+      hasVibrato: false,
+    };
+    const withoutVibrato: FrameScoreResult = {
+      activeNoteId: 1,
+      grade: 'perfect',
+      accuracy: 0.98,
+      semitoneError: 0.05,
+      isRap: false,
+    };
+    expect(resolvePopupLabel(baseFrame)).toBe('PERFECT');
+    expect(resolvePopupLabel(withoutVibrato)).toBe('PERFECT');
+    expect(resolvePopupLabel({ ...baseFrame, hasVibrato: true })).toBe('VIBRATO');
+    expect(resolvePopupLabel({ ...baseFrame, grade: 'good', hasVibrato: true })).toBe('GOOD');
+    expect(resolvePopupLabel({ ...baseFrame, grade: 'ok', hasVibrato: true })).toBeNull();
+    expect(resolvePopupLabel({ ...baseFrame, grade: 'miss', hasVibrato: true })).toBeNull();
   });
 });

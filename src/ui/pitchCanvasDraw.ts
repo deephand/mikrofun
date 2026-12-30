@@ -464,6 +464,22 @@ export function drawFloatingPopups(
   }
 }
 
+const SILK_THREAD_MAX_GAP_SEC = 0.85;
+const SILK_THREAD_MAX_SEMITONE_JUMP = 12;
+
+/** Return true when two consecutive melodic bars are close enough in time and pitch to draw a silk thread. */
+export function shouldConnectSilkMelodyNotes(
+  prevEndSec: number,
+  nextStartSec: number,
+  prevMidi: number,
+  nextMidi: number,
+): boolean {
+  return (
+    nextStartSec - prevEndSec <= SILK_THREAD_MAX_GAP_SEC &&
+    Math.abs(nextMidi - prevMidi) <= SILK_THREAD_MAX_SEMITONE_JUMP
+  );
+}
+
 function drawSilkMelodyThread(
   ctx: CanvasRenderingContext2D,
   vp: PitchDrawViewport,
@@ -472,6 +488,7 @@ function drawSilkMelodyThread(
   let prevEndX = 0;
   let prevY = 0;
   let prevEndSec = -999;
+  let prevMidi = 0;
   let hasPrev = false;
 
   ctx.save();
@@ -494,7 +511,7 @@ function drawSilkMelodyThread(
       vp.verticalSpanSemitones,
     );
 
-    if (hasPrev && bar.startSec - prevEndSec <= 0.85) {
+    if (hasPrev && shouldConnectSilkMelodyNotes(prevEndSec, bar.startSec, prevMidi, bar.midi)) {
       const midX = (prevEndX + startX) * 0.5;
       ctx.moveTo(prevEndX, prevY);
       ctx.bezierCurveTo(midX, prevY, midX, y, startX, y);
@@ -503,6 +520,7 @@ function drawSilkMelodyThread(
     prevEndX = endX;
     prevY = y;
     prevEndSec = bar.endSec;
+    prevMidi = bar.midi;
     hasPrev = true;
   }
   ctx.stroke();

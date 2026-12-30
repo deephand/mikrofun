@@ -63,7 +63,6 @@ export class PitchStageCanvas {
   private liveGradeUntilMs = 0;
   private lastPopupAtMs = 0;
   private lastPopupBarId: number | null = null;
-  private recentSignedErrors: number[] = [];
 
   public constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -78,14 +77,20 @@ export class PitchStageCanvas {
     }
   }
 
-  /** Replace the active song's note bars and snap Y-axis toward the opening melody phrase. */
+  /** Replace the active song's note bars and snap Y-axis toward the median opening melody phrase. */
   public setNoteBars(bars: readonly NoteBar[], resetVisualHistory = true): void {
     this.bars = bars;
     if (resetVisualHistory) {
       this.clearLiveState();
-      const firstMelodic = bars.find((b) => !b.isRap);
-      if (firstMelodic) {
-        this.centerMidi = firstMelodic.midi + this.transposeSemitones;
+      const openingMidis: number[] = [];
+      for (const bar of bars) {
+        if (bar.isRap) continue;
+        openingMidis.push(bar.midi + this.transposeSemitones);
+        if (openingMidis.length >= 8) break;
+      }
+      const initialMedian = computeMedianMidi(openingMidis);
+      if (initialMedian !== null) {
+        this.centerMidi = initialMedian;
       }
     }
   }
@@ -108,7 +113,6 @@ export class PitchStageCanvas {
     this.liveGrade = 'inactive';
     this.liveGradeUntilMs = 0;
     this.lastPopupBarId = null;
-    this.recentSignedErrors = [];
   }
 
   /** Record one scored live (or simulated) singer pitch sample onto the stage canvas. */
@@ -258,17 +262,16 @@ export class PitchStageCanvas {
   }
 
   private updateSmoothCenterMidi(songTimeSec: number): void {
-    let sum = 0;
-    let count = 0;
+    const visibleMidis: number[] = [];
     for (const bar of this.bars) {
       if (bar.endSec < songTimeSec - 0.5) continue;
       if (bar.startSec > songTimeSec + 4.5) break;
       if (bar.isRap) continue;
-      sum += bar.midi + this.transposeSemitones;
-      count += 1;
+      visibleMidis.push(bar.midi + this.transposeSemitones);
     }
-    if (count > 0) {
-      this.centerMidi += (sum / count - this.centerMidi) * 0.06;
+    const targetMedian = computeMedianMidi(visibleMidis);
+    if (targetMedian !== null) {
+      this.centerMidi += (targetMedian - this.centerMidi) * 0.06;
     }
   }
 
@@ -320,28 +323,14 @@ export class PitchStageCanvas {
   }
 
   private maybeSpawnPopup(result: FrameScoreResult, displayMidi: number | null): void {
-    if (result.grade === 'inactive' || result.grade === 'miss') return;
+    const label = resolvePopupLabel(result);
+    if (!label) return;
     const now = performance.now();
     if (now - this.lastPopupAtMs < POPUP_MIN_GAP_MS && result.activeNoteId === this.lastPopupBarId) {
       return;
     }
 
-    if (result.semitoneError !== null) {
-      this.recentSignedErrors.push(result.semitoneError);
-      if (this.recentSignedErrors.length > 14) this.recentSignedErrors.shift();
-    }
-
-    let label: string | null = null;
-    let color = gradeHexColor(result.grade);
-    if (result.grade === 'perfect') {
-      const vibrato = detectQuickVibrato(this.recentSignedErrors);
-      label = vibrato ? 'VIBRATO' : 'PERFECT';
-      if (vibrato) color = '#fde047';
-    } else if (result.grade === 'good') {
-      label = 'GOOD';
-    }
-
-    if (!label) return;
+    const color = label === 'VIBRATO' ? '#fde047' : gradeHexColor(result.grade);
     this.lastPopupAtMs = now;
     this.lastPopupBarId = result.activeNoteId;
 
@@ -373,6 +362,30 @@ export class PitchStageCanvas {
   }
 }
 
+/** Compute the median of non-empty MIDI pitches so single-bar outliers cannot yank the pitch camera. */
+export function computeMedianMidi(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  if (sorted.length % 2 === 1) {
+    return sorted[mid] ?? null;
+  }
+  const lo = sorted[mid - 1];
+  const hi = sorted[mid];
+  return lo !== undefined && hi !== undefined ? (lo + hi) * 0.5 : null;
+}
+
+/** Resolve the floating feedback popup label, gating `VIBRATO` strictly on scoring's same-bar `hasVibrato` flag. */
+export function resolvePopupLabel(result: FrameScoreResult): 'VIBRATO' | 'PERFECT' | 'GOOD' | null {
+  if (result.grade === 'perfect') {
+    return result.hasVibrato === true ? 'VIBRATO' : 'PERFECT';
+  }
+  if (result.grade === 'good') {
+    return 'GOOD';
+  }
+  return null;
+}
+
 function createSparkPool(size: number): StardustParticle[] {
   const pool: StardustParticle[] = [];
   for (let i = 0; i < size; i++) {
@@ -393,21 +406,4 @@ function createSparkPool(size: number): StardustParticle[] {
 
 function foldMidiNearAnchor(midi: number, anchorMidi: number): number {
   return midi - Math.round((midi - anchorMidi) / 12) * 12;
-}
-
-function detectQuickVibrato(errors: readonly number[]): boolean {
-  if (errors.length < 10) return false;
-  let minVal = Infinity;
-  let maxVal = -Infinity;
-  let signFlips = 0;
-  for (let i = 0; i < errors.length; i++) {
-    const v = errors[i] ?? 0;
-    if (v < minVal) minVal = v;
-    if (v > maxVal) maxVal = v;
-    if (i > 0) {
-      const prev = errors[i - 1] ?? 0;
-      if ((prev < 0 && v >= 0) || (prev > 0 && v <= 0)) signFlips += 1;
-    }
-  }
-  return maxVal - minVal >= 0.28 && signFlips >= 3;
 }
