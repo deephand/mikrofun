@@ -20,10 +20,10 @@ import type {
 } from '../types/karaoke';
 import { formatTime } from './formatters';
 
-/** Ordered 5-step pipeline stages displayed inside the Capture/Loading HUD. */
-export type CaptureStageStep = 1 | 2 | 3 | 4 | 5;
+/** Ordered 6-step pipeline stages displayed inside the Capture/Loading HUD. */
+export type CaptureStageStep = 1 | 2 | 3 | 4 | 5 | 6;
 
-/** Visual state for each step badge inside the 5-step Capture/Loading HUD pipeline. */
+/** Visual state for each step badge inside the 6-step Capture/Loading HUD pipeline. */
 export type PipelineStepState = 'pending' | 'active' | 'done';
 
 /** Semantic visual tone shared by status pills, dots, spinners, pitch cues, and HUD badges. */
@@ -71,12 +71,13 @@ export interface CaptureStatusViewInput {
   } | null;
 }
 
-/** Optional parallel completion flags for the 5-step Capture/Loading HUD pipeline. */
+/** Optional parallel completion flags for the 6-step Capture/Loading HUD pipeline. */
 export interface PipelineStepFlags {
   readonly modelReady?: boolean;
   readonly lyricsReady?: boolean;
   readonly isModelLoading?: boolean;
   readonly isRecording?: boolean;
+  readonly isLocalFile?: boolean;
 }
 
 /** Single step item rendered inside the 5-step Capture/Loading HUD indicator. */
@@ -134,6 +135,7 @@ export interface LiveStatusPillInput {
   readonly ytStatus: YouTubePlaybackStatus;
   readonly backgroundModel?: BackgroundModelStatus | null;
   readonly aiSyncLabel?: string | null;
+  readonly melodyGenLabel?: string | null;
 }
 
 /** Resolved display state for `[data-testid="live-status-pill"]`. */
@@ -155,7 +157,8 @@ const PIPELINE_STEP_LABELS: readonly { readonly step: CaptureStageStep; readonly
   { step: 2, label: '2. Lyrics' },
   { step: 3, label: '3. Capture' },
   { step: 4, label: '4. Separate' },
-  { step: 5, label: '5. Sync / Live' },
+  { step: 5, label: '5. Melody' },
+  { step: 6, label: '6. Sync / Live' },
 ];
 
 /** Format a byte count into megabytes with one decimal digit (`14.2`). */
@@ -178,7 +181,7 @@ export function formatExecutionProvider(provider: 'webgpu' | 'wasm' | 'dsp'): st
   }
 }
 
-/** Resolve which of the 5 pipeline stages is currently active for a capture snapshot. */
+/** Resolve which of the 6 pipeline stages is currently active for a capture snapshot. */
 export function resolveCaptureStageStep(
   status: CaptureStatus,
   explicitStep?: CaptureStageStep,
@@ -196,7 +199,7 @@ export function resolveCaptureStageStep(
       return (context?.pendingChunks ?? 0) > 0 || (context?.separatedSec ?? 0) > 0 ? 4 : 3;
     case 'streaming':
     case 'paused':
-      return 5;
+      return 6;
     case 'idle':
     case 'stopped':
     case 'error':
@@ -205,8 +208,8 @@ export function resolveCaptureStageStep(
 }
 
 /**
- * Compute `done` / `active` / `pending` states for all 5 pipeline steps:
- *   1. AI Model -> 2. Lyrics -> 3. Capture -> 4. Separate -> 5. Sync / Live
+ * Compute `done` / `active` / `pending` states for all 6 pipeline steps:
+ *   1. AI Model -> 2. Lyrics -> 3. Capture/Audio -> 4. Separate -> 5. Melody -> 6. Sync / Live
  *
  * Supports background-preloaded Step 1 (`modelReady: true`), parallel Step 2 + Step 3,
  * and keeps Step 3 (`3. Capture`) active (never prematurely ✓ done) while `isRecording` is true.
@@ -216,6 +219,7 @@ export function buildPipelineSteps(
   flags?: PipelineStepFlags,
 ): readonly PipelineStepItem[] {
   return PIPELINE_STEP_LABELS.map(({ step, label }) => {
+    const resolvedLabel = step === 3 && flags?.isLocalFile === true ? '3. Audio' : label;
     let state: PipelineStepState =
       step < activeStep ? 'done' : step === activeStep ? 'active' : 'pending';
 
@@ -231,7 +235,7 @@ export function buildPipelineSteps(
       state = 'active';
     }
 
-    return { step, label, state };
+    return { step, label: resolvedLabel, state };
   });
 }
 
@@ -337,6 +341,7 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
     ...(snap.lyricsReady !== undefined ? { lyricsReady: snap.lyricsReady } : {}),
     ...(snap.status === 'loading-model' ? { isModelLoading: true } : {}),
     ...(snap.isRecording !== undefined ? { isRecording: snap.isRecording } : {}),
+    ...(snap.isLocalFile !== undefined ? { isLocalFile: snap.isLocalFile } : {}),
   });
 
   if (!snap.active) {
@@ -396,14 +401,15 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
     const genSteps: readonly PipelineStepItem[] = [
       { step: 1, label: '1. AI Model', state: 'done' },
       { step: 2, label: '2. Lyrics', state: 'done' },
-      { step: 3, label: '3. Capture', state: 'done' },
+      { step: 3, label: snap.isLocalFile ? '3. Audio' : '3. Capture', state: 'done' },
       { step: 4, label: '4. Separate', state: 'done' },
-      { step: 5, label: '5. Sync / Live', state: gen.phase === 'ready' ? 'done' : 'pending' },
+      { step: 5, label: '5. Melody', state: 'done' },
+      { step: 6, label: '6. Sync / Live', state: gen.phase === 'ready' ? 'done' : 'pending' },
     ];
 
     return {
       visible: true,
-      stageStep: 4,
+      stageStep: 5,
       steps: genSteps,
       lyricGenSteps: {
         downloadState,
@@ -427,18 +433,43 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
     const pct = Math.max(4, Math.min(100, Math.round(snap.aiSyncProgress.percent)));
     return {
       visible: true,
-      stageStep: 5,
-      steps: buildPipelineSteps(5, {
+      stageStep: 6,
+      steps: buildPipelineSteps(6, {
         modelReady: true,
         lyricsReady: true,
         isRecording: false,
+        ...(snap.isLocalFile !== undefined ? { isLocalFile: snap.isLocalFile } : {}),
       }),
       lyricGenSteps: null,
       message: snap.aiSyncProgress.message,
-      statsText: 'Step 5 of 5 · Word-by-word lyric alignment',
+      statsText: 'Step 6 of 6 · Word-by-word lyric alignment',
       progressPercent: snap.aiSyncProgress.indeterminate ? 100 : pct,
       indeterminate: snap.aiSyncProgress.indeterminate,
       indicatorTone: 'emerald',
+      indicatorPulse: true,
+      spinning: true,
+      showStopAndSing: false,
+      canStopAndSing: false,
+    };
+  }
+
+  if (stageStep === 5 && snap.status !== 'error') {
+    const melodySteps = buildPipelineSteps(5, {
+      modelReady: true,
+      lyricsReady: snap.lyricsReady ?? true,
+      isRecording: false,
+      ...(snap.isLocalFile !== undefined ? { isLocalFile: snap.isLocalFile } : {}),
+    });
+    return {
+      visible: true,
+      stageStep: 5,
+      steps: melodySteps,
+      lyricGenSteps: null,
+      message: snap.message || 'Generating melody guide…',
+      statsText: 'Step 5 of 6 · Analyzing vocal pitch contour',
+      progressPercent: 100,
+      indeterminate: true,
+      indicatorTone: 'violet',
       indicatorPulse: true,
       spinning: true,
       showStopAndSing: false,
@@ -570,6 +601,7 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
     }
   }
 
+  const showStopAndSing = stageStep < 5 || Boolean(snap.isRecording);
   return {
     visible: true,
     stageStep,
@@ -582,8 +614,8 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
     indicatorTone,
     indicatorPulse,
     spinning,
-    showStopAndSing: true,
-    canStopAndSing: snap.active && snap.separatedSec > 0,
+    showStopAndSing,
+    canStopAndSing: showStopAndSing && snap.active && snap.separatedSec > 0,
   };
 }
 
@@ -621,6 +653,9 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
         pulse: true,
         spinning: true,
       };
+    }
+    if (capture.stageStep === 5 && capture.status !== 'error') {
+      return { label: 'Generating Melody…', tone: 'violet', pulse: true, spinning: true };
     }
     if (capture.isLocalFile && capture.status !== 'loading-model') {
       if (capture.status === 'error') {
@@ -755,6 +790,15 @@ export function deriveLiveStatusPill(input: LiveStatusPillInput): LiveStatusPill
     return {
       label: input.aiSyncLabel.trim(),
       tone: 'amber',
+      pulse: true,
+      spinning: true,
+    };
+  }
+
+  if (input.melodyGenLabel && input.melodyGenLabel.trim()) {
+    return {
+      label: input.melodyGenLabel.trim(),
+      tone: 'violet',
       pulse: true,
       spinning: true,
     };

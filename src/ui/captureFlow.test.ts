@@ -921,11 +921,14 @@ describe('RollingCaptureController regressions & local audio upload', () => {
       const bgStatuses: Array<
         Parameters<NonNullable<ConstructorParameters<typeof RollingCaptureController>[2]['onBackgroundModelStatus']>>[0]
       > = [];
+      const emittedSnapshots: Array<
+        Parameters<ConstructorParameters<typeof RollingCaptureController>[2]['onSnapshot']>[0]
+      > = [];
       const controller = new RollingCaptureController(
         makeMockPlayback(),
         makeMockCache(vi.fn(async () => null)),
         {
-          onSnapshot: vi.fn(),
+          onSnapshot: (s) => emittedSnapshots.push(s),
           onBackgroundModelStatus: (s) => bgStatuses.push(s),
           onMetadataAndLyrics: vi.fn(),
           onCachedSongLoaded: vi.fn(),
@@ -954,6 +957,15 @@ describe('RollingCaptureController regressions & local audio upload', () => {
       expect(melodySpy).toHaveBeenCalledTimes(1);
       expect(melodySpy.mock.calls[0]?.[3]?.backend).toBe('swiftf0');
       expect(disposeSwiftF0Spy).toHaveBeenCalledTimes(1);
+
+      // Emits truthful Step 5 (5. Melody) before Step 6 (6. Sync / Live) while preserving isLocalFile
+      const step5Idx = emittedSnapshots.findIndex(
+        (s) => s.active && s.stageStep === 5 && s.message === 'Generating melody guide…',
+      );
+      const step6Idx = emittedSnapshots.findIndex((s) => s.active && s.stageStep === 6);
+      expect(step5Idx).toBeGreaterThan(-1);
+      expect(step6Idx).toBeGreaterThan(step5Idx);
+      expect(emittedSnapshots[step5Idx]?.isLocalFile).toBe(true);
 
       // Threads builtin-wgsl gpuEngine + gpuPrecision into BackgroundModelStatus for Settings -> Advanced
       const readyStatus = bgStatuses.find((s) => s.ready);

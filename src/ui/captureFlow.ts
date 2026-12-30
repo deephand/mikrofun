@@ -58,6 +58,7 @@ import {
   disposeSwiftF0Worker,
   extractMelodyFromVocalStem,
   extractMelodyFromVocalStemAsync,
+  filterBarsToLyricWindows,
 } from '../pitch';
 import type {
   AudioChunk,
@@ -822,14 +823,14 @@ export class RollingCaptureController {
         'buffering-initial',
         'Finishing current section & preparing playback…',
         this.lastCapturedSec,
-        { stageStep: 5 },
+        { stageStep: 4 },
       );
       return;
     }
     const wasStoppedEarly = this.localStoppedEarly;
+    const myFinalizeSession = this.sessionSeq;
     this.isFinalizing = true;
     this.isRecordingSingleTab = false;
-    this.isLocalFileSession = false;
     this.localStopRequested = false;
     this.localStoppedEarly = false;
     let finalizeWakeRelease: (() => void) | null = null;
@@ -848,22 +849,26 @@ export class RollingCaptureController {
         this.tabCapture = null;
       }
 
-      if (this.pendingChunks > 0 || this.stitcher) {
+      if (this.pendingChunks > 0) {
         this.emitStatus(
           'buffering-initial',
-          'Finishing final vocal separation & syncing lyrics…',
+          'Finishing final vocal separation…',
           this.lastCapturedSec,
-          { stageStep: 5 },
+          { stageStep: 4 },
         );
       }
 
       await this.separationQueue.catch(() => undefined);
 
-      // Reclaim ~376 MB WASM model memory on iOS right after separation finishes,
-      // before allocating playback AudioBuffers or running lyric generation!
+      // Reclaim ~376 MB WASM/GPU model memory on iOS right after separation finishes,
+      // before running Step 5 Melody extraction, Step 6 lyric sync, or AudioBuffer allocation!
       if (isIosDevice()) {
         unloadedIosModel = true;
         await this.unloadSeparatorOnIos();
+      }
+
+      if (myFinalizeSession !== this.sessionSeq) {
+        return;
       }
 
       const stitcher = this.stitcher;
@@ -886,6 +891,33 @@ export class RollingCaptureController {
         slice.sampleRate,
       );
 
+      // Step 5: Generate full-stem melody guide using the selected pitch backend (SwiftF0 default, MPM alternative)
+      this.emitStatus('buffering-initial', 'Generating melody guide…', this.lastCapturedSec, {
+        stageStep: 5,
+      });
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      if (myFinalizeSession !== this.sessionSeq) {
+        return;
+      }
+
+      const refreshed = await extractMelodyFromVocalStemAsync(vocalMono16k, 16000, 0, {
+        backend: this.pitchBackend,
+        includeRapBars: !this.isPreviewDsp,
+        clarityMin: this.melodyClarityMin,
+      });
+      if (isIosDevice()) {
+        disposeSwiftF0Worker();
+      }
+      if (myFinalizeSession !== this.sessionSeq) {
+        return;
+      }
+      let finalBars: readonly NoteBar[] = refreshed.bars;
+
+      // Step 6: Sync lyrics (drift check / AI Precision Sync / Whisper fallback) & prepare stage
+      this.emitStatus('buffering-initial', 'Syncing lyrics & preparing stage…', this.lastCapturedSec, {
+        stageStep: 6,
+      });
+
       // Sync priority: explicit user LRC > pending user plain lyrics (0 MB VAD auto-sync)
       // > unsynced LRCLIB plain fallback (0 MB VAD auto-sync) > synced LRCLIB + VAD drift check
       let syncedLyrics = this.manualLyricsOverride ?? this.activeLyrics;
@@ -898,18 +930,18 @@ export class RollingCaptureController {
         durationSec < this.targetSongDurationSec * 0.85;
       const ctcChunkSec = isIosDevice() || isAndroidDevice() ? 12.0 : 28.0;
 
-      const runStep5CtcAlign = async (
+      const runStep6CtcAlign = async (
         rawText: string,
       ): Promise<{ readonly status: 'ok'; readonly track: LyricsTrack } | { readonly status: 'aborted' } | { readonly status: 'failed' }> => {
         const mySession = this.sessionSeq;
         const abort = new AbortController();
         this.step5AiSyncAbort = abort;
-        const emitStep5 = (message: string, percent: number, indeterminate: boolean): void => {
+        const emitStep6 = (message: string, percent: number, indeterminate: boolean): void => {
           if (mySession !== this.sessionSeq || abort.signal.aborted) return;
           this.callbacks.onSnapshot({
             active: true,
             status: 'streaming',
-            stageStep: 5,
+            stageStep: 6,
             modelReady: true,
             lyricsReady: true,
             isRecording: false,
@@ -923,10 +955,11 @@ export class RollingCaptureController {
             modelId: this.activeModelId,
             isPreviewDsp: this.isPreviewDsp,
             advancedSeparation: this.advancedSeparationEnabled,
+            ...(this.isLocalFileSession ? { isLocalFile: true } : {}),
             aiSyncProgress: { message, percent, indeterminate },
           });
         };
-        emitStep5('Preparing lyric sync…', 8, true);
+        emitStep6('Preparing lyric sync…', 8, true);
         try {
           const aligned = await alignLyricsTrackWithCtcModel({
             plainOrRawText: rawText,
@@ -937,7 +970,7 @@ export class RollingCaptureController {
             signal: abort.signal,
             onProgress: (p: CtcAlignProgress) => {
               const ui = formatCaptureStep5Progress(p);
-              emitStep5(ui.message, ui.percent, ui.indeterminate);
+              emitStep6(ui.message, ui.percent, ui.indeterminate);
             },
           });
           return { status: 'ok', track: aligned };
@@ -968,7 +1001,7 @@ export class RollingCaptureController {
         this.pendingPlainLyrics = null;
         if (!isPartialEarlyClip) {
           if (this.aiPrecisionSyncEnabled) {
-            const ctcResult = await runStep5CtcAlign(plainSource);
+            const ctcResult = await runStep6CtcAlign(plainSource);
             if (ctcResult.status === 'aborted') {
               return;
             }
@@ -1012,7 +1045,7 @@ export class RollingCaptureController {
               .join('\n')
               .trim() || syncedLyrics.plainLyrics.trim();
           if (this.aiPrecisionSyncEnabled && !isPartialEarlyClip && trackText.length > 0) {
-            const ctcResult = await runStep5CtcAlign(trackText);
+            const ctcResult = await runStep6CtcAlign(trackText);
             if (ctcResult.status === 'aborted') {
               return;
             }
@@ -1044,7 +1077,7 @@ export class RollingCaptureController {
             this.callbacks.onSnapshot({
               active: true,
               status: 'streaming',
-              stageStep: 4,
+              stageStep: 5,
               modelReady: true,
               lyricsReady: true,
               isRecording: false,
@@ -1118,21 +1151,10 @@ export class RollingCaptureController {
         this.activeLyrics = syncedLyrics;
       }
 
-      // Re-extract full-stem melody bars for ALL modes (MDX, RoFormer, and Fast Mode)
-      // using the selected pitch backend (SwiftF0 by default, MPM alternative) so
-      // chunk-boundary overlaps never leave dropped-note holes in saved songs.
-      const refreshed = await extractMelodyFromVocalStemAsync(vocalMono16k, 16000, 0, {
-        backend: this.pitchBackend,
-        includeRapBars: !this.isPreviewDsp,
-        clarityMin: this.melodyClarityMin,
-        ...(this.isPreviewDsp && syncedLyrics?.isSynced && syncedLyrics.lines.length > 0
-          ? { activeIntervals: syncedLyrics.lines }
-          : {}),
-      });
-      if (isIosDevice()) {
-        disposeSwiftF0Worker();
+      // Gate Fast Mode melody bars to synced lyric windows once final lyrics are settled
+      if (this.isPreviewDsp && syncedLyrics?.isSynced && syncedLyrics.lines.length > 0) {
+        finalBars = filterBarsToLyricWindows(finalBars, syncedLyrics.lines, 0, 0.65);
       }
-      const finalBars: readonly NoteBar[] = refreshed.bars;
       this.accumulatedBars = [...finalBars];
 
       // Skip saving partial early-stopped local clips under the full-song cache key so
@@ -1198,6 +1220,7 @@ export class RollingCaptureController {
         await this.unloadSeparatorOnIos();
       }
       this.isFinalizing = false;
+      this.isLocalFileSession = false;
       this.ytRecordingStatus = 'idle';
       this.targetSongDurationSec = 0;
     }

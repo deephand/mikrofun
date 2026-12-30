@@ -204,6 +204,7 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
       requireElement<HTMLElement>(root, '[data-testid="capture-step-3"]'),
       requireElement<HTMLElement>(root, '[data-testid="capture-step-4"]'),
       requireElement<HTMLElement>(root, '[data-testid="capture-step-5"]'),
+      requireElement<HTMLElement>(root, '[data-testid="capture-step-6"]'),
     ],
     captureStep2Btn,
     captureStep2Label: requireElement<HTMLElement>(root, '[data-testid="capture-step-2-label"]'),

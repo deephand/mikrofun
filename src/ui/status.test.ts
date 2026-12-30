@@ -137,14 +137,15 @@ describe('Model loading progress display (downloading, compiling, ready)', () =>
   });
 });
 
-describe('5-step pipeline order (1. AI Model -> 2. Lyrics -> 3. Capture -> 4. Separate -> 5. Sync / Live)', () => {
-  it('resolves all 5 steps in true execution order', () => {
+describe('6-step pipeline order (1. AI Model -> 2. Lyrics -> 3. Capture/Audio -> 4. Separate -> 5. Melody -> 6. Sync / Live)', () => {
+  it('resolves all 6 steps in true execution order', () => {
     expect(resolveCaptureStageStep('loading-model')).toBe(1);
     expect(resolveCaptureStageStep('requesting-tab', 2)).toBe(2);
     expect(resolveCaptureStageStep('buffering-initial', undefined, { pendingChunks: 0, separatedSec: 0 })).toBe(3);
     expect(resolveCaptureStageStep('buffering-initial', undefined, { pendingChunks: 1, separatedSec: 0 })).toBe(4);
     expect(resolveCaptureStageStep('buffering-initial', undefined, { pendingChunks: 0, separatedSec: 8.0 })).toBe(4);
-    expect(resolveCaptureStageStep('streaming')).toBe(5);
+    expect(resolveCaptureStageStep('buffering-initial', 5)).toBe(5);
+    expect(resolveCaptureStageStep('streaming')).toBe(6);
   });
 
   it('marks 1. AI Model done when preloaded while 2. Lyrics and 3. Capture run in parallel', () => {
@@ -154,7 +155,18 @@ describe('5-step pipeline order (1. AI Model -> 2. Lyrics -> 3. Capture -> 4. Se
       '2. Lyrics:active',
       '3. Capture:active',
       '4. Separate:pending',
-      '5. Sync / Live:pending',
+      '5. Melody:pending',
+      '6. Sync / Live:pending',
+    ]);
+
+    const localSteps = buildPipelineSteps(5, { modelReady: true, lyricsReady: true, isLocalFile: true });
+    expect(localSteps.map((s) => `${s.label}:${s.state}`)).toEqual([
+      '1. AI Model:done',
+      '2. Lyrics:done',
+      '3. Audio:done',
+      '4. Separate:done',
+      '5. Melody:active',
+      '6. Sync / Live:pending',
     ]);
 
     const hud = deriveCaptureHudViewModel(
@@ -170,9 +182,10 @@ describe('5-step pipeline order (1. AI Model -> 2. Lyrics -> 3. Capture -> 4. Se
     expect(hud.steps[2]?.state).toBe('active');
     expect(hud.steps[3]?.state).toBe('pending');
     expect(hud.steps[4]?.state).toBe('pending');
+    expect(hud.steps[5]?.state).toBe('pending');
   });
 
-  it('keeps 3. Capture active (never prematurely ✓ done) while still recording and separating chunks', () => {
+  it('keeps 3. Capture active while recording, transitions to 5. Melody (Generating melody guide…), then 6. Sync / Live', () => {
     const recordingHud = deriveCaptureHudViewModel(
       makeSnapshot({
         status: 'buffering-initial',
@@ -195,16 +208,69 @@ describe('5-step pipeline order (1. AI Model -> 2. Lyrics -> 3. Capture -> 4. Se
       '2. Lyrics:done',
       '3. Capture:active',
       '4. Separate:active',
-      '5. Sync / Live:pending',
+      '5. Melody:pending',
+      '6. Sync / Live:pending',
     ]);
 
-    // Once recording stops/flushes (isRecording: false, stageStep: 5), 3. Capture turns done!
+    // Step 5 (5. Melody active): Steps 1-4 done, 5. Melody active, 6. Sync / Live pending, Stop & Sing hidden!
+    const melodySnap = makeSnapshot({
+      status: 'buffering-initial',
+      stageStep: 5,
+      message: 'Generating melody guide…',
+      capturedSec: 265,
+      separatedSec: 265,
+      pendingChunks: 0,
+      totalDurationSec: 265,
+      isRecording: false,
+      isLocalFile: true,
+      modelReady: true,
+      lyricsReady: true,
+    });
+    const melodyHud = deriveCaptureHudViewModel(melodySnap);
+    expect(melodyHud.stageStep).toBe(5);
+    expect(melodyHud.message).toBe('Generating melody guide…');
+    expect(melodyHud.showStopAndSing).toBe(false);
+    expect(melodyHud.canStopAndSing).toBe(false);
+    expect(melodyHud.spinning).toBe(true);
+    expect(melodyHud.steps.map((s) => `${s.label}:${s.state}`)).toEqual([
+      '1. AI Model:done',
+      '2. Lyrics:done',
+      '3. Audio:done',
+      '4. Separate:done',
+      '5. Melody:active',
+      '6. Sync / Live:pending',
+    ]);
+
+    const melodyPill = deriveLiveStatusPill({
+      capture: melodySnap,
+      isPlaying: false,
+      isLoadingTrack: false,
+      hasStartedPlayback: false,
+      ytStatus: 'idle',
+    });
+    expect(melodyPill.label).toBe('Generating Melody…');
+    expect(melodyPill.spinning).toBe(true);
+
+    // Live A/B melody re-extraction pill on a loaded song also shows spinning Generating Melody…
+    const liveReextractPill = deriveLiveStatusPill({
+      capture: null,
+      isPlaying: false,
+      isLoadingTrack: false,
+      hasStartedPlayback: false,
+      hasLoadedTrack: true,
+      ytStatus: 'idle',
+      melodyGenLabel: 'Generating Melody…',
+    });
+    expect(liveReextractPill.label).toBe('Generating Melody…');
+    expect(liveReextractPill.spinning).toBe(true);
+
+    // Step 6 (Sync / Live): 5. Melody turns done and 6. Sync / Live becomes active!
     const finalizingHud = deriveCaptureHudViewModel(
       makeSnapshot({
         status: 'buffering-initial',
-        stageStep: 5,
+        stageStep: 6,
         capturedSec: 265,
-        separatedSec: 256,
+        separatedSec: 265,
         pendingChunks: 0,
         totalDurationSec: 265,
         isRecording: false,
@@ -214,7 +280,9 @@ describe('5-step pipeline order (1. AI Model -> 2. Lyrics -> 3. Capture -> 4. Se
     );
     expect(finalizingHud.steps[2]?.state).toBe('done');
     expect(finalizingHud.steps[3]?.state).toBe('done');
-    expect(finalizingHud.steps[4]?.state).toBe('active');
+    expect(finalizingHud.steps[4]?.state).toBe('done');
+    expect(finalizingHud.steps[5]?.state).toBe('active');
+    expect(finalizingHud.showStopAndSing).toBe(false);
   });
 });
 
@@ -602,11 +670,11 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     expect(formatSignedSecText(Number.NaN)).toBe('0.0 s');
   });
 
-  it('renders Step 5 AI Precision Sync cleanly inside unified 5-step capture-hud with Stop & Sing hidden', () => {
-    const step5Snap = makeSnapshot({
+  it('renders Step 6 AI Precision Sync cleanly inside unified 6-step capture-hud with Stop & Sing hidden', () => {
+    const step6Snap = makeSnapshot({
       active: true,
       status: 'streaming',
-      stageStep: 5,
+      stageStep: 6,
       modelReady: true,
       lyricsReady: true,
       isRecording: false,
@@ -616,24 +684,25 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
         indeterminate: false,
       },
     });
-    const hud = deriveCaptureHudViewModel(step5Snap);
+    const hud = deriveCaptureHudViewModel(step6Snap);
     expect(hud.visible).toBe(true);
-    expect(hud.stageStep).toBe(5);
+    expect(hud.stageStep).toBe(6);
     expect(hud.spinning).toBe(true);
     expect(hud.showStopAndSing).toBe(false);
     expect(hud.canStopAndSing).toBe(false);
     expect(hud.progressPercent).toBe(42);
-    expect(hud.statsText).toBe('Step 5 of 5 · Word-by-word lyric alignment');
+    expect(hud.statsText).toBe('Step 6 of 6 · Word-by-word lyric alignment');
     expect(hud.steps.map((s) => `${s.label}:${s.state}`)).toEqual([
       '1. AI Model:done',
       '2. Lyrics:done',
       '3. Capture:done',
       '4. Separate:done',
-      '5. Sync / Live:active',
+      '5. Melody:done',
+      '6. Sync / Live:active',
     ]);
 
     const pill = deriveLiveStatusPill({
-      capture: step5Snap,
+      capture: step6Snap,
       isPlaying: false,
       isLoadingTrack: false,
       hasStartedPlayback: false,
@@ -657,11 +726,11 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     expect(normalHud.lyricGenSteps).toBeNull();
     expect(normalHud.showStopAndSing).toBe(true);
 
-    // 2. Downloading lyric model: Steps 1-4 done, Download Model active, Generate Lyrics pending
+    // 2. Downloading lyric model: Steps 1-5 done, Download Model active, Generate Lyrics pending
     const dlSnap = makeSnapshot({
       active: true,
       status: 'streaming',
-      stageStep: 4,
+      stageStep: 5,
       lyricGenProgress: {
         phase: 'downloading',
         percent: 45,
@@ -680,7 +749,7 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     });
     expect(dlHud.showStopAndSing).toBe(false);
     expect(dlHud.statsText).toBe('Downloaded 107 / 238 MB (saved in browser)');
-    expect(dlHud.steps.slice(0, 4).every((s) => s.state === 'done')).toBe(true);
+    expect(dlHud.steps.slice(0, 5).every((s) => s.state === 'done')).toBe(true);
     expect(
       deriveLiveStatusPill({
         capture: dlSnap,
@@ -695,7 +764,7 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     const trSnap = makeSnapshot({
       active: true,
       status: 'streaming',
-      stageStep: 4,
+      stageStep: 5,
       lyricGenProgress: {
         phase: 'transcribing',
         percent: 60,

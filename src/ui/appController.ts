@@ -154,6 +154,7 @@ export class KaraokeAppController {
   private melodyClarityMin = loadSavedMelodyClarity();
   private pitchBackend: PitchBackendId = loadSavedPitchBackend();
   private melodyReextractSeq = 0;
+  private melodyGenStatusText: string | null = null;
   private settingsOpen = false;
   private lyricUserOffsetMs = 0;
   private isScrubbing = false;
@@ -1530,34 +1531,43 @@ export class KaraokeAppController {
     const seq = ++this.melodyReextractSeq;
     const targetSongId = this.activeSongMetadata?.id ?? null;
     const backend = this.pitchBackend;
-    const refreshed = await extractMelodyFromVocalStemAsync(
-      vocal.samples,
-      vocal.sampleRate,
-      0,
-      {
-        backend,
-        includeRapBars: !this.activeTrackIsFastMode,
-        clarityMin: this.melodyClarityMin,
-        ...(this.activeTrackIsFastMode &&
-        this.activeLyricsTrack?.isSynced &&
-        this.activeLyricsTrack.lines.length > 0
-          ? { activeIntervals: this.activeLyricsTrack.lines }
-          : {}),
-      },
-    );
-    if (isIosDevice()) {
-      disposeSwiftF0Worker();
-    }
-    if (seq !== this.melodyReextractSeq) {
-      return;
-    }
-    if (targetSongId !== null && this.activeSongMetadata?.id !== targetSongId) {
-      return;
-    }
-    this.rawNoteBars = refreshed.bars;
-    this.applyEffectiveNoteBars(false);
-    if (persistToCache) {
-      void this.persistActiveTrackState();
+    this.melodyGenStatusText = 'Generating Melody…';
+    this.refreshLiveStatusPill();
+    try {
+      const refreshed = await extractMelodyFromVocalStemAsync(
+        vocal.samples,
+        vocal.sampleRate,
+        0,
+        {
+          backend,
+          includeRapBars: !this.activeTrackIsFastMode,
+          clarityMin: this.melodyClarityMin,
+          ...(this.activeTrackIsFastMode &&
+          this.activeLyricsTrack?.isSynced &&
+          this.activeLyricsTrack.lines.length > 0
+            ? { activeIntervals: this.activeLyricsTrack.lines }
+            : {}),
+        },
+      );
+      if (isIosDevice()) {
+        disposeSwiftF0Worker();
+      }
+      if (seq !== this.melodyReextractSeq) {
+        return;
+      }
+      if (targetSongId !== null && this.activeSongMetadata?.id !== targetSongId) {
+        return;
+      }
+      this.rawNoteBars = refreshed.bars;
+      this.applyEffectiveNoteBars(false);
+      if (persistToCache) {
+        void this.persistActiveTrackState();
+      }
+    } finally {
+      if (seq === this.melodyReextractSeq) {
+        this.melodyGenStatusText = null;
+        this.refreshLiveStatusPill();
+      }
     }
   }
 
@@ -1666,6 +1676,7 @@ export class KaraokeAppController {
       ytStatus: effectiveYtStatus,
       backgroundModel: this.backgroundModelStatus,
       aiSyncLabel: this.lyricGenStatusText ?? this.aiSyncStatusText,
+      melodyGenLabel: this.melodyGenStatusText,
     });
 
     const key = `${pillState.tone}|${pillState.pulse ? 1 : 0}|${pillState.spinning ? 1 : 0}|${pillState.label}`;
@@ -1807,6 +1818,7 @@ export class KaraokeAppController {
 
   private resetStageForNewSource(destroyYouTube = false): void {
     this.melodyReextractSeq += 1;
+    this.melodyGenStatusText = null;
     this.cancelAiPrecisionSync(false);
     this.cancelGenerateLyrics(false);
     this.offerSmartFallbackGenerate = false;
@@ -2348,7 +2360,7 @@ function buildLyricGenHudSnapshot(
   return {
     active: true,
     status: 'streaming',
-    stageStep: 4,
+    stageStep: 5,
     modelReady: true,
     lyricsReady: true,
     isRecording: false,
@@ -2374,7 +2386,7 @@ function buildStep5AiSyncSnapshot(
   return {
     active: true,
     status: 'streaming',
-    stageStep: 5,
+    stageStep: 6,
     modelReady: true,
     lyricsReady: true,
     isRecording: false,
