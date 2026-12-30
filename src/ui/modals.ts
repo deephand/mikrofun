@@ -21,6 +21,7 @@ export interface StageModalsCallbacks {
   readonly onGenerateLyricsFromAudio: () => void;
   readonly onPlayCachedSong: (cacheKey: string) => void;
   readonly onDeleteCachedSong: (cacheKey: string) => Promise<void>;
+  readonly youtubeSupported?: boolean;
 }
 
 const GENERATE_LYRICS_HINT_UNCACHED =
@@ -191,9 +192,13 @@ export class StageModalsController {
     }
 
     if (entries.length === 0) {
+      const emptyMsg =
+        this.callbacks.youtubeSupported === false
+          ? "No saved songs yet. Upload an MP3 above—once prepared, it's saved here so you can sing it again anytime."
+          : "No saved songs yet. Paste a YouTube link or upload an MP3 above—once prepared, it's saved here so you can sing it again anytime.";
       this.cacheList.innerHTML = `
         <div class="p-5 rounded-xl bg-zinc-900/70 border border-white/10 text-center text-sm text-zinc-400">
-          No saved songs yet. Paste a YouTube link or upload an MP3 above—once prepared, it's saved here so you can sing it again anytime.
+          ${emptyMsg}
         </div>`;
       return;
     }

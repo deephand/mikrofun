@@ -87,6 +87,24 @@ export const TUTORIAL_STEPS: readonly TutorialStep[] = [
   },
 ];
 
+/** Return the 6 tutorial steps adapted for whether YouTube tab capture is supported in this browser. */
+export function getTutorialSteps(youtubeSupported = true): readonly TutorialStep[] {
+  if (youtubeSupported) {
+    return TUTORIAL_STEPS;
+  }
+  const [first, ...rest] = TUTORIAL_STEPS;
+  if (!first) return TUTORIAL_STEPS;
+  return [
+    {
+      ...first,
+      targetSelector: '[data-testid="upload-mp3-btn"]',
+      badge: 'Upload a Song',
+      body: 'Upload any MP3 or audio file here to start your set — vocals are removed right in your browser with no accounts.',
+    },
+    ...rest,
+  ];
+}
+
 /** Pure layout solver positioning the spotlight cutout, floating card, and caret safely inside the viewport. */
 export function computeTutorialLayout(
   targetRect: RectLike,
@@ -175,11 +193,13 @@ function getDefaultStorage(): Storage | null {
 export interface TutorialTourOptions {
   readonly onFinish?: () => void;
   readonly onStepChange?: (step: TutorialStep | null) => void;
+  readonly youtubeSupported?: boolean;
 }
 
 /** Interactive DOM controller for the 6-step MikroFun Spotlight Walkthrough. */
 export class TutorialTourController {
   private readonly root: HTMLElement;
+  private readonly steps: readonly TutorialStep[];
   private readonly onFinish?: () => void;
   private readonly onStepChange?: (step: TutorialStep | null) => void;
 
@@ -221,6 +241,7 @@ export class TutorialTourController {
 
   public constructor(root: HTMLElement, options?: TutorialTourOptions) {
     this.root = root;
+    this.steps = getTutorialSteps(options?.youtubeSupported ?? true);
     this.onFinish = options?.onFinish;
     this.onStepChange = options?.onStepChange;
 
@@ -291,7 +312,7 @@ export class TutorialTourController {
     dotsContainer.dataset['testid'] = 'tutorial-dots';
     dotsContainer.className = 'flex items-center gap-1.5';
 
-    for (let i = 0; i < TUTORIAL_STEPS.length; i++) {
+    for (let i = 0; i < this.steps.length; i++) {
       const dot = document.createElement('button');
       dot.type = 'button';
       dot.dataset['testid'] = `tutorial-dot-${i}`;
@@ -348,7 +369,7 @@ export class TutorialTourController {
   public start(fromStep = 0): void {
     this.open = true;
     this.overlayEl.classList.remove('hidden');
-    this.showStep(Math.max(0, Math.min(TUTORIAL_STEPS.length - 1, fromStep)));
+    this.showStep(Math.max(0, Math.min(this.steps.length - 1, fromStep)));
   }
 
   /** Dismiss the walkthrough, persist seen flag, and optionally focus the URL input. */
@@ -378,7 +399,7 @@ export class TutorialTourController {
   }
 
   private goNext(): void {
-    if (this.activeIndex >= TUTORIAL_STEPS.length - 1) {
+    if (this.activeIndex >= this.steps.length - 1) {
       this.close(true);
       return;
     }
@@ -391,11 +412,11 @@ export class TutorialTourController {
   }
 
   private showStep(index: number): void {
-    const step = TUTORIAL_STEPS[index];
+    const step = this.steps[index];
     if (!step) return;
     this.activeIndex = index;
 
-    const total = TUTORIAL_STEPS.length;
+    const total = this.steps.length;
     this.badgeEl.textContent = `${index + 1} / ${total} · ${step.badge}`;
     this.titleEl.textContent = step.title;
     this.bodyEl.textContent = step.body;
@@ -422,7 +443,7 @@ export class TutorialTourController {
   }
 
   private positionCurrentStep(): void {
-    const step = TUTORIAL_STEPS[this.activeIndex];
+    const step = this.steps[this.activeIndex];
     if (!step) return;
 
     const vw = window.innerWidth || 1440;

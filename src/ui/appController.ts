@@ -14,7 +14,9 @@ import {
   SongOpfsCache,
   YouTubeBackgroundPlayer,
   downsampleStereoTo16kMono,
+  isAndroidDevice,
   isIosDevice,
+  isSafariDesktop,
   isSupportedLocalAudioFile,
   mapYouTubePlayerState,
   parseYouTubeUrl,
@@ -65,6 +67,7 @@ import type {
 import {
   RollingCaptureController,
   createIdleCaptureSnapshot,
+  isDesktopChromeCaptureSupported,
   type CaptureFlowSnapshot,
   type FinalizedSingleTabKaraoke,
 } from './captureFlow';
@@ -231,9 +234,11 @@ export class KaraokeAppController {
   private wasPlayingLastFrame = false;
   private lastRenderedPillKey = '';
   private lastRenderedCueKey = '';
+  private readonly youtubeEntrySupported = isYouTubeEntrySupported();
 
   public constructor(root: HTMLElement) {
     this.refs = mountStageView(root);
+    this.applyYouTubeEntryAvailability();
     this.pitchCanvas = new PitchStageCanvas(this.refs.pitchCanvas);
     this.lyricsOverlay = new LyricsOverlayController(this.refs.lyricsMount, {
       onSeekToTime: (sec) => this.seekTo(sec),
@@ -242,6 +247,7 @@ export class KaraokeAppController {
         this.setSettingsOpen(false);
         void this.refreshCacheUi(true);
       },
+      youtubeSupported: this.youtubeEntrySupported,
     });
     this.micSession = new MicSessionController(
       this.refs,
@@ -275,6 +281,7 @@ export class KaraokeAppController {
         await this.cache.deleteSong(key);
         await this.refreshCacheUi(true);
       },
+      youtubeSupported: this.youtubeEntrySupported,
     });
 
     this.captureFlow = new RollingCaptureController(this.playback, this.cache, {
@@ -289,7 +296,9 @@ export class KaraokeAppController {
         }
         if (!snap.active && !this.hasLoadedTrack && this.refs.trackTitleEl.textContent === 'Loading song…') {
           this.refs.trackTitleEl.textContent = 'Ready to Sing';
-          this.refs.trackArtistEl.textContent = 'Paste a YouTube link above or open Saved';
+          this.refs.trackArtistEl.textContent = this.youtubeEntrySupported
+            ? 'Paste a YouTube link above or open Saved'
+            : 'Upload an MP3 above or open Saved';
         }
         this.lyricsOverlay.setCaptureLoadingState(describeStageLoadingMessage(snap));
         this.refreshLiveStatusPill();
@@ -341,6 +350,7 @@ export class KaraokeAppController {
     });
 
     this.tutorialTour = new TutorialTourController(root, {
+      youtubeSupported: this.youtubeEntrySupported,
       onStepChange: (step) => {
         if (step?.id === 'take-your-time' && !this.captureSnapshot.active) {
           this.tutorialPreviewingCaptureHud = true;
@@ -355,7 +365,11 @@ export class KaraokeAppController {
         }
       },
       onFinish: () => {
-        this.refs.youtubeInput.focus();
+        if (this.youtubeEntrySupported) {
+          this.refs.youtubeInput.focus();
+        } else {
+          this.refs.uploadMp3Btn.focus();
+        }
       },
     });
 
@@ -366,6 +380,27 @@ export class KaraokeAppController {
     this.refreshLiveStatusPill();
     this.startRenderLoop();
     void this.bootstrap();
+  }
+
+  /** Hide YouTube URL entry and promote Upload MP3 as the primary CTA on iOS, Android, and Safari. */
+  private applyYouTubeEntryAvailability(): void {
+    if (this.youtubeEntrySupported) {
+      return;
+    }
+    this.refs.youtubeForm.dataset['youtubeDisabled'] = 'true';
+    this.refs.youtubeForm.className = 'w-full sm:w-auto flex items-center gap-2';
+    this.refs.sourceInputShell.className = 'w-full sm:w-auto flex items-center';
+    this.refs.youtubeInput.classList.add('hidden');
+    this.refs.youtubeInput.disabled = true;
+    this.refs.startKaraokeBtn.classList.add('hidden');
+    this.refs.startKaraokeBtn.disabled = true;
+    this.refs.uploadMp3Btn.className =
+      'w-full sm:w-auto shrink-0 px-4 py-1.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-xs sm:text-sm font-semibold text-white shadow-md shadow-violet-600/25 inline-flex items-center justify-center gap-2 transition cursor-pointer';
+    const uploadIcon = this.refs.uploadMp3Btn.querySelector('svg');
+    if (uploadIcon) {
+      uploadIcon.setAttribute('class', 'w-4 h-4 shrink-0 text-white/95');
+    }
+    this.refs.trackArtistEl.textContent = 'Upload an MP3 above or open Saved';
   }
 
   public async destroy(): Promise<void> {
@@ -1904,6 +1939,7 @@ export class KaraokeAppController {
   private wireControls(): void {
     bindStageControls(this.refs, {
       onSubmitYouTubeUrl: (url) => {
+        if (!this.youtubeEntrySupported) return;
         this.playback.unlockFromUserGesture();
         this.setSettingsOpen(false);
         if (parseYouTubeUrl(url)) {
@@ -2469,4 +2505,27 @@ export function getAiPrecisionSyncChunkSec(
   maxTouchPoints?: number,
 ): number {
   return isMobileDevice(userAgent, maxTouchPoints) ? 12.0 : 28.0;
+}
+
+/**
+ * Return `true` only on Desktop Chromium/Chrome/Edge browsers that support single-tab
+ * YouTube audio capture (`getDisplayMedia`). Returns `false` on iPhone, iPad, Android,
+ * Mac Safari, or any browser lacking `navigator.mediaDevices.getDisplayMedia`.
+ */
+export function isYouTubeEntrySupported(
+  userAgent?: string,
+  maxTouchPoints?: number,
+  hasDisplayMedia: boolean = isDesktopChromeCaptureSupported(),
+): boolean {
+  if (!hasDisplayMedia) {
+    return false;
+  }
+  if (
+    isIosDevice(userAgent, maxTouchPoints) ||
+    isAndroidDevice(userAgent) ||
+    isSafariDesktop(userAgent, maxTouchPoints)
+  ) {
+    return false;
+  }
+  return true;
 }

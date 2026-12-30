@@ -187,6 +187,7 @@ export class LyricsOverlayController {
   private cachedSongCount = 0;
   private hasActiveSong = false;
   private captureLoadingMessage: string | null = null;
+  private readonly youtubeSupported: boolean;
 
   public constructor(
     container: HTMLElement,
@@ -194,12 +195,14 @@ export class LyricsOverlayController {
       readonly onSeekToTime?: (sec: number) => void;
       readonly onProvideLyrics?: () => void;
       readonly onOpenSavedSongs?: () => void;
+      readonly youtubeSupported?: boolean;
     },
   ) {
     this.container = container;
     this.onSeekToTime = options?.onSeekToTime;
     this.onProvideLyrics = options?.onProvideLyrics;
     this.onOpenSavedSongs = options?.onOpenSavedSongs;
+    this.youtubeSupported = options?.youtubeSupported ?? true;
     this.renderEmpty();
   }
 
@@ -745,13 +748,20 @@ export class LyricsOverlayController {
            </button>`
         : '';
 
+    const heroHeadline = this.youtubeSupported
+      ? 'Paste any YouTube link above to start singing'
+      : 'Upload an MP3 above to start singing';
+    const heroSubtext = this.youtubeSupported
+      ? 'Vocals are removed right in your browser with synced lyrics and a live melody guide.'
+      : 'Vocals are removed right in your browser with synced lyrics and a live melody guide. YouTube links require Chrome on Desktop.';
+
     this.container.innerHTML = `
       <div data-testid="welcome-stage" class="w-full max-w-2xl text-left select-none py-4">
         <h2 class="text-3xl sm:text-4xl font-black tracking-tight text-white/95 leading-[1.15]">
-          Paste any YouTube link above to start singing
+          ${heroHeadline}
         </h2>
         <p class="mt-3 text-sm sm:text-base text-zinc-300/85 leading-relaxed max-w-xl">
-          Vocals are removed right in your browser with synced lyrics and a live melody guide.
+          ${heroSubtext}
         </p>
         ${cacheHintHtml}
       </div>

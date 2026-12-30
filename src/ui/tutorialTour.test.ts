@@ -7,6 +7,7 @@ import {
   TUTORIAL_STEPS,
   TUTORIAL_STORAGE_KEY,
   computeTutorialLayout,
+  getTutorialSteps,
   isTutorialSeen,
   markTutorialSeen,
 } from './tutorialTour';
@@ -41,6 +42,19 @@ describe('MikroFun 6-Card Spotlight Walkthrough Tutorial (tutorialTour.ts)', () 
 
     const combinedRaw = TUTORIAL_STEPS.map((s) => `${s.badge} ${s.title} ${s.body}`).join(' ');
     expect(combinedRaw).not.toMatch(/\b(OPFS|ONNX|WASM|VAD|LRCLIB)\b/i);
+  });
+
+  it('adapts Step 1 to spotlight upload-mp3-btn when YouTube entry is unsupported', () => {
+    expect(getTutorialSteps(true)).toBe(TUTORIAL_STEPS);
+
+    const mp3Steps = getTutorialSteps(false);
+    expect(mp3Steps).toHaveLength(6);
+    expect(mp3Steps[0]?.targetSelector).toBe('[data-testid="upload-mp3-btn"]');
+    expect(mp3Steps[0]?.body).toBe(
+      'Upload any MP3 or audio file here to start your set — vocals are removed right in your browser with no accounts.',
+    );
+    expect(mp3Steps.slice(1)).toEqual(TUTORIAL_STEPS.slice(1));
+    expect(mp3Steps[0]?.body).not.toMatch(/\b(OPFS|ONNX|WASM|VAD|LRCLIB|YouTube)\b/i);
   });
 
   it('positions top targets below with clamped caret and flips bottom targets (melody-panel & mic-toggle-btn) above', () => {

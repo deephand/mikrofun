@@ -24,6 +24,7 @@ export interface StageDomRefs {
   readonly sourceInputShell: HTMLElement;
   readonly youtubeInput: HTMLInputElement;
   readonly uploadMp3Btn: HTMLButtonElement;
+  readonly startKaraokeBtn: HTMLButtonElement;
   readonly localAudioInput: HTMLInputElement;
   readonly stageDropZone: HTMLElement;
   readonly openLyricsBtn: HTMLButtonElement;
@@ -151,6 +152,7 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     sourceInputShell: requireElement<HTMLElement>(root, '[data-testid="source-input-shell"]'),
     youtubeInput: requireElement<HTMLInputElement>(root, '[data-testid="youtube-url-input"]'),
     uploadMp3Btn: requireElement<HTMLButtonElement>(root, '[data-testid="upload-mp3-btn"]'),
+    startKaraokeBtn: requireElement<HTMLButtonElement>(root, '[data-testid="start-karaoke-btn"]'),
     localAudioInput: requireElement<HTMLInputElement>(root, '[data-testid="local-audio-input"]'),
     stageDropZone: requireElement<HTMLElement>(root, 'main'),
     openLyricsBtn: requireElement<HTMLButtonElement>(root, '[data-testid="open-lyrics-modal"]'),
