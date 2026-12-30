@@ -1,20 +1,32 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { LyricLine, MicPitchSample, NoteBar } from '../types/karaoke';
 import {
   DEFAULT_OFFLINE_CLARITY_MIN,
   KaraokeScoringEngine,
   MedianPitchSmoother,
+  SWIFTF0_FRAME_PERIOD_SEC,
+  SWIFTF0_HOP_SAMPLES,
+  SWIFTF0_MOBILE_WINDOW_FRAMES,
   circularSemitoneDistance,
   computeTotalLatencySec,
   detectBluetoothMicWarning,
   detectPitchMpm,
+  disposeSwiftF0Worker,
   extractMelodyFromVocalStem,
+  extractMelodyFromVocalStemAsync,
   filterBarsToLyricWindows,
   hzToMidi,
   midiToHz,
   midiToNoteName,
+  postProcessPitchFramesToBars,
+  resampleMonoTo16k,
+  runSwiftF0Chunked,
   scoreSemitoneError,
   signedSemitoneError,
+  type SwiftF0WorkerRequest,
+  type SwiftF0WorkerResponse,
 } from './index';
 
 /** Synthesize a harmonically rich monophonic vocal wave (fundamental + 3 overtones + optional vibrato). */
@@ -614,4 +626,255 @@ describe('Karaoke scoring engine (scoring.ts)', () => {
     expect(afterGapRes.hasVibrato).toBe(false);
   });
 });
+
+describe('SwiftF0 neural pitch backend (swiftF0.worker.ts, swiftF0Client.ts, melodyExtractor.ts)', () => {
+  it('stitches chunked SwiftF0 windows seam-identically, guards digital silence, and resamples cleanly', async () => {
+    const sr = 16000;
+    // 3.2 s = 200 frames @ 16 ms hop: forces 4 overlapped chunks with windowFrames = 64
+    const totalFrames = 200;
+    const audio = new Float32Array(totalFrames * SWIFTF0_HOP_SAMPLES);
+    // First 20 frames digital silence (< 1e-3 peak); remaining 180 frames 220 Hz vocal
+    const vocal = synthesizeHarmonicVocal(220, (totalFrames - 20) * SWIFTF0_FRAME_PERIOD_SEC, sr, {
+      amplitude: 0.35,
+    });
+    audio.set(vocal, 20 * SWIFTF0_HOP_SAMPLES);
+
+    const chunkLengths: number[] = [];
+    const mockRunWindow = async (win: Float32Array) => {
+      chunkLengths.push(win.length);
+      const nFrames = Math.max(1, Math.floor(win.length / SWIFTF0_HOP_SAMPLES));
+      const pitchHz = new Float64Array(nFrames).fill(220);
+      // Even if model outputs spurious 0.9 confidence on silence, SWIFTF0_SILENCE_PEAK zeroes it!
+      const confidence = new Float32Array(nFrames).fill(0.9);
+      return { pitchHz, confidence };
+    };
+
+    const chunked = await runSwiftF0Chunked(audio, mockRunWindow, {
+      startTimeSec: 1.0,
+      windowFrames: 64,
+      clarityMin: 0.55,
+    });
+    const single = await runSwiftF0Chunked(audio, mockRunWindow, {
+      startTimeSec: 1.0,
+      windowFrames: 500,
+      clarityMin: 0.55,
+    });
+
+    expect(chunkLengths.length).toBe(5); // 4 chunks for chunked (200 / 64 = 4) + 1 for single
+    expect(chunked).toHaveLength(totalFrames);
+    expect(chunked).toEqual(single);
+
+    // Digital silence frames [0..19] MUST have confidence=0 and voiced=false
+    for (let i = 0; i < 20; i++) {
+      expect(chunked[i]?.confidence).toBe(0);
+      expect(chunked[i]?.voiced).toBe(false);
+    }
+    // Vocal frames [25..199] MUST be voiced at A3 (220 Hz, MIDI 57) with 16 ms timestamps
+    expect(chunked[30]?.voiced).toBe(true);
+    expect(chunked[30]?.midi).toBeCloseTo(57, 4);
+    expect(chunked[30]?.timeSec).toBeCloseTo(1.0 + 30 * SWIFTF0_FRAME_PERIOD_SEC, 6);
+
+    // Resampler handles 44.1 kHz -> 16 kHz cleanly and returns same ref at 16 kHz
+    expect(resampleMonoTo16k(audio, 16000)).toBe(audio);
+    const down = resampleMonoTo16k(new Float32Array(44100), 44100);
+    expect(down.length).toBe(16000);
+  });
+
+  it('falls back cleanly to MPM when Worker is unavailable and auto-disposes SwiftF0 worker on iOS', async () => {
+    const sr = 16000;
+    const stem = synthesizeHarmonicVocal(midiToHz(60), 0.7, sr, { amplitude: 0.35 });
+
+    // 1. Node environment (Worker undefined) -> SwiftF0 default gracefully falls back to MPM
+    const fallbackRes = await extractMelodyFromVocalStemAsync(stem, sr, 0, {
+      backend: 'swiftf0',
+      includeRapBars: false,
+    });
+    expect(fallbackRes.backendUsed).toBe('mpm');
+    expect(fallbackRes.bars.length).toBeGreaterThanOrEqual(1);
+    expect(fallbackRes.bars[0]?.midi).toBe(60);
+
+    // 2. Explicit 'mpm' backend uses MPM directly
+    const mpmRes = await extractMelodyFromVocalStemAsync(stem, sr, 0, {
+      backend: 'mpm',
+      includeRapBars: false,
+    });
+    expect(mpmRes.backendUsed).toBe('mpm');
+    expect(mpmRes.bars[0]?.midi).toBe(60);
+
+    // 3. Mocked browser Worker on iOS UA -> uses mobile 15 s windowFrames (937) and auto-disposes worker!
+    const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const globalWithWorker = globalThis as unknown as { Worker?: unknown };
+    const origWorker = globalWithWorker.Worker;
+    let seenWindowFrames: number | undefined;
+    let disposeRequested = false;
+    let workerTerminated = false;
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15',
+        maxTouchPoints: 5,
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    globalWithWorker.Worker = class MockSwiftF0Worker {
+      onmessage: ((event: MessageEvent<SwiftF0WorkerResponse>) => void) | null = null;
+      onerror: ((event: ErrorEvent) => void) | null = null;
+
+      postMessage(msg: SwiftF0WorkerRequest): void {
+        if (msg.type === 'extract') {
+          seenWindowFrames = msg.windowFrames;
+          const totalFrames = Math.max(1, Math.floor(msg.audio.length / SWIFTF0_HOP_SAMPLES));
+          const frames = Array.from({ length: totalFrames }, (_, idx) => ({
+            timeSec: msg.startTimeSec + idx * SWIFTF0_FRAME_PERIOD_SEC,
+            frequencyHz: midiToHz(60),
+            midi: 60,
+            confidence: 0.92,
+            rms: 0.15,
+            voiced: true,
+          }));
+          setTimeout(() => {
+            this.onmessage?.({
+              data: { type: 'frames', requestId: msg.requestId, frames },
+            } as MessageEvent<SwiftF0WorkerResponse>);
+          }, 0);
+        } else if (msg.type === 'dispose') {
+          disposeRequested = true;
+          setTimeout(() => {
+            this.onmessage?.({
+              data: { type: 'disposed', requestId: msg.requestId },
+            } as MessageEvent<SwiftF0WorkerResponse>);
+          }, 0);
+        }
+      }
+
+      terminate(): void {
+        workerTerminated = true;
+      }
+    };
+
+    try {
+      const swiftRes = await extractMelodyFromVocalStemAsync(stem, sr, 0, {
+        backend: 'swiftf0',
+        includeRapBars: false,
+      });
+      expect(swiftRes.backendUsed).toBe('swiftf0');
+      expect(seenWindowFrames).toBe(SWIFTF0_MOBILE_WINDOW_FRAMES);
+      expect(swiftRes.bars.length).toBeGreaterThanOrEqual(1);
+      expect(swiftRes.bars[0]?.midi).toBe(60);
+      expect(disposeRequested).toBe(true);
+      expect(workerTerminated).toBe(true);
+    } finally {
+      await disposeSwiftF0Worker();
+      if (navDesc) {
+        Object.defineProperty(globalThis, 'navigator', navDesc);
+      } else {
+        delete (globalThis as unknown as { navigator?: unknown }).navigator;
+      }
+      if (origWorker === undefined) {
+        delete globalWithWorker.Worker;
+      } else {
+        globalWithWorker.Worker = origWorker;
+      }
+    }
+  });
+
+  it('runs real public/models/swiftf0.onnx via onnxruntime-web/wasm on alto + A5/G#2 bleed with 0 octave hallucinations', async () => {
+    const modelPath = resolve(process.cwd(), 'public/models/swiftf0.onnx');
+    const modelBytes = readFileSync(modelPath);
+    expect(modelBytes.byteLength).toBeGreaterThan(100_000);
+    expect(modelBytes.byteLength).toBeLessThan(1_000_000);
+
+    const ort = await import('onnxruntime-web/wasm');
+    ort.env.wasm.numThreads = 1;
+    ort.env.wasm.simd = true;
+
+    const session = await ort.InferenceSession.create(modelBytes, {
+      executionProviders: ['wasm'],
+      graphOptimizationLevel: 'extended',
+      enableCpuMemArena: false,
+      enableMemPattern: false,
+    });
+
+    try {
+      const sr = 16000;
+      const silence = new Float32Array(Math.round(0.25 * sr));
+      // Synthetic Mattiel-like alto melody (A3=57, B3=59, C4=60) + A5 (880 Hz) harmonic + G#2 (103.8 Hz) noisy bass bleed
+      const noteA3 = synthesizeHarmonicVocal(midiToHz(57), 0.7, sr, { amplitude: 0.35 });
+      const noteB3 = synthesizeHarmonicVocal(midiToHz(59), 0.7, sr, { amplitude: 0.35 });
+      const noteC4 = synthesizeHarmonicVocal(midiToHz(60), 0.7, sr, { amplitude: 0.35 });
+      const a5Bleed = synthesizeHarmonicVocal(880, 0.25, sr, { amplitude: 0.28 });
+      const gs2Bleed = synthesizeHarmonicVocal(midiToHz(44), 0.25, sr, { amplitude: 0.22 });
+      let seed = 0x13579bdf;
+      for (let i = 0; i < gs2Bleed.length; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        gs2Bleed[i] = (gs2Bleed[i] ?? 0) + ((seed / 0xffffffff) * 2 - 1) * 0.14;
+      }
+
+      const parts = [silence, noteA3, a5Bleed, noteB3, gs2Bleed, noteC4, silence];
+      const stem = new Float32Array(parts.reduce((s, p) => s + p.length, 0));
+      let offset = 0;
+      for (const p of parts) {
+        stem.set(p, offset);
+        offset += p.length;
+      }
+
+      const rawFrames = await runSwiftF0Chunked(
+        stem,
+        async (windowAudio, fmin, fmax) => {
+          const audioTensor = new ort.Tensor('float32', windowAudio, [1, windowAudio.length]);
+          const fminTensor = new ort.Tensor('float32', new Float32Array([fmin]), []);
+          const fmaxTensor = new ort.Tensor('float32', new Float32Array([fmax]), []);
+          try {
+            const outputs = await session.run({
+              audio: audioTensor,
+              fmin: fminTensor,
+              fmax: fmaxTensor,
+            });
+            const pitchData = outputs.pitch?.data as Float64Array;
+            const confData = outputs.confidence?.data as Float32Array;
+            return {
+              pitchHz: Float64Array.from(pitchData),
+              confidence: Float32Array.from(confData),
+            };
+          } finally {
+            audioTensor.dispose();
+            fminTensor.dispose();
+            fmaxTensor.dispose();
+          }
+        },
+        { windowFrames: 120, clarityMin: DEFAULT_OFFLINE_CLARITY_MIN },
+      );
+
+      const processed = postProcessPitchFramesToBars(
+        rawFrames,
+        stem,
+        sr,
+        0,
+        { includeRapBars: false, clarityMin: DEFAULT_OFFLINE_CLARITY_MIN },
+        'swiftf0',
+      );
+
+      expect(processed.backendUsed).toBe('swiftf0');
+      expect(processed.bars.length).toBeGreaterThanOrEqual(3);
+      const midis = processed.bars.map((b) => b.midi);
+      // Accurately recovers A3 (57), B3 (59), and C4 (60)
+      expect(midis).toContain(57);
+      expect(midis).toContain(59);
+      expect(midis).toContain(60);
+      // Zero A5 (81) and zero G#2 (44) octave hallucinations!
+      expect(processed.bars.some((b) => b.midi === 81 || b.noteName === 'A5')).toBe(false);
+      expect(processed.bars.some((b) => b.midi === 44 || b.noteName === 'G#2')).toBe(false);
+      expect(Math.max(...midis) - Math.min(...midis)).toBeLessThanOrEqual(12);
+
+      // Leading digital silence must produce zero voiced frames
+      const leadingSilenceFrames = processed.frames.filter((f) => f.timeSec < 0.2);
+      expect(leadingSilenceFrames.every((f) => !f.voiced)).toBe(true);
+    } finally {
+      await session.release();
+    }
+  });
+});
+
 

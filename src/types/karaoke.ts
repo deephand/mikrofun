@@ -304,6 +304,9 @@ export interface LookupResult {
 // 3. Offline Melody Extraction, Live Mic Pitch Tracking & Scoring
 // ---------------------------------------------------------------------------
 
+/** Offline vocal-stem melody extraction backend ('swiftf0' neural default or 'mpm' classic waveform). */
+export type PitchBackendId = 'swiftf0' | 'mpm';
+
 /** Single offline vocal-stem pitch frame extracted from the reference vocal track. */
 export interface PitchFrame {
   /** Frame center time in seconds. */

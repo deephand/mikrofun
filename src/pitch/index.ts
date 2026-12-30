@@ -12,10 +12,14 @@ export {
   DEFAULT_MPM_MIN_RMS,
   MedianPitchSmoother,
   clarityThresholdForHz,
+  detectPitchCandidatesMpm,
   detectPitchMpm,
+  effectiveClarityMinForHz,
   hzToMidi,
   midiToHz,
   midiToNoteName,
+  type MpmCandidatesResult,
+  type MpmPitchCandidate,
   type MpmPitchResult,
 } from './mpm';
 
@@ -29,10 +33,39 @@ export {
 } from './micTracker';
 
 export {
+  DEFAULT_SWIFTF0_MODEL_PATH,
+  disposeSwiftF0Worker,
+  extractMelodyFramesSwiftF0,
+  resolveSwiftF0ModelUrl,
+  type SwiftF0ClientOptions,
+} from './swiftF0Client';
+
+export {
+  SWIFTF0_DESKTOP_WINDOW_FRAMES,
+  SWIFTF0_FRAME_PERIOD_SEC,
+  SWIFTF0_HOP_SAMPLES,
+  SWIFTF0_LEFT_CONTEXT_FRAMES,
+  SWIFTF0_LOOKAHEAD_FRAMES,
+  SWIFTF0_MOBILE_WINDOW_FRAMES,
+  SWIFTF0_MODEL_MAX_HZ,
+  SWIFTF0_MODEL_MIN_HZ,
+  SWIFTF0_SAMPLE_RATE,
+  SWIFTF0_SILENCE_PEAK,
+  resampleMonoTo16k,
+  runSwiftF0Chunked,
+  type SwiftF0ChunkedOptions,
+  type SwiftF0WindowOutput,
+  type SwiftF0WorkerRequest,
+  type SwiftF0WorkerResponse,
+} from './swiftF0.worker';
+
+export {
   DEFAULT_OFFLINE_CLARITY_MIN,
   extractMelodyFromVocalStem,
+  extractMelodyFromVocalStemAsync,
   extractMelodyWithBackend,
   filterBarsToLyricWindows,
+  postProcessPitchFramesToBars,
   quantizeFramesToBars,
   type ActiveTimeInterval,
   type MelodyExtractionOptions,

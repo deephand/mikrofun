@@ -12,7 +12,7 @@
  * and rap-detection pipeline.
  */
 
-import type { LyricLine, NoteBar, PitchFrame } from '../types/karaoke';
+import type { LyricLine, NoteBar, PitchBackendId, PitchFrame } from '../types/karaoke';
 import {
   DEFAULT_MAX_SINGING_HZ,
   DEFAULT_MIN_SINGING_HZ,
@@ -21,6 +21,7 @@ import {
   midiToNoteName,
   type MpmPitchCandidate,
 } from './mpm';
+import { extractMelodyFramesSwiftF0 } from './swiftF0Client';
 
 /** 20 ms hop between offline melody frames (50 Hz frame rate). */
 const HOP_SEC = 0.02;
@@ -93,13 +94,22 @@ export interface NeuralPitchBackend {
 /** Optional configuration flags for offline melody & rap-bar extraction. */
 export interface MelodyExtractionOptions {
   /**
+   * Offline melody extraction backend for `extractMelodyFromVocalStemAsync`:
+   * `'swiftf0'` (neural default, robust to reverb/bleed) or `'mpm'` (classic waveform).
+   */
+  readonly backend?: PitchBackendId;
+  /** Optional custom URL for `swiftf0.onnx` (defaults to same-origin `./models/swiftf0.onnx`). */
+  readonly modelUrl?: string;
+  /** Optional chunk window size in frames for SwiftF0 inference. */
+  readonly windowFrames?: number;
+  /**
    * Whether to detect and emit unpitched rhythmic speech/rap bars (`isRap: true`).
    * Defaults to `true`; pass `false` for preview Mid/Side DSP stems where centered
    * drums/instruments remain in the vocal channel.
    */
   readonly includeRapBars?: boolean;
   /**
-   * Minimum MPM clarity threshold in `[0, 1]` required for a frame to be treated as voiced.
+   * Minimum voicing clarity/confidence threshold in `[0, 1]` required for a frame to be voiced.
    * Defaults to `0.55` (`DEFAULT_OFFLINE_CLARITY_MIN`).
    */
   readonly clarityMin?: number;
@@ -115,6 +125,8 @@ export interface MelodyExtractionOptions {
 export interface MelodyExtractionResult {
   readonly frames: PitchFrame[];
   readonly bars: NoteBar[];
+  /** Backend that actually produced the frames (`'swiftf0'` or `'mpm'`, including automatic fallback). */
+  readonly backendUsed?: PitchBackendId;
 }
 
 /** Return `true` when no intervals are specified or `timeSec` lies within any padded interval. */
@@ -880,7 +892,130 @@ export function extractMelodyFromVocalStem(
   const frames = smoothOctaveContinuity(gatedFrames);
   const bars = quantizeFramesToBars(frames, zcrPerFrame, options, highBandRatioPerFrame);
 
-  return { frames, bars };
+  return { frames, bars, backendUsed: 'mpm' };
+}
+
+/**
+ * Apply our full acoustic silence gate (`-48 dBFS` absolute, `-28 dB` relative to ±1 s peak),
+ * `clarityMin` voicing gate, `activeIntervals` windowing, octave-continuity smoothing,
+ * register/outlier-safe bar quantization, and ZCR/high-band rap-bar tagging to pitch frames
+ * produced by an external neural backend (such as SwiftF0).
+ */
+export function postProcessPitchFramesToBars(
+  rawFrames: readonly PitchFrame[],
+  mono16k: Float32Array,
+  sampleRate: number = 16000,
+  startTimeSec: number = 0,
+  options?: MelodyExtractionOptions,
+  backendUsed?: PitchBackendId,
+): MelodyExtractionResult {
+  if (rawFrames.length === 0) {
+    return {
+      frames: [],
+      bars: [],
+      ...(backendUsed ? { backendUsed } : {}),
+    };
+  }
+
+  const clarityMin = options?.clarityMin ?? OFFLINE_CLARITY_MIN;
+  const activeIntervals = options?.activeIntervals;
+  const frameStepSec =
+    rawFrames.length >= 2
+      ? Math.max(0.005, (rawFrames[1]?.timeSec ?? 0.016) - (rawFrames[0]?.timeSec ?? 0))
+      : 0.016;
+
+  const rmsDb = rawFrames.map((f) => rmsToDbfs(f.rms));
+  const localPeaks = computeLocalPeakDbfs(rmsDb, Math.max(1, Math.round(1.0 / frameStepSec)));
+
+  // Compute ZCR & high-band ratio per frame from `mono16k` for identical rap-bar detection.
+  const windowSamples = Math.max(256, Math.round(WINDOW_SEC * sampleRate));
+  const halfWin = Math.floor(windowSamples / 2);
+  const sliceBuf = new Float32Array(windowSamples);
+  const zcrPerFrame: number[] = new Array<number>(rawFrames.length);
+  const highBandRatioPerFrame: number[] = new Array<number>(rawFrames.length);
+
+  for (let i = 0; i < rawFrames.length; i++) {
+    const f = rawFrames[i]!;
+    const centerSample = Math.round((f.timeSec - startTimeSec) * sampleRate);
+    const startSample = Math.max(0, centerSample - halfWin);
+    const avail = Math.max(0, Math.min(windowSamples, mono16k.length - startSample));
+    sliceBuf.fill(0);
+    if (avail > 0) {
+      sliceBuf.set(mono16k.subarray(startSample, startSample + avail), 0);
+    }
+    zcrPerFrame[i] = computeZeroCrossingRate(sliceBuf);
+    highBandRatioPerFrame[i] = computeHighBandEnergyRatio(sliceBuf);
+  }
+
+  const gatedFrames: PitchFrame[] = rawFrames.map((f, i) => {
+    const db = rmsDb[i] ?? -100;
+    const peak = localPeaks[i] ?? -100;
+    const voiced =
+      f.voiced &&
+      f.frequencyHz > 0 &&
+      f.midi > 0 &&
+      f.confidence >= clarityMin &&
+      db > SILENCE_FLOOR_DBFS &&
+      db > peak - LOCAL_PEAK_DROP_DB &&
+      isWithinActiveIntervals(f.timeSec, activeIntervals);
+
+    return voiced ? f : { ...f, voiced: false, frequencyHz: 0, midi: 0 };
+  });
+
+  const frames = smoothOctaveContinuity(gatedFrames);
+  const bars = quantizeFramesToBars(frames, zcrPerFrame, options, highBandRatioPerFrame);
+
+  return {
+    frames,
+    bars,
+    ...(backendUsed ? { backendUsed } : {}),
+  };
+}
+
+/**
+ * Async offline vocal-stem melody extractor supporting **SwiftF0** (neural default,
+ * `'swiftf0'`) and **Classic MPM** (`'mpm'`).
+ *
+ * When `backend === 'swiftf0'` (default), runs `swiftF0.worker.ts` on lean ONNX Runtime WASM
+ * and feeds the resulting 16 ms frames through the exact same silence gating, vibrato-tolerant
+ * quantization, register normalization, and rap-bar tagging pipeline. Automatically falls back
+ * cleanly to MPM (`backendUsed: 'mpm'`) without throwing if SwiftF0/Worker is unavailable.
+ */
+export async function extractMelodyFromVocalStemAsync(
+  mono16k: Float32Array,
+  sampleRate: number = 16000,
+  startTimeSec: number = 0,
+  options?: MelodyExtractionOptions,
+): Promise<MelodyExtractionResult> {
+  const requestedBackend: PitchBackendId = options?.backend ?? 'swiftf0';
+  if (mono16k.length === 0 || sampleRate <= 0) {
+    return { frames: [], bars: [], backendUsed: requestedBackend };
+  }
+
+  if (requestedBackend === 'mpm') {
+    return extractMelodyFromVocalStem(mono16k, sampleRate, startTimeSec, options);
+  }
+
+  const clarityMin = options?.clarityMin ?? OFFLINE_CLARITY_MIN;
+  try {
+    const rawFrames = await extractMelodyFramesSwiftF0(mono16k, sampleRate, {
+      startTimeSec,
+      clarityMin,
+      ...(options?.modelUrl !== undefined ? { modelUrl: options.modelUrl } : {}),
+      ...(options?.windowFrames !== undefined ? { windowFrames: options.windowFrames } : {}),
+    });
+    return postProcessPitchFramesToBars(
+      rawFrames,
+      mono16k,
+      sampleRate,
+      startTimeSec,
+      options,
+      'swiftf0',
+    );
+  } catch (err) {
+    console.warn('[MikroFun] SwiftF0 unavailable — falling back to MPM:', err);
+    return extractMelodyFromVocalStem(mono16k, sampleRate, startTimeSec, options);
+  }
 }
 
 /**
@@ -895,21 +1030,7 @@ export async function extractMelodyWithBackend(
   options?: MelodyExtractionOptions,
 ): Promise<MelodyExtractionResult> {
   const rawFrames = await backend.extractFrames(mono16k, sampleRate, startTimeSec);
-  const clarityMin = options?.clarityMin;
-  const activeIntervals = options?.activeIntervals;
-  const filteredFrames =
-    clarityMin !== undefined || activeIntervals !== undefined
-      ? rawFrames.map((f) => {
-          const keep =
-            f.voiced &&
-            (clarityMin === undefined || f.confidence >= clarityMin) &&
-            isWithinActiveIntervals(f.timeSec, activeIntervals);
-          return keep ? f : { ...f, voiced: false, frequencyHz: 0, midi: 0 };
-        })
-      : rawFrames;
-  const frames = smoothOctaveContinuity(filteredFrames);
-  const bars = quantizeFramesToBars(frames, undefined, options);
-  return { frames, bars };
+  return postProcessPitchFramesToBars(rawFrames, mono16k, sampleRate, startTimeSec, options);
 }
 
 /** Default boundary padding (seconds) preserved around lyric lines when filtering phantom instrumental bars. */
