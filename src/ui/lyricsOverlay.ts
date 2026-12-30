@@ -751,9 +751,8 @@ export class LyricsOverlayController {
     const heroHeadline = this.youtubeSupported
       ? 'Paste a YouTube link or upload an MP3 to start singing'
       : 'Upload an MP3 above to start singing';
-    const heroSubtext = this.youtubeSupported
-      ? 'Vocals are removed right in your browser with synced lyrics and a live melody guide.'
-      : 'Vocals are removed right in your browser with synced lyrics and a live melody guide. YouTube links require Chrome on Desktop.';
+    const heroSubtext =
+      'Vocals are removed right in your browser with synced lyrics and a live melody guide.';
 
     this.container.innerHTML = `
       <div data-testid="welcome-stage" class="w-full max-w-2xl text-left select-none py-4">
