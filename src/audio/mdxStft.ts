@@ -16,6 +16,8 @@ export const MDX_N_FFT = 7680;
 export const MDX_HOP_LENGTH = 1024;
 export const MDX_DIM_F = 3072;
 export const MDX_DIM_T = 256;
+/** Medium Mac Safari MDX frame window (`128` frames). */
+export const MDX_MEDIUM_DIM_T = 128;
 /** Compact mobile MDX frame window (`64` frames -> ~4x lower UNet activation RAM on phones). */
 export const MDX_SHORT_DIM_T = 64;
 export const MDX_TRIM = MDX_N_FFT / 2; // 3840
@@ -667,6 +669,7 @@ export async function runMdxSegmented(
   overlap: number = MDX_DEFAULT_OVERLAP,
   compensate: number = MDX_COMPENSATE,
   chunkSize: number = MDX_CHUNK_SIZE,
+  maxInFlight: number = 1,
 ): Promise<{ readonly left: Float32Array; readonly right: Float32Array }> {
   const mixLen = Math.min(left44k.length, right44k.length);
   if (mixLen === 0) {
@@ -704,7 +707,7 @@ export async function runMdxSegmented(
   const fullWindow = createSymmetricHann(windowSize);
 
   // Build exact start offsets so every interior sample is covered by full `windowSize`-sample windows
-  // with zero wasted ONNX passes on trailing zero padding.
+  // with zero wasted passes on trailing zero padding.
   const starts: number[] = [];
   for (let start = 0; start + windowSize < paddedTotal; start += step) {
     starts.push(start);
@@ -714,17 +717,59 @@ export async function runMdxSegmented(
     starts.push(lastStart);
   }
 
-  for (const start of starts) {
-    const segL = mixL.subarray(start, start + windowSize);
-    const segR = mixR.subarray(start, start + windowSize);
-    const out = await runSegment(segL, segR);
-
+  const accumulate = (
+    start: number,
+    out: { readonly left: Float32Array; readonly right: Float32Array }
+  ): void => {
     for (let j = 0; j < windowSize; j++) {
       const w = fullWindow[j] ?? 1;
       const dst = start + j;
       resultL[dst] = (resultL[dst] ?? 0) + (out.left[j] ?? 0) * w;
       resultR[dst] = (resultR[dst] ?? 0) + (out.right[j] ?? 0) * w;
       divider[dst] = (divider[dst] ?? 0) + w;
+    }
+  };
+
+  const concurrency = Math.max(1, Math.floor(maxInFlight));
+  if (concurrency <= 1 || starts.length <= 1) {
+    for (const start of starts) {
+      const segL = mixL.subarray(start, start + windowSize);
+      const segR = mixR.subarray(start, start + windowSize);
+      const out = await runSegment(segL, segR);
+      accumulate(start, out);
+    }
+  } else {
+    // Pipeline up to `concurrency` segments while accumulating in exact `starts` order
+    // so CPU STFT/iSTFT overlaps with GPU execution and output stays bit-identical to sequential.
+    interface PendingSegment {
+      readonly start: number;
+      readonly promise: Promise<{ readonly left: Float32Array; readonly right: Float32Array }>;
+    }
+    const inFlight: PendingSegment[] = [];
+    let nextIdx = 0;
+
+    const launchNext = (): void => {
+      while (nextIdx < starts.length && inFlight.length < concurrency) {
+        const start = starts[nextIdx++]!;
+        const segL = mixL.subarray(start, start + windowSize);
+        const segR = mixR.subarray(start, start + windowSize);
+        inFlight.push({ start, promise: runSegment(segL, segR) });
+      }
+    };
+
+    try {
+      launchNext();
+      while (inFlight.length > 0) {
+        const current = inFlight.shift()!;
+        const out = await current.promise;
+        accumulate(current.start, out);
+        launchNext();
+      }
+    } catch (err) {
+      for (const pending of inFlight) {
+        void pending.promise.catch(() => undefined);
+      }
+      throw err;
     }
   }
 

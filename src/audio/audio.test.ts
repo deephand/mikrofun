@@ -13,6 +13,7 @@ import {
   MDX_COMPENSATE,
   MDX_DIM_F,
   MDX_DIM_T,
+  MDX_MEDIUM_DIM_T,
   MDX_SAMPLE_RATE,
   MDX_SHAPE_DIM_PATTERN,
   MDX_SHORT_DIM_T,
@@ -34,12 +35,14 @@ import {
   createStereoAudioBuffer,
   createWebGpuMdxStft,
   decodeLocalAudioFile,
+  detectSeparationProfile,
   downsampleStereoTo16kMono,
   extractAudioChunkAt,
   fetchYouTubeOEmbed,
   getLocalChunkPlan,
   isAndroidDevice,
   isIosDevice,
+  isSafariDesktop,
   isSupportedLocalAudioFile,
   mapYouTubePlayerState,
   mdxStftForward,
@@ -2023,40 +2026,91 @@ describe('iPhone Crash Cure (#1) — 64-frame MDX patching, STFT/segmenter, iOS 
     expect(maxSegErr).toBeLessThan(5e-4);
   });
 
-  it('detects iOS / Android devices and routes iOS to lean WASM + 64-frame MDX with safe-mode diagnostic', async () => {
-    expect(isIosDevice('Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X)', 5)).toBe(true);
-    expect(isIosDevice('Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X)', 5)).toBe(true);
-    expect(isIosDevice('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15', 5)).toBe(true);
-    expect(isIosDevice('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0', 0)).toBe(false);
-    expect(isIosDevice('Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/131.0.0.0', 5)).toBe(false);
-    expect(isIosDevice('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0', 0)).toBe(false);
+  it('selects builtin-wgsl on iOS/Android/Mac Safari, onnxruntime on Desktop Chrome/Firefox, and respawns lean WASM on webgpu-failed', async () => {
+    const iphoneUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1';
+    const ipadUa = 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
+    const ipadDesktopUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
+    const androidUa = 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+    const macSafariUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
+    const macChromeUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    const winChromeUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    const linuxFirefoxUa = 'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0';
 
-    expect(isAndroidDevice('Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/131.0.0.0')).toBe(true);
-    expect(isAndroidDevice('Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X)')).toBe(false);
-    expect(isAndroidDevice('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0')).toBe(false);
+    expect(isIosDevice(iphoneUa, 5)).toBe(true);
+    expect(isIosDevice(ipadUa, 5)).toBe(true);
+    expect(isIosDevice(ipadDesktopUa, 5)).toBe(true);
+    expect(isIosDevice(macSafariUa, 0)).toBe(false);
+    expect(isIosDevice(macChromeUa, 0)).toBe(false);
+    expect(isIosDevice(androidUa, 5)).toBe(false);
+
+    expect(isAndroidDevice(androidUa)).toBe(true);
+    expect(isAndroidDevice(iphoneUa)).toBe(false);
+    expect(isAndroidDevice(macChromeUa)).toBe(false);
+
+    expect(isSafariDesktop(macSafariUa, 0)).toBe(true);
+    expect(isSafariDesktop(ipadDesktopUa, 5)).toBe(false);
+    expect(isSafariDesktop(macChromeUa, 0)).toBe(false);
+    expect(isSafariDesktop(iphoneUa, 5)).toBe(false);
+
+    expect(detectSeparationProfile(iphoneUa, 5)).toEqual({ gpuEngine: 'builtin-wgsl', mdxFrames: 64 });
+    expect(detectSeparationProfile(ipadUa, 5)).toEqual({ gpuEngine: 'builtin-wgsl', mdxFrames: 64 });
+    expect(detectSeparationProfile(ipadDesktopUa, 5)).toEqual({ gpuEngine: 'builtin-wgsl', mdxFrames: 64 });
+    expect(detectSeparationProfile(androidUa, 5)).toEqual({ gpuEngine: 'builtin-wgsl', mdxFrames: 64 });
+    expect(detectSeparationProfile(macSafariUa, 0)).toEqual({
+      gpuEngine: 'builtin-wgsl',
+      mdxFrames: MDX_MEDIUM_DIM_T,
+    });
+    expect(detectSeparationProfile(macChromeUa, 0)).toEqual({ gpuEngine: 'onnxruntime', mdxFrames: 256 });
+    expect(detectSeparationProfile(winChromeUa, 0)).toEqual({ gpuEngine: 'onnxruntime', mdxFrames: 256 });
+    expect(detectSeparationProfile(linuxFirefoxUa, 0)).toEqual({ gpuEngine: 'onnxruntime', mdxFrames: 256 });
+    expect(IOS_SAFE_MODE_DIAGNOSTIC).toBe('iOS safe mode (avoids mobile GPU memory crash)');
 
     const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
     const globalWithWorker = globalThis as unknown as { Worker?: unknown };
     const origWorker = globalWithWorker.Worker;
-    const seenInitRequests: { preferWebGpu: boolean; mdxFrames: number | undefined }[] = [];
+    const seenInitRequests: {
+      preferWebGpu: boolean;
+      gpuEngine: string | undefined;
+      mdxFrames: number | undefined;
+    }[] = [];
+    let simulateWebGpuUnavailable = false;
 
     try {
-      globalWithWorker.Worker = class MockMobileWorker {
+      globalWithWorker.Worker = class MockProfileWorker {
         onmessage: ((event: MessageEvent<SeparationWorkerResponse>) => void) | null = null;
         onerror: ((event: ErrorEvent) => void) | null = null;
 
         postMessage(msg: SeparationWorkerRequest): void {
           if (msg.type === 'init') {
-            seenInitRequests.push({ preferWebGpu: msg.preferWebGpu, mdxFrames: msg.mdxFrames });
+            seenInitRequests.push({
+              preferWebGpu: msg.preferWebGpu,
+              gpuEngine: msg.gpuEngine,
+              mdxFrames: msg.mdxFrames,
+            });
             setTimeout(() => {
+              if (simulateWebGpuUnavailable && msg.preferWebGpu) {
+                this.onmessage?.({
+                  data: {
+                    type: 'webgpu-failed',
+                    requestId: msg.requestId,
+                    webgpuDiagnostic: 'WebGPU API unavailable in worker',
+                  },
+                } as MessageEvent<SeparationWorkerResponse>);
+                return;
+              }
               this.onmessage?.({
                 data: {
                   type: 'init-ok',
                   requestId: msg.requestId,
                   activeModelId: msg.modelId,
                   executionProvider: msg.preferWebGpu ? 'webgpu' : 'wasm',
+                  gpuEngine: msg.preferWebGpu ? (msg.gpuEngine ?? 'onnxruntime') : 'wasm',
+                  ...(msg.preferWebGpu && msg.gpuEngine === 'builtin-wgsl'
+                    ? { gpuPrecision: 'f16' as const }
+                    : {}),
                   isPreviewDsp: false,
-                  webgpuStftActive: msg.preferWebGpu && msg.mdxFrames === MDX_DIM_T,
+                  webgpuStftActive:
+                    msg.preferWebGpu && msg.gpuEngine === 'onnxruntime' && msg.mdxFrames === MDX_DIM_T,
                   mdxFrames: msg.mdxFrames,
                 },
               } as MessageEvent<SeparationWorkerResponse>);
@@ -2073,47 +2127,72 @@ describe('iPhone Crash Cure (#1) — 64-frame MDX patching, STFT/segmenter, iOS 
         }
       };
 
-      // 1. iPhone Safari -> preferWebGpu=false (lean WASM), mdxFrames=64, iOS safe-mode diagnostic
+      const sep = new ChunkSeparator();
+
+      // 1. iPhone Safari (iOS 26+ WebGPU) -> builtin-wgsl, 64 frames, native f16!
       Object.defineProperty(globalThis, 'navigator', {
-        value: {
-          userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15',
-          maxTouchPoints: 5,
-          gpu: { requestAdapter: async () => ({ name: 'should-not-be-probed' }) },
-        },
+        value: { userAgent: iphoneUa, maxTouchPoints: 5 },
         configurable: true,
         writable: true,
       });
-
-      const sep = new ChunkSeparator();
-      const iosStatus = await sep.init({
+      const iosGpuStatus = await sep.init({
         modelId: 'mdx-voc-ft-webgpu',
         modelUrl: DEFAULT_MDX_VOC_FT_URL,
       });
-      expect(seenInitRequests[0]).toEqual({ preferWebGpu: false, mdxFrames: 64 });
-      expect(iosStatus.executionProvider).toBe('wasm');
-      expect(iosStatus.webgpuStftActive).toBe(false);
-      expect(iosStatus.mdxFrames).toBe(64);
-      expect(iosStatus.webgpuDiagnostic).toBe(IOS_SAFE_MODE_DIAGNOSTIC);
-      expect(IOS_SAFE_MODE_DIAGNOSTIC).toBe('iOS safe mode (avoids mobile GPU memory crash)');
+      expect(seenInitRequests[0]).toEqual({
+        preferWebGpu: true,
+        gpuEngine: 'builtin-wgsl',
+        mdxFrames: 64,
+      });
+      expect(iosGpuStatus.executionProvider).toBe('webgpu');
+      expect(iosGpuStatus.gpuEngine).toBe('builtin-wgsl');
+      expect(iosGpuStatus.gpuPrecision).toBe('f16');
+      expect(iosGpuStatus.mdxFrames).toBe(64);
+      expect(iosGpuStatus.webgpuStftActive).toBe(false);
 
-      // 2. Android phone -> keeps preferWebGpu=true, passes mdxFrames=64
+      // 2. iPhone Safari (iOS < 26, no WebGPU) -> cleanly respawns lean 15 MB 64-frame WASM!
+      simulateWebGpuUnavailable = true;
+      const iosFallbackStatus = await sep.init({
+        modelId: 'mdx-voc-ft-webgpu',
+        modelUrl: DEFAULT_MDX_VOC_FT_URL,
+      });
+      expect(seenInitRequests[1]).toEqual({
+        preferWebGpu: true,
+        gpuEngine: 'builtin-wgsl',
+        mdxFrames: 64,
+      });
+      expect(seenInitRequests[2]).toEqual({
+        preferWebGpu: false,
+        gpuEngine: 'onnxruntime',
+        mdxFrames: 64,
+      });
+      expect(iosFallbackStatus.executionProvider).toBe('wasm');
+      expect(iosFallbackStatus.gpuEngine).toBe('wasm');
+      expect(iosFallbackStatus.mdxFrames).toBe(64);
+      expect(iosFallbackStatus.webgpuDiagnostic).toBe('WebGPU API unavailable in worker');
+      simulateWebGpuUnavailable = false;
+
+      // 3. Mac Safari -> builtin-wgsl, 128 frames
       Object.defineProperty(globalThis, 'navigator', {
-        value: {
-          userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Chrome/131.0.0.0',
-          maxTouchPoints: 5,
-        },
+        value: { userAgent: macSafariUa, maxTouchPoints: 0 },
         configurable: true,
         writable: true,
       });
-      await sep.init({ modelId: 'mdx-voc-ft-webgpu', modelUrl: DEFAULT_MDX_VOC_FT_URL });
-      expect(seenInitRequests[1]).toEqual({ preferWebGpu: true, mdxFrames: 64 });
+      const safariStatus = await sep.init({
+        modelId: 'mdx-voc-ft-webgpu',
+        modelUrl: DEFAULT_MDX_VOC_FT_URL,
+      });
+      expect(seenInitRequests[3]).toEqual({
+        preferWebGpu: true,
+        gpuEngine: 'builtin-wgsl',
+        mdxFrames: 128,
+      });
+      expect(safariStatus.gpuEngine).toBe('builtin-wgsl');
+      expect(safariStatus.mdxFrames).toBe(128);
 
-      // 3. Desktop Chrome -> preferWebGpu=true, full mdxFrames=256 + WebGPU STFT
+      // 4. Desktop Chrome -> onnxruntime WebGPU, full 256 frames + WebGPU WGSL STFT
       Object.defineProperty(globalThis, 'navigator', {
-        value: {
-          userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0',
-          maxTouchPoints: 0,
-        },
+        value: { userAgent: macChromeUa, maxTouchPoints: 0 },
         configurable: true,
         writable: true,
       });
@@ -2121,7 +2200,12 @@ describe('iPhone Crash Cure (#1) — 64-frame MDX patching, STFT/segmenter, iOS 
         modelId: 'mdx-voc-ft-webgpu',
         modelUrl: DEFAULT_MDX_VOC_FT_URL,
       });
-      expect(seenInitRequests[2]).toEqual({ preferWebGpu: true, mdxFrames: 256 });
+      expect(seenInitRequests[4]).toEqual({
+        preferWebGpu: true,
+        gpuEngine: 'onnxruntime',
+        mdxFrames: 256,
+      });
+      expect(desktopStatus.gpuEngine).toBe('onnxruntime');
       expect(desktopStatus.webgpuStftActive).toBe(true);
       expect(desktopStatus.mdxFrames).toBe(256);
 
@@ -2138,6 +2222,44 @@ describe('iPhone Crash Cure (#1) — 64-frame MDX patching, STFT/segmenter, iOS 
         globalWithWorker.Worker = origWorker;
       }
     }
+  });
+
+  it('produces bit-identical output for runMdxSegmented with maxInFlight=2 pipelining vs maxInFlight=1', async () => {
+    const win64 = mdxWindowSamples(MDX_SHORT_DIM_T);
+    const clipLen = Math.round(4.0 * MDX_SAMPLE_RATE);
+    const left = new Float32Array(clipLen);
+    const right = new Float32Array(clipLen);
+    for (let i = 0; i < clipLen; i++) {
+      const t = i / MDX_SAMPLE_RATE;
+      left[i] = 0.5 * Math.sin(2 * Math.PI * 330 * t);
+      right[i] = -0.4 * Math.cos(2 * Math.PI * 550 * t);
+    }
+
+    let currentInFlight = 0;
+    let peakInFlight = 0;
+    let callIdx = 0;
+
+    const fakeSegment = async (segL: Float32Array, segR: Float32Array) => {
+      const myCall = callIdx++;
+      currentInFlight += 1;
+      peakInFlight = Math.max(peakInFlight, currentInFlight);
+      // Stagger completion times (even calls finish slower) to verify out-of-order completion still accumulates in exact order
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, myCall % 2 === 0 ? 12 : 2);
+      });
+      currentInFlight -= 1;
+      return { left: segL.slice(), right: segR.slice() };
+    };
+
+    const seq = await runMdxSegmented(left, right, fakeSegment, 0.25, 1.021, win64, 1);
+    expect(peakInFlight).toBe(1);
+
+    peakInFlight = 0;
+    callIdx = 0;
+    const pipelined = await runMdxSegmented(left, right, fakeSegment, 0.25, 1.021, win64, 2);
+    expect(peakInFlight).toBe(2);
+    expect(pipelined.left).toEqual(seq.left);
+    expect(pipelined.right).toEqual(seq.right);
   });
 
   it('switches navigator.audioSession.type via setMicrophoneInUse and wakes interrupted/hanging AudioContext safely', async () => {

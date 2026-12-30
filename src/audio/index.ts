@@ -34,12 +34,20 @@ export type { StitchedStereoSlice } from './overlapAdd';
 export {
   ChunkSeparator,
   IOS_SAFE_MODE_DIAGNOSTIC,
+  detectSeparationProfile,
   isAndroidDevice,
   isIosDevice,
+  isSafariDesktop,
   isWebGpuAvailable,
   separateMidSideChunk,
 } from './separator';
-export type { SeparatorInitOptions, SeparatorStatus } from './separator';
+export type {
+  SeparationGpuEngine,
+  SeparationGpuPrecision,
+  SeparationProfile,
+  SeparatorInitOptions,
+  SeparatorStatus,
+} from './separator';
 export { createOnnxSessionWithFallback } from './separation.worker';
 export type {
   OnnxSessionCreateOptions,
@@ -51,6 +59,51 @@ export type {
 export { MDX_SHAPE_DIM_PATTERN, setMdxModelFrames } from './mdxModelPatch';
 
 export {
+  ONNX_DTYPE_DOUBLE,
+  ONNX_DTYPE_FLOAT,
+  ONNX_DTYPE_FLOAT16,
+  ONNX_DTYPE_INT32,
+  ONNX_DTYPE_INT64,
+  computeBatchNormAffine,
+  float16BitsToFloat32,
+  float32ToFloat16Bits,
+  fuseBatchNormIntoConvWeights,
+  getTensorFloat32,
+  packFloat32ToFloat16Array,
+  parseOnnxModel,
+} from './onnxGraph';
+export type {
+  BatchNormAffine,
+  OnnxAttributeValue,
+  OnnxGraph,
+  OnnxNode,
+  OnnxTensor,
+  OnnxValueInfo,
+} from './onnxGraph';
+
+export { buildGpuUnetShaders } from './gpuUnetShaders';
+export type { GpuUnetPrecision, GpuUnetShaderSet } from './gpuUnetShaders';
+
+export {
+  compileMdxGpuPlan,
+  createGpuUnet,
+  createGpuUnetFromNavigator,
+  packConvWeightVec4,
+  packMatMulWeightVec4,
+} from './gpuUnet';
+export type {
+  CompiledMdxPlan,
+  CompiledOp,
+  GpuUnetAdapterLike,
+  GpuUnetBufferLike,
+  GpuUnetDeviceLike,
+  GpuUnetEngine,
+  GpuUnetInitResult,
+  NavigatorGpuForUnet,
+  TensorShape4D,
+} from './gpuUnet';
+
+export {
   DEFAULT_MDX_VOC_FT_URL,
   DEFAULT_MDX_VOC_FT_URLS,
   MDX_CHUNK_SIZE,
@@ -59,6 +112,7 @@ export {
   MDX_DIM_F,
   MDX_DIM_T,
   MDX_HOP_LENGTH,
+  MDX_MEDIUM_DIM_T,
   MDX_N_FFT,
   MDX_SAMPLE_RATE,
   MDX_SHORT_DIM_T,

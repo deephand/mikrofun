@@ -15,6 +15,11 @@ import type {
   SeparatedChunk,
   SeparationModelId,
 } from '../types/karaoke';
+import {
+  createGpuUnetFromNavigator,
+  type GpuUnetEngine,
+} from './gpuUnet';
+import type { GpuUnetPrecision } from './gpuUnetShaders';
 import { setMdxModelFrames } from './mdxModelPatch';
 import {
   DEFAULT_MDX_VOC_FT_URLS,
@@ -58,6 +63,7 @@ export type SeparationWorkerRequest =
       readonly modelId: SeparationModelId;
       readonly modelUrl?: string;
       readonly preferWebGpu: boolean;
+      readonly gpuEngine?: 'builtin-wgsl' | 'onnxruntime';
       readonly mdxFrames?: number;
     }
   | {
@@ -82,6 +88,8 @@ export type SeparationWorkerResponse =
       readonly requestId: number;
       readonly activeModelId: SeparationModelId;
       readonly executionProvider: 'webgpu' | 'wasm' | 'dsp';
+      readonly gpuEngine?: 'builtin-wgsl' | 'onnxruntime' | 'wasm' | 'dsp';
+      readonly gpuPrecision?: GpuUnetPrecision;
       readonly isPreviewDsp: boolean;
       readonly webgpuStftActive?: boolean;
       readonly mdxFrames?: number;
@@ -148,11 +156,14 @@ type OnnxModelArch = 'mdx-4d' | 'roformer-stft' | 'waveform-3d';
 const workerScope = globalThis as unknown as MinimalWorkerScope;
 
 let activeModelId: SeparationModelId = 'dsp-midside';
+let activeModelUrl: string | null = null;
 let activeOnnxArch: OnnxModelArch = 'waveform-3d';
 let activeMdxDimT: number = MDX_DIM_T;
 let ortSession: OrtSessionLike | null = null;
 let ortTensorCtor: OrtTensorCtorLike | null = null;
 let webGpuStft: WebGpuMdxStftEngine | null = null;
+let gpuUnet: GpuUnetEngine | null = null;
+let gpuUnetRebuildAttempted = false;
 
 function formatMegabytes(bytes: number): string {
   return (bytes / (1024 * 1024)).toFixed(1);
@@ -455,11 +466,17 @@ function runMidSideDsp(chunk: AudioChunk, modelId: SeparationModelId): Separated
 }
 
 async function releaseSession(): Promise<void> {
+  if (gpuUnet) {
+    gpuUnet.dispose();
+    gpuUnet = null;
+  }
   if (webGpuStft) {
     webGpuStft.dispose();
     webGpuStft = null;
   }
   activeMdxDimT = MDX_DIM_T;
+  activeModelUrl = null;
+  gpuUnetRebuildAttempted = false;
   if (!ortSession) {
     return;
   }
@@ -595,7 +612,8 @@ async function handleInit(
   modelId: SeparationModelId,
   modelUrl: string | undefined,
   preferWebGpu: boolean,
-  requestedMdxFrames: number = MDX_DIM_T
+  requestedMdxFrames: number = MDX_DIM_T,
+  requestedGpuEngine: 'builtin-wgsl' | 'onnxruntime' = 'onnxruntime'
 ): Promise<void> {
   await releaseSession();
 
@@ -613,6 +631,7 @@ async function handleInit(
       requestId,
       activeModelId,
       executionProvider: 'dsp',
+      gpuEngine: 'dsp',
       isPreviewDsp: true,
       webgpuStftActive: false,
       note: modelUrl
@@ -624,15 +643,76 @@ async function handleInit(
 
   let modelBytes: Uint8Array | null = await loadModelBytesWithCacheAndMirrors(requestId, modelUrl);
   const modelByteLength = modelBytes.byteLength;
-
-  // On mobile (iOS/Android), patch MDX ONNX time-axis dims from 256 -> 64 frames in-place
-  // AFTER Cache API storage so cached bytes stay original while UNet activation RAM drops ~4x.
   const isMdxModel = modelId === 'mdx-voc-ft-webgpu' || modelId === 'mdx-karaoke-webgpu';
+
+  // Pure-WebGPU WGSL U-Net path (iPhone/iPad Safari iOS 26+, Android WebGPU, Mac Safari):
+  // Loads ZERO ONNX Runtime JS or WASM, reads weights directly from `modelBytes`, and runs
+  // native f16/f32 WGSL compute shaders with pooled buffers & split command-buffer submits.
+  if (isMdxModel && preferWebGpu && requestedGpuEngine === 'builtin-wgsl') {
+    postInitProgress(requestId, {
+      phase: 'compiling',
+      loadedBytes: modelByteLength,
+      totalBytes: modelByteLength,
+      percent: 100,
+      executionProvider: 'webgpu',
+      message: 'Compiling WebGPU vocal-removal model…',
+    });
+
+    try {
+      const unetRes = await createGpuUnetFromNavigator(modelBytes, requestedMdxFrames);
+      if (unetRes.status !== 'ok') {
+        console.warn(
+          `[MikroFun] Built-in GPU engine unavailable (${unetRes.diagnostic}); signaling worker respawn for lean WASM.`
+        );
+        workerScope.postMessage({
+          type: 'webgpu-failed',
+          requestId,
+          webgpuDiagnostic: unetRes.diagnostic,
+        });
+        return;
+      }
+
+      gpuUnet = unetRes.engine;
+      activeModelId = modelId;
+      activeModelUrl = modelUrl;
+      activeMdxDimT = requestedMdxFrames;
+      activeOnnxArch = 'mdx-4d';
+      gpuUnetRebuildAttempted = false;
+
+      postInitProgress(requestId, {
+        phase: 'ready',
+        loadedBytes: modelByteLength,
+        totalBytes: modelByteLength,
+        percent: 100,
+        executionProvider: 'webgpu',
+        message: 'WebGPU vocal-removal model ready.',
+      });
+
+      workerScope.postMessage({
+        type: 'init-ok',
+        requestId,
+        activeModelId,
+        executionProvider: 'webgpu',
+        gpuEngine: 'builtin-wgsl',
+        gpuPrecision: unetRes.precision,
+        isPreviewDsp: false,
+        webgpuStftActive: false,
+        mdxFrames: activeMdxDimT,
+      });
+      return;
+    } finally {
+      // Release the ~67 MB model byte buffer immediately so mobile browsers reclaim RAM.
+      modelBytes = null;
+    }
+  }
+
+  // On mobile/WASM fallback, patch MDX ONNX time-axis dims from 256 -> 64/128 frames in-place
+  // AFTER Cache API storage so cached bytes stay original while UNet activation RAM drops ~4x.
   const patchedMdxDimT = isMdxModel
     ? setMdxModelFrames(modelBytes, requestedMdxFrames)
     : MDX_DIM_T;
 
-  // Probe worker WebGPU BEFORE importing ONNX Runtime so iOS safe mode, respawned WASM workers,
+  // Probe worker WebGPU BEFORE importing ONNX Runtime so respawned WASM workers
   // and non-WebGPU devices load lean 15 MB `onnxruntime-web/wasm` instead of 28 MB Asyncify WebGPU.
   let useWebGpuRuntime = preferWebGpu;
   let preProbeDiagnostic: string | undefined;
@@ -702,6 +782,7 @@ async function handleInit(
     ortSession = result.session as unknown as OrtSessionLike;
     ortTensorCtor = ort.Tensor as unknown as OrtTensorCtorLike;
     activeModelId = modelId;
+    activeModelUrl = modelUrl;
     activeMdxDimT = patchedMdxDimT;
     activeOnnxArch = detectOnnxArchitecture(ortSession, modelId, activeMdxDimT);
     chosenProvider = result.provider;
@@ -742,6 +823,7 @@ async function handleInit(
     requestId,
     activeModelId,
     executionProvider: chosenProvider,
+    gpuEngine: chosenProvider === 'webgpu' ? 'onnxruntime' : 'wasm',
     isPreviewDsp: false,
     webgpuStftActive: webGpuStft !== null,
     ...(activeOnnxArch === 'mdx-4d' ? { mdxFrames: activeMdxDimT } : {}),
@@ -949,6 +1031,118 @@ async function runOnnxChunk(chunk: AudioChunk): Promise<SeparatedChunk> {
   };
 }
 
+/**
+ * Rebuild `GpuUnet` once from the local Cache API when WebGPU reports `device.lost`
+ * (e.g. after a mobile background/foreground cycle) without retaining the 67 MB model in RAM.
+ */
+async function tryRebuildGpuUnetOnce(requestId: number): Promise<GpuUnetEngine | null> {
+  if (gpuUnetRebuildAttempted || !activeModelUrl) {
+    return null;
+  }
+  gpuUnetRebuildAttempted = true;
+  if (gpuUnet) {
+    gpuUnet.dispose();
+    gpuUnet = null;
+  }
+  let modelBytes: Uint8Array | null = null;
+  try {
+    modelBytes = await loadModelBytesWithCacheAndMirrors(requestId, activeModelUrl);
+    const rebuilt = await createGpuUnetFromNavigator(modelBytes, activeMdxDimT);
+    if (rebuilt.status === 'ok') {
+      gpuUnet = rebuilt.engine;
+      return gpuUnet;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    modelBytes = null;
+  }
+}
+
+async function runGpuUnetSeparatedChunk(requestId: number, chunk: AudioChunk): Promise<SeparatedChunk> {
+  if (!gpuUnet) {
+    return runMidSideDsp(chunk, 'dsp-midside');
+  }
+
+  const startMs = performance.now();
+  const n = Math.min(chunk.left.length, chunk.right.length);
+  const srcLeft = chunk.left.subarray(0, n);
+  const srcRight = chunk.right.subarray(0, n);
+  const stereo44k =
+    chunk.sampleRate === MDX_SAMPLE_RATE
+      ? { left: srcLeft, right: srcRight }
+      : resampleStereo(srcLeft, srcRight, chunk.sampleRate, MDX_SAMPLE_RATE);
+
+  const dimT = activeMdxDimT;
+  const windowSamples = mdxWindowSamples(dimT);
+
+  const runWithRecovery = async (specIn: Float32Array): Promise<Float32Array> => {
+    if (gpuUnet && gpuUnet.isDeviceLost()) {
+      const rebuilt = await tryRebuildGpuUnetOnce(requestId);
+      if (!rebuilt) {
+        throw new Error(`WebGPU device lost: ${gpuUnet?.getDeviceLostMessage() ?? 'unrecoverable'}`);
+      }
+    }
+    if (!gpuUnet) {
+      throw new Error('GpuUnet engine unavailable.');
+    }
+    try {
+      return await gpuUnet.run(specIn);
+    } catch (err) {
+      const rebuilt = await tryRebuildGpuUnetOnce(requestId);
+      if (!rebuilt) {
+        throw err;
+      }
+      return await rebuilt.run(specIn);
+    }
+  };
+
+  // maxInFlight = 2 overlaps CPU STFT/iSTFT for the next window with GPU execution on the current window.
+  const voc44k = await runMdxSegmented(
+    stereo44k.left,
+    stereo44k.right,
+    async (segLeft, segRight) => {
+      const specIn = mdxStftForward(segLeft, segRight, true, dimT);
+      const specOut = await runWithRecovery(specIn);
+      return mdxStftInverse(specOut, dimT);
+    },
+    MDX_DEFAULT_OVERLAP,
+    MDX_COMPENSATE,
+    windowSamples,
+    2
+  );
+
+  const resampledVoc =
+    chunk.sampleRate === MDX_SAMPLE_RATE && voc44k.left.length === n
+      ? { left: voc44k.left, right: voc44k.right }
+      : resampleStereo(voc44k.left, voc44k.right, MDX_SAMPLE_RATE, chunk.sampleRate, n);
+
+  const vocalLeft = resampledVoc.left;
+  const vocalRight = resampledVoc.right;
+  const instrumentalLeft = new Float32Array(n);
+  const instrumentalRight = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    instrumentalLeft[i] = (chunk.left[i] ?? 0) - (vocalLeft[i] ?? 0);
+    instrumentalRight[i] = (chunk.right[i] ?? 0) - (vocalRight[i] ?? 0);
+  }
+
+  const vocalMono16k = downsampleStereoTo16kMono(vocalLeft, vocalRight, chunk.sampleRate);
+  return {
+    index: chunk.index,
+    startSec: chunk.startSec,
+    durationSec: chunk.durationSec,
+    sampleRate: chunk.sampleRate,
+    instrumentalLeft,
+    instrumentalRight,
+    vocalLeft,
+    vocalRight,
+    vocalMono16k,
+    modelId: activeModelId,
+    inferenceMs: performance.now() - startMs,
+  };
+}
+
 if (typeof workerScope.postMessage === 'function') {
   workerScope.onmessage = (event: MessageEvent<SeparationWorkerRequest>) => {
     const msg = event.data;
@@ -960,12 +1154,15 @@ if (typeof workerScope.postMessage === 'function') {
             msg.modelId,
             msg.modelUrl,
             msg.preferWebGpu,
-            msg.mdxFrames
+            msg.mdxFrames,
+            msg.gpuEngine
           );
         } else if (msg.type === 'separate') {
-          const result = ortSession
-            ? await runOnnxChunk(msg.chunk)
-            : runMidSideDsp(msg.chunk, activeModelId);
+          const result = gpuUnet
+            ? await runGpuUnetSeparatedChunk(msg.requestId, msg.chunk)
+            : ortSession
+              ? await runOnnxChunk(msg.chunk)
+              : runMidSideDsp(msg.chunk, activeModelId);
           workerScope.postMessage(
             { type: 'separated', requestId: msg.requestId, result },
             [
