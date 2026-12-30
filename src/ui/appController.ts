@@ -15,6 +15,7 @@ import {
   YouTubeBackgroundPlayer,
   downsampleStereoTo16kMono,
   isIosDevice,
+  isSupportedLocalAudioFile,
   mapYouTubePlayerState,
   parseYouTubeUrl,
   type PlaybackMonitorMode,
@@ -259,7 +260,10 @@ export class KaraokeAppController {
       onApplyLyrics: (track) => this.applyManualLyrics(track),
       onSelectCandidate: (candidate) => this.applySelectedCandidate(candidate),
       onGenerateLyricsFromAudio: () => void this.startGenerateLyricsFromAudio(),
-      onPlayCachedSong: (key) => void this.captureFlow.loadFromCache(key),
+      onPlayCachedSong: (key) => {
+        this.resetStageForNewSource(true);
+        void this.captureFlow.loadFromCache(key);
+      },
       onDeleteCachedSong: async (key) => {
         await this.cache.deleteSong(key);
         await this.refreshCacheUi(true);
@@ -275,6 +279,10 @@ export class KaraokeAppController {
         }
         if (!this.tutorialPreviewingCaptureHud) {
           updateCaptureHud(this.refs, snap);
+        }
+        if (!snap.active && !this.hasLoadedTrack && this.refs.trackTitleEl.textContent === 'Loading song…') {
+          this.refs.trackTitleEl.textContent = 'Ready to Sing';
+          this.refs.trackArtistEl.textContent = 'Paste a YouTube link above or open Saved';
         }
         this.lyricsOverlay.setCaptureLoadingState(describeStageLoadingMessage(snap));
         this.refreshLiveStatusPill();
@@ -1753,18 +1761,60 @@ export class KaraokeAppController {
     this.cancelGenerateLyrics(false);
     this.offerSmartFallbackGenerate = false;
     this.smartFallbackDismissed = false;
-    if (this.playback.getIsPlaying()) {
-      this.wasPlayingLastFrame = false;
-      void this.playback.pause();
-      this.ytPlayer.pause();
-      updatePlayPauseButton(this.refs, 'idle');
-    }
+
+    // 1. Stop playback and release previous song's AudioBuffers (~180 MB RAM saved on iOS)
+    this.playback.clearTrack();
+    this.ytPlayer.pause();
+    this.wasPlayingLastFrame = false;
+    this.hasLoadedTrack = false;
+    this.hasStartedPlayback = false;
+    this.isLoadingTrack = false;
+    this.isScrubbing = false;
+    this.activeDurationSec = 0;
+    this.activeVocalEntrySec = 0;
+    this.activeSongMetadata = null;
+    this.activeTrackBuffers = null;
+    this.activeVocalMono16k = null;
+    this.activeTrackIsFastMode = false;
+    this.autoResumeMicOnPlay = false;
+
+    updatePlayPauseButton(this.refs, 'idle');
+    this.refs.scrubSlider.max = '0';
+    this.refs.scrubSlider.value = '0';
+    this.refs.currentTimeEl.textContent = '0:00';
+    this.refs.durationEl.textContent = '0:00';
+    this.refs.vocalEntryMarker.classList.add('hidden');
+    this.refs.jumpVocalsBtn.classList.add('hidden');
+
+    // 2. Clear melody bars, voice trail, pitch cue, and render an empty frame at t = 0
+    this.rawNoteBars = [];
+    this.activeNoteBars = [];
+    this.scoring.setNoteBars([]);
+    this.simSinger.setNoteBars([]);
+    this.simSinger.resetClock();
+    this.pitchCanvas.setNoteBars([], true);
+    this.pitchCanvas.render(0);
+    this.lastRenderedCueKey = '';
+    this.applyPitchCue(null);
+
+    // 3. Reset Score HUD, track header card, and ambient/YouTube backdrops
+    this.scoring.reset();
+    updateScoreHud(this.refs, this.scoring.getState());
+    this.refs.trackTitleEl.textContent = 'Loading song…';
+    this.refs.trackArtistEl.textContent = '';
+    this.refs.trackSourceBadge.textContent = '';
+    this.refs.trackSourceBadge.classList.add('hidden');
+    this.refs.trackMetaNote.textContent = '';
+    this.refs.trackMetaNote.classList.add('hidden');
+    this.setAmbientThumbnail(undefined);
+    this.refs.ytBackdropLayer.style.opacity = '0';
     if (destroyYouTube) {
       this.clearYtFallbackTimer();
       this.ytPlayer.destroy();
-      this.refs.ytBackdropLayer.style.opacity = '0';
       this.handleYouTubeStatusChange('ambient-fallback');
     }
+
+    // 4. Clear lyrics state, prompts, and refresh live status pill
     this.pendingPlainLyrics = null;
     this.activeLyricsTrack = null;
     this.activeLyricsPlain = '';
@@ -1779,11 +1829,14 @@ export class KaraokeAppController {
     this.syncLyricOffsetUi();
     this.captureFlow.setManualLyricsOverride(null);
     this.captureFlow.setPendingPlainLyrics(null);
+    this.lyricsOverlay.setHasActiveSong(false);
     this.lyricsOverlay.setTrack(null, 0);
+    this.lyricsOverlay.update(0);
     this.updateLyricsPresenceUi(false);
     this.syncAiPrecisionSettingsUi();
     setMicReadyPromptVisible(this.refs, false);
     setLyricsConfirmPromptVisible(this.refs, false);
+    this.refreshLiveStatusPill();
   }
 
   private wireControls(): void {
@@ -1797,6 +1850,10 @@ export class KaraokeAppController {
         void this.captureFlow.startFromYouTubeUrl(url, this.resolveActiveModelUrl(), this.advancedSeparation);
       },
       onUploadLocalAudioFile: (file) => {
+        if (!isSupportedLocalAudioFile(file)) {
+          void this.captureFlow.startFromLocalAudioFile(file);
+          return;
+        }
         this.setSettingsOpen(false);
         this.refs.youtubeInput.value = file.name;
         this.resetStageForNewSource(true);
