@@ -989,4 +989,268 @@ describe('RollingCaptureController regressions & local audio upload', () => {
       (globalThis as { AudioBuffer?: unknown }).AudioBuffer = origAudioBuf;
     }
   });
+
+  it('on iOS with AI Precision Sync: disposes separator strictly BEFORE CTC alignment with 12 s chunks, auto-fixes poor zero-lag synced tracks, and guards tail-trim / early-stop plain sync', async () => {
+    const sampleRate = 44100;
+    const durSec = 10.0;
+    const len = sampleRate * durSec;
+    const pcm = new Int16Array(len);
+    for (let i = 0; i < len; i++) {
+      pcm[i] = Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 6000);
+    }
+
+    const origUaDescriptor = Object.getOwnPropertyDescriptor(globalThis.navigator, 'userAgent');
+    const origAudioBuf = (globalThis as { AudioBuffer?: unknown }).AudioBuffer;
+    class FakeAudioBuffer {
+      readonly numberOfChannels: number;
+      readonly length: number;
+      readonly sampleRate: number;
+      readonly duration: number;
+      private readonly channels: Float32Array[];
+      constructor(opts: { numberOfChannels: number; length: number; sampleRate: number }) {
+        this.numberOfChannels = opts.numberOfChannels;
+        this.length = opts.length;
+        this.sampleRate = opts.sampleRate;
+        this.duration = opts.length / opts.sampleRate;
+        this.channels = Array.from({ length: opts.numberOfChannels }, () => new Float32Array(opts.length));
+      }
+      getChannelData(i: number) {
+        return this.channels[i] ?? new Float32Array(this.length);
+      }
+    }
+    (globalThis as { AudioBuffer?: unknown }).AudioBuffer = FakeAudioBuffer;
+    Object.defineProperty(globalThis.navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1',
+    });
+
+    const events: string[] = [];
+    const ctcChunkSecs: Array<number | undefined> = [];
+    const ctcAlignedTrack: LyricsTrack = {
+      source: 'user-pasted',
+      isSynced: true,
+      hasWordSync: true,
+      offsetMs: 0,
+      plainLyrics: 'Refined line one\nRefined line two',
+      lines: [
+        { start: 1.0, end: 3.5, text: 'Refined line one', words: [] },
+        { start: 4.0, end: 7.5, text: 'Refined line two', words: [] },
+      ],
+    };
+
+    const decodeSpy = vi.spyOn(audioMod, 'decodeLocalAudioFile').mockResolvedValue({
+      songId: 'local-ios-ctc-order',
+      fileName: 'Dense Rap Track.mp3',
+      sampleRate,
+      durationSec: durSec,
+      left: pcm,
+      right: pcm,
+      id3: { title: 'Dense Rap Track', artist: 'Artist' },
+    });
+    const sepInitSpy = vi.spyOn(audioMod.ChunkSeparator.prototype, 'init').mockResolvedValue({
+      initialized: true,
+      activeModelId: 'mdx-voc-ft-webgpu',
+      executionProvider: 'webgpu',
+      gpuEngine: 'builtin-wgsl',
+      gpuPrecision: 'f16',
+      isPreviewDsp: false,
+      webgpuAvailable: true,
+      webgpuStftActive: false,
+      mdxFrames: 64,
+    });
+    const sepDisposeSpy = vi.spyOn(audioMod.ChunkSeparator.prototype, 'dispose').mockImplementation(async () => {
+      events.push('separator.dispose');
+    });
+    const sepRunSpy = vi.spyOn(audioMod.ChunkSeparator.prototype, 'separate').mockImplementation(async (chunk) => ({
+      index: chunk.index,
+      startSec: chunk.startSec,
+      durationSec: chunk.durationSec,
+      sampleRate: chunk.sampleRate,
+      modelId: 'mdx-voc-ft-webgpu',
+      inferenceMs: 3,
+      instrumentalLeft: chunk.left,
+      instrumentalRight: chunk.right,
+      vocalLeft: chunk.left,
+      vocalRight: chunk.right,
+      vocalMono16k: new Float32Array(Math.round(16000 * chunk.durationSec)).fill(0.1),
+    }));
+    const ctcSpy = vi.spyOn(lyricsMod, 'alignLyricsTrackWithCtcModel').mockImplementation(async (params) => {
+      events.push('ctc.align');
+      ctcChunkSecs.push(params.chunkSec);
+      return ctcAlignedTrack;
+    });
+    const driftSpy = vi.spyOn(lyricsMod, 'detectLyricsDrift').mockReturnValue({
+      estimatedOffsetMs: 0,
+      correlationAtZero: 0.14,
+      correlationAtBest: 0.18,
+      correlationImprovement: 0.04,
+      recommendedMode: 'full_stem_ctc',
+      reason: 'Poor zero-lag correlation',
+    });
+    const shouldShiftSpy = vi.spyOn(lyricsMod, 'shouldApplyAutoDriftShift').mockReturnValue(false);
+    const trimSpy = vi.spyOn(lyricsMod, 'trimTrailingWordTailsToVocalActivity').mockImplementation((track) => track);
+    const plainSyncSpy = vi.spyOn(lyricsMod, 'autoSyncPlainLyricsToVocals');
+    const lookupLocalSpy = vi.spyOn(captureLookup, 'resolveLocalAudioMetadataAndLyrics').mockResolvedValue({
+      metadata: {
+        id: 'local-ios-ctc-order',
+        title: 'Dense Rap Track',
+        artist: 'Artist',
+        durationSec: durSec,
+      },
+      lyrics: {
+        source: 'lrclib',
+        isSynced: true,
+        hasWordSync: false,
+        offsetMs: 0,
+        plainLyrics: 'Off-sync line one\nOff-sync line two',
+        lines: [
+          { start: 0.2, end: 2.0, text: 'Off-sync line one', words: [] },
+          { start: 2.2, end: 4.5, text: 'Off-sync line two', words: [] },
+        ],
+      },
+      lyricConfidence: 'high',
+      lyricCandidates: [],
+    });
+    const pitchMod = await import('../pitch');
+    const melodySpy = vi.spyOn(pitchMod, 'extractMelodyFromVocalStem').mockReturnValue({
+      bars: [],
+      frames: [],
+    });
+
+    try {
+      const dummyFile = new File([new Uint8Array([0x49, 0x44, 0x33, 0x03])], 'Dense Rap Track.mp3', {
+        type: 'audio/mpeg',
+      });
+
+      // Case 1: AI Precision Sync ON + synced track with poor zero-lag correlation (< 0.35):
+      // separator.dispose() MUST run strictly BEFORE ctc.align, and chunkSec MUST be 12 on iOS!
+      const finalizedOn: Parameters<
+        ConstructorParameters<typeof RollingCaptureController>[2]['onFinalizeSingleTabKaraoke']
+      >[0][] = [];
+      const ctrlOn = new RollingCaptureController(
+        makeMockPlayback(),
+        makeMockCache(vi.fn(async () => null)),
+        {
+          onSnapshot: vi.fn(),
+          onMetadataAndLyrics: vi.fn(),
+          onCachedSongLoaded: vi.fn(),
+          onStartEmbeddedYouTubeForCapture: vi.fn(async () => undefined),
+          getEmbeddedYouTubeDurationSec: () => 0,
+          onFinalizeSingleTabKaraoke: (r) => finalizedOn.push(r),
+          onNoteBarsUpdated: vi.fn(),
+          onToast: vi.fn(),
+        },
+      );
+      ctrlOn.setAiPrecisionSyncEnabled(true);
+      await ctrlOn.startFromLocalAudioFile(dummyFile);
+
+      expect(events).toEqual(['separator.dispose', 'ctc.align']);
+      expect(ctcChunkSecs).toEqual([12]);
+      expect(finalizedOn[0]?.lyrics?.hasWordSync).toBe(true);
+      expect(trimSpy).toHaveBeenCalledTimes(1);
+
+      // Explicit public unloadSeparatorIfLoaded() also disposes cleanly
+      await ctrlOn.unloadSeparatorIfLoaded();
+      expect(sepDisposeSpy).toHaveBeenCalledTimes(2);
+      await ctrlOn.dispose();
+
+      // Case 2: AI Precision Sync OFF + poor zero-lag correlation (< 0.35) without shift:
+      // skips trimTrailingWordTailsToVocalActivity so misaligned word ends are not clipped!
+      events.length = 0;
+      trimSpy.mockClear();
+      ctcSpy.mockClear();
+      const ctrlOff = new RollingCaptureController(
+        makeMockPlayback(),
+        makeMockCache(vi.fn(async () => null)),
+        {
+          onSnapshot: vi.fn(),
+          onMetadataAndLyrics: vi.fn(),
+          onCachedSongLoaded: vi.fn(),
+          onStartEmbeddedYouTubeForCapture: vi.fn(async () => undefined),
+          getEmbeddedYouTubeDurationSec: () => 0,
+          onFinalizeSingleTabKaraoke: vi.fn(),
+          onNoteBarsUpdated: vi.fn(),
+          onToast: vi.fn(),
+        },
+      );
+      ctrlOff.setAiPrecisionSyncEnabled(false);
+      await ctrlOff.startFromLocalAudioFile(dummyFile);
+      expect(ctcSpy).not.toHaveBeenCalled();
+      expect(trimSpy).not.toHaveBeenCalled();
+      await ctrlOff.dispose();
+
+      // Case 3: Early-stopped partial clip with plain-only lyrics must NOT cram full song into partial audio
+      lookupLocalSpy.mockResolvedValueOnce({
+        metadata: {
+          id: 'local-ios-ctc-order',
+          title: 'Dense Rap Track',
+          artist: 'Artist',
+          durationSec: durSec,
+        },
+        lyrics: {
+          source: 'lrclib',
+          isSynced: false,
+          hasWordSync: false,
+          offsetMs: 0,
+          plainLyrics: 'Verse 1\nVerse 2\nChorus\nOutro',
+          lines: [],
+        },
+        lyricConfidence: 'high',
+        lyricCandidates: [],
+      });
+      plainSyncSpy.mockClear();
+      let earlyCtrl: RollingCaptureController | null = null;
+      sepRunSpy.mockImplementation(async (chunk) => {
+        if (chunk.index === 0) {
+          void earlyCtrl?.stopAndSaveToCache();
+        }
+        return {
+          index: chunk.index,
+          startSec: chunk.startSec,
+          durationSec: chunk.durationSec,
+          sampleRate: chunk.sampleRate,
+          modelId: 'mdx-voc-ft-webgpu',
+          inferenceMs: 3,
+          instrumentalLeft: chunk.left,
+          instrumentalRight: chunk.right,
+          vocalLeft: chunk.left,
+          vocalRight: chunk.right,
+          vocalMono16k: new Float32Array(Math.round(16000 * chunk.durationSec)).fill(0.1),
+        };
+      });
+      earlyCtrl = new RollingCaptureController(
+        makeMockPlayback(),
+        makeMockCache(vi.fn(async () => null)),
+        {
+          onSnapshot: vi.fn(),
+          onMetadataAndLyrics: vi.fn(),
+          onCachedSongLoaded: vi.fn(),
+          onStartEmbeddedYouTubeForCapture: vi.fn(async () => undefined),
+          getEmbeddedYouTubeDurationSec: () => 0,
+          onFinalizeSingleTabKaraoke: vi.fn(),
+          onNoteBarsUpdated: vi.fn(),
+          onToast: vi.fn(),
+        },
+      );
+      await earlyCtrl.startFromLocalAudioFile(dummyFile);
+      expect(plainSyncSpy).not.toHaveBeenCalled();
+      await earlyCtrl.dispose();
+    } finally {
+      decodeSpy.mockRestore();
+      sepInitSpy.mockRestore();
+      sepDisposeSpy.mockRestore();
+      sepRunSpy.mockRestore();
+      ctcSpy.mockRestore();
+      driftSpy.mockRestore();
+      shouldShiftSpy.mockRestore();
+      trimSpy.mockRestore();
+      plainSyncSpy.mockRestore();
+      lookupLocalSpy.mockRestore();
+      melodySpy.mockRestore();
+      if (origUaDescriptor) {
+        Object.defineProperty(globalThis.navigator, 'userAgent', origUaDescriptor);
+      }
+      (globalThis as { AudioBuffer?: unknown }).AudioBuffer = origAudioBuf;
+    }
+  });
 });

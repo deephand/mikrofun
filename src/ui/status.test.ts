@@ -18,6 +18,7 @@ import type {
 } from '../types/karaoke';
 import {
   IOS_HIGH_MEMORY_GUARDRAIL_MESSAGE,
+  getAiPrecisionSyncChunkSec,
   getHighMemoryModeBlockReason,
   isMobileDevice,
   repairOvershiftedLyricsTrack,
@@ -833,7 +834,7 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     expect(isMobileDevice('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0', 0)).toBe(false);
   });
 
-  it('blocks high-memory RoFormer / AI Precision Sync on iOS with friendly guardrail toast while allowing desktop', () => {
+  it('guards desktop-only RoFormer on iOS while configuring 12 s mobile / 28 s desktop chunks for iOS-unlocked AI Precision Sync', () => {
     expect(
       getHighMemoryModeBlockReason('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)', 5),
     ).toBe(IOS_HIGH_MEMORY_GUARDRAIL_MESSAGE);
@@ -850,6 +851,13 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     expect(
       getHighMemoryModeBlockReason('Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/131.0.0.0', 5),
     ).toBeNull();
+
+    // AI Precision Sync is unlocked on iOS/mobile using compact 12 s chunks (28 s on desktop)
+    expect(getAiPrecisionSyncChunkSec('Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X)', 5)).toBe(12);
+    expect(getAiPrecisionSyncChunkSec('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15', 5)).toBe(12);
+    expect(getAiPrecisionSyncChunkSec('Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/131.0.0.0', 5)).toBe(12);
+    expect(getAiPrecisionSyncChunkSec('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0', 0)).toBe(28);
+    expect(getAiPrecisionSyncChunkSec('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0', 0)).toBe(28);
   });
 
   it('formats microphone errors with clean jargon-free iOS Safari guidance', () => {

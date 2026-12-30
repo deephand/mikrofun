@@ -28,13 +28,16 @@ import {
   checkLyricsDurationMatch,
   containsJapaneseScript,
   containsKanji,
+  detectLyricsDrift,
   enrichLyricsTrackWithJapaneseRomaji,
+  findFirstVocalOnsetSec,
   generateLyricsFromVocals,
   isCtcModelCached,
   isWhisperModelCached,
   lookupLyrics,
   rerankCandidatesForVideoDuration,
   serializeTrackToLrc,
+  shouldApplyAutoDriftShift,
   trimTrailingWordTailsToVocalActivity,
   type CtcAlignProgress,
   type LyricGenerationProgress,
@@ -141,7 +144,7 @@ export class KaraokeAppController {
   private showScore = true;
   private videoBackgroundVisible = true;
   private advancedSeparation = false;
-  private aiPrecisionSyncEnabled = isIosDevice() ? false : loadSavedAiPrecisionSync();
+  private aiPrecisionSyncEnabled = loadSavedAiPrecisionSync();
   private aiSyncModelCached = false;
   private melodyClarityMin = loadSavedMelodyClarity();
   private settingsOpen = false;
@@ -192,6 +195,7 @@ export class KaraokeAppController {
   private aiSyncAbort: AbortController | null = null;
   private aiSyncStatusText: string | null = null;
   private aiSyncSeq = 0;
+  private releaseAiSyncWakeLock: (() => void) | null = null;
   private whisperModelCached = false;
   private lyricGenAbort: AbortController | null = null;
   private lyricGenStatusText: string | null = null;
@@ -748,7 +752,28 @@ export class KaraokeAppController {
     } else {
       const vocal = this.getActiveVocalMono16k();
       if (chosenTrack.isSynced && chosenTrack.lines.length > 0 && vocal && vocal.samples.length > 0) {
-        chosenTrack = trimTrailingWordTailsToVocalActivity(chosenTrack, vocal.samples);
+        let shouldTrimTails = true;
+        if (!this.activeTrackIsFastMode) {
+          const durationSec =
+            this.activeDurationSec > 0 ? this.activeDurationSec : vocal.samples.length / vocal.sampleRate;
+          const drift = detectLyricsDrift(vocal.samples, chosenTrack.lines);
+          const firstVocalOnsetSec = findFirstVocalOnsetSec(vocal.samples);
+          if (
+            shouldApplyAutoDriftShift({
+              drift,
+              lines: chosenTrack.lines,
+              audioDurationSec: durationSec,
+              firstVocalOnsetSec,
+            })
+          ) {
+            chosenTrack = applyOffsetToTrack(chosenTrack, Math.round(drift.estimatedOffsetMs));
+          } else if (drift.correlationAtZero < 0.35) {
+            shouldTrimTails = false;
+          }
+        }
+        if (shouldTrimTails) {
+          chosenTrack = trimTrailingWordTailsToVocalActivity(chosenTrack, vocal.samples);
+        }
       }
       this.pendingPlainLyrics = null;
       this.captureFlow.setPendingPlainLyrics(null);
@@ -973,11 +998,6 @@ export class KaraokeAppController {
 
   /** Run opt-in word-by-word AI lyric alignment against the active song's separated vocals. */
   private async startAiPrecisionSync(rawText: string): Promise<void> {
-    const iosBlockReason = getHighMemoryModeBlockReason();
-    if (iosBlockReason) {
-      showStageToast(this.refs.toastContainer, iosBlockReason, 'warning');
-      return;
-    }
     const trimmed = rawText.trim();
     if (!trimmed) return;
 
@@ -1002,13 +1022,30 @@ export class KaraokeAppController {
 
     const durationSec =
       this.activeDurationSec > 0 ? this.activeDurationSec : vocal.samples.length / vocal.sampleRate;
+    const mobileDevice = isMobileDevice();
+    let localWakeRelease: (() => void) | null = null;
 
     try {
+      const wake = await acquireScreenWakeLock();
+      if (seq !== this.aiSyncSeq || abort.signal.aborted) {
+        wake();
+        return;
+      }
+      localWakeRelease = wake;
+      this.releaseAiSyncWakeLock = wake;
+
+      // Reclaim vocal separator memory on mobile/iOS before spawning the 303 MB aligner worker.
+      if (mobileDevice) {
+        await this.captureFlow.unloadSeparatorIfLoaded();
+        if (seq !== this.aiSyncSeq || abort.signal.aborted) return;
+      }
+
       const aligned = await alignLyricsTrackWithCtcModel({
         plainOrRawText: trimmed,
         vocalMono16k: vocal.samples,
         sampleRate: vocal.sampleRate,
         durationSec,
+        chunkSec: mobileDevice ? 12.0 : 28.0,
         signal: abort.signal,
         onProgress: (p) => {
           if (seq !== this.aiSyncSeq || abort.signal.aborted) return;
@@ -1078,12 +1115,25 @@ export class KaraokeAppController {
             : 'Could not sync lyrics right now. Your existing lyrics are untouched.';
         showStageToast(this.refs.toastContainer, msg, 'error');
       }
+    } finally {
+      if (localWakeRelease) {
+        if (this.releaseAiSyncWakeLock === localWakeRelease) {
+          this.releaseAiSyncWakeLock = null;
+        }
+        localWakeRelease();
+        localWakeRelease = null;
+      }
     }
   }
 
   private cancelAiPrecisionSync(showToast: boolean): void {
     const hadActive = this.aiSyncAbort !== null || this.aiSyncStatusText !== null;
     this.aiSyncSeq += 1;
+    if (this.releaseAiSyncWakeLock) {
+      const release = this.releaseAiSyncWakeLock;
+      this.releaseAiSyncWakeLock = null;
+      release();
+    }
     if (this.aiSyncAbort) {
       this.aiSyncAbort.abort();
       this.aiSyncAbort = null;
@@ -1154,6 +1204,7 @@ export class KaraokeAppController {
     updateCaptureHud(this.refs, buildLyricGenHudSnapshot(initialProgress, durationSec));
     this.refreshLiveStatusPill();
 
+    const mobileDevice = isMobileDevice();
     let localWakeRelease: (() => void) | null = null;
     try {
       const wake = await acquireScreenWakeLock();
@@ -1163,6 +1214,11 @@ export class KaraokeAppController {
       }
       localWakeRelease = wake;
       this.releaseLyricGenWakeLock = wake;
+
+      if (mobileDevice) {
+        await this.captureFlow.unloadSeparatorIfLoaded();
+        if (seq !== this.lyricGenSeq || abort.signal.aborted) return;
+      }
 
       const generated = await generateLyricsFromVocals({
         vocalMono16k: vocal.samples,
@@ -1207,6 +1263,7 @@ export class KaraokeAppController {
             vocalMono16k: vocal.samples,
             sampleRate: vocal.sampleRate,
             durationSec,
+            chunkSec: mobileDevice ? 12.0 : 28.0,
             signal: abort.signal,
             onProgress: (p) => {
               if (seq !== this.lyricGenSeq || abort.signal.aborted) return;
@@ -1833,13 +1890,6 @@ export class KaraokeAppController {
         }
       },
       onToggleAiPrecisionSync: () => {
-        if (!this.aiPrecisionSyncEnabled) {
-          const blockReason = getHighMemoryModeBlockReason();
-          if (blockReason) {
-            showStageToast(this.refs.toastContainer, blockReason, 'warning');
-            return;
-          }
-        }
         this.aiPrecisionSyncEnabled = !this.aiPrecisionSyncEnabled;
         saveAiPrecisionSync(this.aiPrecisionSyncEnabled);
         this.captureFlow.setAiPrecisionSyncEnabled(this.aiPrecisionSyncEnabled);
@@ -1854,11 +1904,6 @@ export class KaraokeAppController {
         }
       },
       onResyncCurrentSongNow: () => {
-        const blockReason = getHighMemoryModeBlockReason();
-        if (blockReason) {
-          showStageToast(this.refs.toastContainer, blockReason, 'warning');
-          return;
-        }
         const rawText = this.getActiveLyricsTextForAiSync();
         if (!rawText) return;
         this.setSettingsOpen(false);
@@ -2262,10 +2307,18 @@ export function isMobileDevice(
   return maxTouchPoints > 1 && /Macintosh/i.test(userAgent);
 }
 
-/** Return the friendly guardrail toast when iOS blocks desktop-only high-memory AI modes (`null` on desktop). */
+/** Return the friendly guardrail toast when iOS blocks desktop-only RoFormer separation (`null` on desktop). */
 export function getHighMemoryModeBlockReason(
   userAgent?: string,
   maxTouchPoints?: number,
 ): string | null {
   return isIosDevice(userAgent, maxTouchPoints) ? IOS_HIGH_MEMORY_GUARDRAIL_MESSAGE : null;
+}
+
+/** Return the memory-safe AI Precision Sync chunk length (`12 s` on mobile/iOS, `28 s` on desktop). */
+export function getAiPrecisionSyncChunkSec(
+  userAgent?: string,
+  maxTouchPoints?: number,
+): number {
+  return isMobileDevice(userAgent, maxTouchPoints) ? 12.0 : 28.0;
 }
