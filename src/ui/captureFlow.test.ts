@@ -852,11 +852,13 @@ describe('RollingCaptureController regressions & local audio upload', () => {
     const sepInitSpy = vi.spyOn(audioMod.ChunkSeparator.prototype, 'init').mockResolvedValue({
       initialized: true,
       activeModelId: 'mdx-voc-ft-webgpu',
-      executionProvider: 'wasm',
+      executionProvider: 'webgpu',
+      gpuEngine: 'builtin-wgsl',
+      gpuPrecision: 'f16',
       isPreviewDsp: false,
-      webgpuAvailable: false,
+      webgpuAvailable: true,
       webgpuStftActive: false,
-      webgpuDiagnostic: audioMod.IOS_SAFE_MODE_DIAGNOSTIC,
+      mdxFrames: 64,
     });
     const sepDisposeSpy = vi.spyOn(audioMod.ChunkSeparator.prototype, 'dispose').mockResolvedValue(undefined);
     const seenChunkDurations: number[] = [];
@@ -913,11 +915,15 @@ describe('RollingCaptureController regressions & local audio upload', () => {
       const finalized: Parameters<
         ConstructorParameters<typeof RollingCaptureController>[2]['onFinalizeSingleTabKaraoke']
       >[0][] = [];
+      const bgStatuses: Array<
+        Parameters<NonNullable<ConstructorParameters<typeof RollingCaptureController>[2]['onBackgroundModelStatus']>>[0]
+      > = [];
       const controller = new RollingCaptureController(
         makeMockPlayback(),
         makeMockCache(vi.fn(async () => null)),
         {
           onSnapshot: vi.fn(),
+          onBackgroundModelStatus: (s) => bgStatuses.push(s),
           onMetadataAndLyrics: vi.fn(),
           onCachedSongLoaded: vi.fn(),
           onStartEmbeddedYouTubeForCapture: vi.fn(async () => undefined),
@@ -936,9 +942,16 @@ describe('RollingCaptureController regressions & local audio upload', () => {
       expect(releaseMock).toHaveBeenCalledTimes(1);
       expect(activeWakeLocks).toBe(0);
 
-      // iOS safe mode: preferWebGpu omitted so ChunkSeparator.init routes straight to lean WASM
+      // Delegates platform engine selection to ChunkSeparator.init() / detectSeparationProfile()
+      // (never forces preferWebGpu: false on iOS so builtin-wgsl GPU runs first with WASM fallback)
       expect(sepInitSpy).toHaveBeenCalledTimes(1);
       expect(sepInitSpy.mock.calls[0]?.[0]?.preferWebGpu).toBeUndefined();
+
+      // Threads builtin-wgsl gpuEngine + gpuPrecision into BackgroundModelStatus for Settings -> Advanced
+      const readyStatus = bgStatuses.find((s) => s.ready);
+      expect(readyStatus?.provider).toBe('webgpu');
+      expect(readyStatus?.gpuEngine).toBe('builtin-wgsl');
+      expect(readyStatus?.gpuPrecision).toBe('f16');
 
       // Compact 64-frame mobile chunk plan (~4.5 s chunks, strictly < 4.7 s)
       expect(seenChunkDurations.length).toBeGreaterThanOrEqual(2);

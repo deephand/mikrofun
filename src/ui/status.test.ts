@@ -744,6 +744,23 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
         progress: null,
         ready: true,
         provider: 'webgpu',
+        gpuEngine: 'builtin-wgsl',
+        gpuPrecision: 'f16',
+        isPreviewDsp: false,
+        webgpuStftActive: false,
+        webgpuDiagnostic: 'ignored when builtin-wgsl webgpu is active',
+      }),
+    ).toEqual({
+      label: 'GPU Acceleration: Active (Custom GPU Engine)',
+      tone: 'emerald',
+      note: null,
+    });
+    expect(
+      formatHardwareAccelerationStatus({
+        progress: null,
+        ready: true,
+        provider: 'webgpu',
+        gpuEngine: 'onnxruntime',
         isPreviewDsp: false,
         webgpuStftActive: true,
         webgpuDiagnostic: 'ignored when webgpu is active',

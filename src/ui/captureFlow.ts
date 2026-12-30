@@ -22,13 +22,12 @@ import {
   DEFAULT_MDX_VOC_FT_URL,
   DEFAULT_ROFORMER_URL,
   KaraokePlaybackEngine,
-  MDX_DIM_T,
-  MDX_SHORT_DIM_T,
   OverlapAddStitcher,
   RollingTabCapture,
   SongOpfsCache,
   createStereoAudioBuffer,
   decodeLocalAudioFile,
+  detectSeparationProfile,
   downsampleStereoTo16kMono,
   extractAudioChunkAt,
   getLocalChunkPlan,
@@ -657,10 +656,11 @@ export class RollingCaptureController {
         return;
       }
 
-      // 3. Plan lazy MDX-native chunks (64-frame mobile chunks keep peak RAM ultra-low on iPhone).
+      // 3. Plan lazy MDX-native chunks matching the active platform profile
+      // (64-frame compact chunks on phones, 128 on Mac Safari, 256 on Desktop Chrome).
       // Keep OverlapAddStitcher initial capacity compact on mobile (<= 20 s) so it grows only as needed.
       const mobileDevice = isIosDevice() || isAndroidDevice();
-      const mdxFrames = mobileDevice ? MDX_SHORT_DIM_T : MDX_DIM_T;
+      const mdxFrames = this.separator.getStatus().mdxFrames ?? detectSeparationProfile().mdxFrames;
       const plan = getLocalChunkPlan(
         decoded.left.length,
         decoded.sampleRate,
@@ -1296,6 +1296,8 @@ export class RollingCaptureController {
         progress: null,
         ready: true,
         provider: current.executionProvider,
+        ...(current.gpuEngine ? { gpuEngine: current.gpuEngine } : {}),
+        ...(current.gpuPrecision ? { gpuPrecision: current.gpuPrecision } : {}),
         isPreviewDsp: current.isPreviewDsp,
         modelId: current.activeModelId,
         webgpuStftActive: current.webgpuStftActive,
@@ -1314,8 +1316,7 @@ export class RollingCaptureController {
       return this.inFlightModelPromise;
     }
 
-    const iosDevice = isIosDevice();
-    const webgpu = iosDevice ? false : await isWebGpuAvailable();
+    const webgpu = await isWebGpuAvailable();
     this.activeModelId = requestedModelId;
     this.isPreviewDsp = false;
     this.modelReady = false;
@@ -1344,11 +1345,12 @@ export class RollingCaptureController {
       });
     }
 
+    // Omit `preferWebGpu` so `ChunkSeparator.init()` uses `detectSeparationProfile()` across
+    // iPhone/iPad/Android/Mac Safari (`builtin-wgsl` GPU -> lean 15 MB WASM fallback) and Desktop Chrome.
     const promise = this.separator
       .init({
         modelId: requestedModelId,
         modelUrl,
-        ...(iosDevice ? {} : { preferWebGpu: webgpu }),
         onProgress: (progress) => {
           this.lastModelProgress = progress;
           this.callbacks.onBackgroundModelStatus?.({
@@ -1376,6 +1378,8 @@ export class RollingCaptureController {
           progress: null,
           ready: true,
           provider: sepStatus.executionProvider,
+          ...(sepStatus.gpuEngine ? { gpuEngine: sepStatus.gpuEngine } : {}),
+          ...(sepStatus.gpuPrecision ? { gpuPrecision: sepStatus.gpuPrecision } : {}),
           isPreviewDsp: sepStatus.isPreviewDsp,
           modelId: sepStatus.activeModelId,
           webgpuStftActive: sepStatus.webgpuStftActive,
@@ -1407,6 +1411,7 @@ export class RollingCaptureController {
           progress: null,
           ready: true,
           provider: 'dsp',
+          gpuEngine: 'dsp',
           isPreviewDsp: true,
           modelId: 'dsp-midside',
           webgpuStftActive: false,

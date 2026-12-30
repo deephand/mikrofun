@@ -9,6 +9,7 @@
  * `appController.ts`) and Vitest unit tests share one canonical source of truth.
  */
 
+import type { SeparationGpuEngine, SeparationGpuPrecision } from '../audio';
 import type {
   CaptureStatus,
   FrameScoreResult,
@@ -115,6 +116,8 @@ export interface BackgroundModelStatus {
   readonly progress: ModelLoadProgress | null;
   readonly ready: boolean;
   readonly provider: 'webgpu' | 'wasm' | 'dsp';
+  readonly gpuEngine?: SeparationGpuEngine;
+  readonly gpuPrecision?: SeparationGpuPrecision;
   readonly isPreviewDsp: boolean;
   readonly modelId?: SeparationModelId;
   readonly webgpuStftActive?: boolean;
@@ -893,10 +896,14 @@ export function formatHardwareAccelerationStatus(
     return { label: 'Processing: Checking…', tone: 'zinc', note: null };
   }
   if (status.provider === 'webgpu') {
+    const label =
+      status.gpuEngine === 'builtin-wgsl'
+        ? 'GPU Acceleration: Active (Custom GPU Engine)'
+        : status.webgpuStftActive
+          ? 'GPU Acceleration: Active (Fast Audio Engine)'
+          : 'GPU Acceleration: Active';
     return {
-      label: status.webgpuStftActive
-        ? 'GPU Acceleration: Active (Fast Audio Engine)'
-        : 'GPU Acceleration: Active',
+      label,
       tone: 'emerald',
       note: null,
     };
