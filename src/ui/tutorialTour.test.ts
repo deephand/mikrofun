@@ -25,7 +25,7 @@ describe('MikroFun 6-Card Spotlight Walkthrough Tutorial (tutorialTour.ts)', () 
       '[data-testid="mic-toggle-btn"]',
     ]);
     expect(TUTORIAL_STEPS.map((s) => s.badge)).toEqual([
-      'Drop a Link',
+      'Pick a Song',
       'Synced Lyrics',
       'Saved Songs',
       'Take Your Time',
@@ -39,22 +39,37 @@ describe('MikroFun 6-Card Spotlight Walkthrough Tutorial (tutorialTour.ts)', () 
     for (const banned of ['bohemian', 'sweet caroline', 'dancing queen', 'queen', 'shooting star']) {
       expect(combinedLower).not.toContain(banned);
     }
+    expect(combinedLower).not.toContain('no uploads');
+    expect(combinedLower).not.toContain('on your computer');
+    expect(TUTORIAL_STEPS[0]?.body).toContain('Upload MP3');
+    expect(TUTORIAL_STEPS[1]?.body).toContain('generate lyrics');
+    expect(TUTORIAL_STEPS[2]?.body).toContain('on your device');
+    expect(TUTORIAL_STEPS[3]?.body).toContain('laptop fans might go brrr');
 
     const combinedRaw = TUTORIAL_STEPS.map((s) => `${s.badge} ${s.title} ${s.body}`).join(' ');
     expect(combinedRaw).not.toMatch(/\b(OPFS|ONNX|WASM|VAD|LRCLIB)\b/i);
   });
 
-  it('adapts Step 1 to spotlight upload-mp3-btn when YouTube entry is unsupported', () => {
+  it('adapts Step 1 and Step 4 cleanly when YouTube entry is unsupported', () => {
     expect(getTutorialSteps(true)).toBe(TUTORIAL_STEPS);
 
     const mp3Steps = getTutorialSteps(false);
     expect(mp3Steps).toHaveLength(6);
     expect(mp3Steps[0]?.targetSelector).toBe('[data-testid="upload-mp3-btn"]');
+    expect(mp3Steps[0]?.badge).toBe('Upload a Song');
     expect(mp3Steps[0]?.body).toBe(
-      'Upload any MP3 or audio file here to start your set — vocals are removed right in your browser with no accounts.',
+      'Tap Upload MP3 to pick any audio file and kick off your set — vocals are removed right in your browser, no accounts needed.',
     );
-    expect(mp3Steps.slice(1)).toEqual(TUTORIAL_STEPS.slice(1));
+    expect(mp3Steps[2]?.body).toContain('on your device');
+    expect(mp3Steps[3]?.body).toBe(
+      'Vocal removal runs right in your browser, so preparing a track takes a moment while your device does the heavy lifting. Grab a drink, take your time, and watch your song come together right here.',
+    );
+    expect(mp3Steps[3]?.body).not.toContain('laptop fans');
     expect(mp3Steps[0]?.body).not.toMatch(/\b(OPFS|ONNX|WASM|VAD|LRCLIB|YouTube)\b/i);
+    expect(mp3Steps[1]).toEqual(TUTORIAL_STEPS[1]);
+    expect(mp3Steps[2]).toEqual(TUTORIAL_STEPS[2]);
+    expect(mp3Steps[4]).toEqual(TUTORIAL_STEPS[4]);
+    expect(mp3Steps[5]).toEqual(TUTORIAL_STEPS[5]);
   });
 
   it('positions top targets below with clamped caret and flips bottom targets (melody-panel & mic-toggle-btn) above', () => {

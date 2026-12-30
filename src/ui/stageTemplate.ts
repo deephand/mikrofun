@@ -425,7 +425,7 @@ function buildStageMarkup(): string {
               Ready to Sing
             </h1>
             <div class="flex flex-wrap items-center gap-2 mt-0.5">
-              <p data-testid="track-artist" class="text-xs text-zinc-300 truncate">Paste a YouTube link above or open Saved</p>
+              <p data-testid="track-artist" class="text-xs text-zinc-300 truncate">Paste a YouTube link, upload an MP3, or open Saved</p>
               <button
                 type="button"
                 data-testid="jump-vocals-btn"

@@ -297,7 +297,7 @@ export class KaraokeAppController {
         if (!snap.active && !this.hasLoadedTrack && this.refs.trackTitleEl.textContent === 'Loading song…') {
           this.refs.trackTitleEl.textContent = 'Ready to Sing';
           this.refs.trackArtistEl.textContent = this.youtubeEntrySupported
-            ? 'Paste a YouTube link above or open Saved'
+            ? 'Paste a YouTube link, upload an MP3, or open Saved'
             : 'Upload an MP3 above or open Saved';
         }
         this.lyricsOverlay.setCaptureLoadingState(describeStageLoadingMessage(snap));

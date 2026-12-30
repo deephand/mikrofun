@@ -46,23 +46,23 @@ export const TUTORIAL_STEPS: readonly TutorialStep[] = [
   {
     id: 'drop-a-link',
     targetSelector: '[data-testid="youtube-form"]',
-    badge: 'Drop a Link',
+    badge: 'Pick a Song',
     title: "Tonight's gonna be a good night",
-    body: 'Paste any YouTube music video link here and hit Start to kick off your set. When Chrome asks, pick "This Tab" so MikroFun can listen cleanly inside the window — no uploads, no accounts.',
+    body: 'Paste a YouTube link and hit Start, or click Upload MP3 (or drag & drop a file) to kick off your set. For YouTube, pick "This Tab" when Chrome asks — everything runs right in your browser, no accounts.',
   },
   {
     id: 'synced-lyrics',
     targetSelector: '[data-testid="open-lyrics-modal"]',
     badge: 'Synced Lyrics',
     title: 'Every single day, every word you say',
-    body: 'Synced lyrics scroll across the stage automatically, so you never have to mumble through verse two. If a song is missing lyrics or grabs the wrong match, click Lyrics anytime to choose another version or paste your own.',
+    body: 'Synced lyrics scroll across the stage automatically, so you never have to mumble through verse two. Click Lyrics anytime to pick another match, paste your own, or generate lyrics right from the vocals.',
   },
   {
     id: 'saved-songs',
     targetSelector: '[data-testid="open-cache-modal"]',
     badge: 'Saved Songs',
     title: 'You can check out any time you like, but you can never leave',
-    body: 'Every song you prepare stays saved right on your computer, ready for an instant encore. If you already have songs here, click Saved to jump straight into singing with zero waiting.',
+    body: 'Every song you prepare stays saved right on your device, ready for an instant encore. If you already have songs here, click Saved to jump straight into singing with zero waiting.',
   },
   {
     id: 'take-your-time',
@@ -92,17 +92,23 @@ export function getTutorialSteps(youtubeSupported = true): readonly TutorialStep
   if (youtubeSupported) {
     return TUTORIAL_STEPS;
   }
-  const [first, ...rest] = TUTORIAL_STEPS;
-  if (!first) return TUTORIAL_STEPS;
-  return [
-    {
-      ...first,
-      targetSelector: '[data-testid="upload-mp3-btn"]',
-      badge: 'Upload a Song',
-      body: 'Upload any MP3 or audio file here to start your set — vocals are removed right in your browser with no accounts.',
-    },
-    ...rest,
-  ];
+  return TUTORIAL_STEPS.map((step) => {
+    if (step.id === 'drop-a-link') {
+      return {
+        ...step,
+        targetSelector: '[data-testid="upload-mp3-btn"]',
+        badge: 'Upload a Song',
+        body: 'Tap Upload MP3 to pick any audio file and kick off your set — vocals are removed right in your browser, no accounts needed.',
+      };
+    }
+    if (step.id === 'take-your-time') {
+      return {
+        ...step,
+        body: 'Vocal removal runs right in your browser, so preparing a track takes a moment while your device does the heavy lifting. Grab a drink, take your time, and watch your song come together right here.',
+      };
+    }
+    return step;
+  });
 }
 
 /** Pure layout solver positioning the spotlight cutout, floating card, and caret safely inside the viewport. */

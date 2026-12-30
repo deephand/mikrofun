@@ -749,7 +749,7 @@ export class LyricsOverlayController {
         : '';
 
     const heroHeadline = this.youtubeSupported
-      ? 'Paste any YouTube link above to start singing'
+      ? 'Paste a YouTube link or upload an MP3 to start singing'
       : 'Upload an MP3 above to start singing';
     const heroSubtext = this.youtubeSupported
       ? 'Vocals are removed right in your browser with synced lyrics and a live melody guide.'
