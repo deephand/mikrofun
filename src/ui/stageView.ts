@@ -75,6 +75,7 @@ export interface StageDomRefs {
   readonly captureStepEls: readonly HTMLElement[];
   readonly captureStep2Btn: HTMLButtonElement;
   readonly captureStep2Label: HTMLElement;
+  readonly captureStep3Sep: HTMLElement;
   readonly captureStepGenSep1: HTMLElement;
   readonly captureStepGenDownload: HTMLElement;
   readonly captureStepGenSep2: HTMLElement;
@@ -202,14 +203,15 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     captureMessageEl: requireElement<HTMLElement>(root, '[data-testid="capture-message"]'),
     captureStepEls: [
       requireElement<HTMLElement>(root, '[data-testid="capture-step-1"]'),
-      captureStep2Btn,
       requireElement<HTMLElement>(root, '[data-testid="capture-step-3"]'),
       requireElement<HTMLElement>(root, '[data-testid="capture-step-4"]'),
+      captureStep2Btn,
       requireElement<HTMLElement>(root, '[data-testid="capture-step-5"]'),
       requireElement<HTMLElement>(root, '[data-testid="capture-step-6"]'),
     ],
     captureStep2Btn,
     captureStep2Label: requireElement<HTMLElement>(root, '[data-testid="capture-step-2-label"]'),
+    captureStep3Sep: requireElement<HTMLElement>(root, '[data-testid="capture-step-3-sep"]'),
     captureStepGenSep1: requireElement<HTMLElement>(root, '[data-testid="capture-step-gen-sep-1"]'),
     captureStepGenDownload: requireElement<HTMLElement>(root, '[data-testid="capture-step-gen-download"]'),
     captureStepGenSep2: requireElement<HTMLElement>(root, '[data-testid="capture-step-gen-sep-2"]'),
@@ -449,14 +451,30 @@ export function updateCaptureHud(refs: StageDomRefs, snap: CaptureFlowSnapshot):
     if (!stepVm || !stepEl) continue;
 
     stepEl.dataset['stepState'] = stepVm.state;
-    const labelText = stepVm.state === 'done' ? `✓ ${stepVm.label}` : stepVm.label;
+    const isHidden = stepVm.hidden === true;
+    if (stepVm.step === 3) {
+      refs.captureStep3Sep.classList.toggle('hidden', isHidden);
+    }
+    if (isHidden) {
+      stepEl.classList.add('hidden');
+      continue;
+    }
+
+    const labelText =
+      stepVm.state === 'done'
+        ? `✓ ${stepVm.label}`
+        : stepVm.state === 'failed'
+          ? `✕ ${stepVm.label}`
+          : stepVm.label;
 
     if (stepVm.step === 2) {
-      // Preserve the hover-swap span ("Provide Lyrics") inside the interactive 2. Lyrics button
+      // Preserve the hover-swap span ("Provide Lyrics") inside the interactive Lyrics Lookup button
       refs.captureStep2Label.textContent = labelText;
       const interactiveBase =
         'group px-2.5 py-0.5 rounded-full border transition cursor-pointer hover:border-violet-300/80 hover:bg-violet-500/35 hover:text-white';
-      if (stepVm.state === 'done') {
+      if (stepVm.state === 'failed') {
+        stepEl.className = `${interactiveBase} border-rose-400/50 bg-rose-500/20 text-rose-200 font-semibold`;
+      } else if (stepVm.state === 'done') {
         stepEl.className = `${interactiveBase} border-emerald-400/40 bg-emerald-500/15 text-emerald-200 font-semibold`;
       } else if (stepVm.state === 'active') {
         stepEl.className = `${interactiveBase} border-violet-400/65 bg-violet-500/25 text-white font-bold`;
@@ -467,7 +485,10 @@ export function updateCaptureHud(refs: StageDomRefs, snap: CaptureFlowSnapshot):
     }
 
     stepEl.textContent = labelText;
-    if (stepVm.state === 'done') {
+    if (stepVm.state === 'failed') {
+      stepEl.className =
+        'px-2.5 py-0.5 rounded-full border border-rose-400/50 bg-rose-500/20 text-rose-200 font-semibold';
+    } else if (stepVm.state === 'done') {
       stepEl.className =
         'px-2.5 py-0.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 text-emerald-200 font-semibold';
     } else if (stepVm.state === 'active') {
@@ -488,7 +509,7 @@ export function updateCaptureHud(refs: StageDomRefs, snap: CaptureFlowSnapshot):
   if (genSteps) {
     const applyGenPill = (
       el: HTMLElement,
-      state: 'done' | 'active' | 'pending',
+      state: 'done' | 'active' | 'pending' | 'failed',
       label: string,
       activeTone: 'amber' | 'emerald',
     ): void => {

@@ -709,7 +709,7 @@ export class LyricsOverlayController {
             <span>${escapeHtml(this.captureLoadingMessage)}</span>
           </div>
           <p class="mt-3 text-sm text-zinc-400 leading-relaxed max-w-xl">
-            Synced lyrics will appear automatically as soon as they resolve — or click <span class="text-zinc-200 font-medium">2. Lyrics</span> above to paste your own.
+            Synced lyrics will appear automatically as soon as they resolve — or click <span class="text-zinc-200 font-medium">Lyrics Lookup</span> above to paste your own.
           </p>
         </div>
       `;

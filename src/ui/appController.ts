@@ -39,7 +39,6 @@ import {
   isWhisperModelCached,
   lookupLyrics,
   rerankCandidatesForVideoDuration,
-  serializeTrackToLrc,
   shouldApplyAutoDriftShift,
   trimTrailingWordTailsToVocalActivity,
   type CtcAlignProgress,
@@ -1068,9 +1067,10 @@ export class KaraokeAppController {
     this.aiSyncAbort = abort;
     this.aiSyncStatusText = 'Syncing lyrics…';
     this.syncAiPrecisionSettingsUi();
+    const isLocalFile = !this.activeSongMetadata?.youtubeVideoId;
     updateCaptureHud(
       this.refs,
-      buildStep5AiSyncSnapshot('Preparing lyric sync…', 8, true, this.activeDurationSec),
+      buildStep5AiSyncSnapshot('Preparing lyric sync…', 8, true, this.activeDurationSec, { isLocalFile }),
     );
     this.refreshLiveStatusPill();
 
@@ -1107,7 +1107,7 @@ export class KaraokeAppController {
           this.aiSyncStatusText = ui.pillLabel;
           updateCaptureHud(
             this.refs,
-            buildStep5AiSyncSnapshot(ui.message, ui.percent, ui.indeterminate, durationSec),
+            buildStep5AiSyncSnapshot(ui.message, ui.percent, ui.indeterminate, durationSec, { isLocalFile }),
           );
           this.refreshLiveStatusPill();
         },
@@ -1239,6 +1239,8 @@ export class KaraokeAppController {
 
     const durationSec =
       this.activeDurationSec > 0 ? this.activeDurationSec : vocal.samples.length / vocal.sampleRate;
+    const isLocalFile = !this.activeSongMetadata?.youtubeVideoId;
+    const lyricsFailed = !this.hasLoadedLyrics;
     const initialProgress: LyricGenerationProgress = this.whisperModelCached
       ? {
           phase: 'transcribing',
@@ -1255,7 +1257,10 @@ export class KaraokeAppController {
     this.lyricGenStatusText = this.whisperModelCached
       ? 'Generating Lyrics…'
       : 'Downloading Lyric Model…';
-    updateCaptureHud(this.refs, buildLyricGenHudSnapshot(initialProgress, durationSec));
+    updateCaptureHud(
+      this.refs,
+      buildLyricGenHudSnapshot(initialProgress, durationSec, { isLocalFile, lyricsFailed }),
+    );
     this.refreshLiveStatusPill();
 
     const mobileDevice = isMobileDevice();
@@ -1293,7 +1298,10 @@ export class KaraokeAppController {
             this.lyricGenStatusText =
               !p.indeterminate && pct > 0 ? `Generating Lyrics (${pct}%)…` : 'Generating Lyrics…';
           }
-          updateCaptureHud(this.refs, buildLyricGenHudSnapshot(p, durationSec));
+          updateCaptureHud(
+            this.refs,
+            buildLyricGenHudSnapshot(p, durationSec, { isLocalFile, lyricsFailed }),
+          );
           this.refreshLiveStatusPill();
         },
       });
@@ -1302,44 +1310,8 @@ export class KaraokeAppController {
       if (targetSongId !== null && this.activeSongMetadata?.id !== targetSongId) return;
 
       this.whisperModelCached = true;
-      let finalTrack = generated.track;
-      let finalLrc = generated.lrcText;
-
-      // Optional word-level CTC refinement when AI Precision Sync is enabled
-      if (
-        this.aiPrecisionSyncEnabled &&
-        finalTrack.lines.length > 0 &&
-        finalTrack.plainLyrics.trim().length > 0
-      ) {
-        try {
-          const refined = await alignLyricsTrackWithCtcModel({
-            plainOrRawText: finalTrack.plainLyrics,
-            vocalMono16k: vocal.samples,
-            sampleRate: vocal.sampleRate,
-            durationSec,
-            chunkSec: mobileDevice ? 12.0 : 28.0,
-            signal: abort.signal,
-            onProgress: (p) => {
-              if (seq !== this.lyricGenSeq || abort.signal.aborted) return;
-              const ui = formatAiSyncProgress(p);
-              this.lyricGenStatusText = ui.pillLabel;
-              updateCaptureHud(
-                this.refs,
-                buildStep5AiSyncSnapshot(ui.message, ui.percent, ui.indeterminate, durationSec),
-              );
-              this.refreshLiveStatusPill();
-            },
-          });
-          if (seq !== this.lyricGenSeq || abort.signal.aborted) return;
-          if (refined.lines.length > 0) {
-            finalTrack = trimTrailingWordTailsToVocalActivity(refined, vocal.samples);
-            finalLrc = serializeTrackToLrc(finalTrack);
-          }
-        } catch {
-          if (abort.signal.aborted) return;
-          // Non-fatal: keep generated timed lyrics intact
-        }
-      }
+      const finalTrack = generated.track;
+      const finalLrc = generated.lrcText;
 
       this.lyricGenAbort = null;
       this.lyricGenStatusText = null;
@@ -1624,10 +1596,16 @@ export class KaraokeAppController {
     this.applyEffectiveNoteBars(resetVisuals);
   }
 
-  /** Non-destructively gate raw melody bars to synced lyric windows (`±0.65 s` padding). */
+  /**
+   * Gate melody bars to synced lyric windows ONLY in Fast Mode (`dsp-midside`) where backing
+   * instruments leak into the vocal channel; neural vocal stems (MDX/RoFormer + SwiftF0/MPM)
+   * always keep all real extracted bars so offset/mismatched API lyrics never hide real singing.
+   */
   private applyEffectiveNoteBars(resetVisuals: boolean): void {
     const effective =
-      this.activeLyricsTrack?.isSynced && this.activeLyricsTrack.lines.length > 0
+      this.activeTrackIsFastMode &&
+      this.activeLyricsTrack?.isSynced &&
+      this.activeLyricsTrack.lines.length > 0
         ? filterBarsToLyricWindows(
             this.rawNoteBars,
             this.activeLyricsTrack.lines,
@@ -2392,6 +2370,7 @@ export function repairOvershiftedLyricsTrack(
 function buildLyricGenHudSnapshot(
   progress: LyricGenerationProgress,
   durationSec: number,
+  options?: { readonly isLocalFile?: boolean; readonly lyricsFailed?: boolean },
 ): CaptureFlowSnapshot {
   return {
     active: true,
@@ -2399,6 +2378,7 @@ function buildLyricGenHudSnapshot(
     stageStep: 5,
     modelReady: true,
     lyricsReady: true,
+    ...(options?.lyricsFailed ? { lyricsFailed: true } : {}),
     isRecording: false,
     message: progress.message,
     capturedSec: durationSec,
@@ -2409,6 +2389,7 @@ function buildLyricGenHudSnapshot(
     pendingChunks: 0,
     modelId: 'mdx-voc-ft-webgpu',
     isPreviewDsp: false,
+    ...(options?.isLocalFile ? { isLocalFile: true } : {}),
     lyricGenProgress: progress,
   };
 }
@@ -2418,6 +2399,7 @@ function buildStep5AiSyncSnapshot(
   percent: number,
   indeterminate: boolean,
   durationSec: number,
+  options?: { readonly isLocalFile?: boolean },
 ): CaptureFlowSnapshot {
   return {
     active: true,
@@ -2435,6 +2417,7 @@ function buildStep5AiSyncSnapshot(
     pendingChunks: 0,
     modelId: 'mdx-voc-ft-webgpu',
     isPreviewDsp: false,
+    ...(options?.isLocalFile ? { isLocalFile: true } : {}),
     aiSyncProgress: { message, percent, indeterminate },
   };
 }

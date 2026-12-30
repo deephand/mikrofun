@@ -177,6 +177,7 @@ export interface CaptureFlowSnapshot {
   readonly stageStep?: CaptureStageStep;
   readonly modelReady?: boolean;
   readonly lyricsReady?: boolean;
+  readonly lyricsFailed?: boolean;
   readonly isRecording?: boolean;
   readonly totalDurationSec?: number;
   readonly ytRecordingStatus?: YouTubePlaybackStatus;
@@ -283,6 +284,8 @@ export class RollingCaptureController {
   private inFlightModelPromise: Promise<SeparatorStatus> | null = null;
   private modelReady = false;
   private lyricsReady = false;
+  private lyricsFound: boolean | null = null;
+  private activeLyricsLookupPromise: Promise<void> | null = null;
   private advancedSeparationEnabled = false;
   private aiPrecisionSyncEnabled = false;
   private step5AiSyncAbort: AbortController | null = null;
@@ -307,7 +310,7 @@ export class RollingCaptureController {
     this.callbacks = callbacks;
   }
 
-  /** Update whether Step 5 AI Precision Sync runs automatically on plain lyrics after separation. */
+  /** Update whether Step 6 AI Precision Sync runs automatically on plain lyrics after separation. */
   public setAiPrecisionSyncEnabled(enabled: boolean): void {
     this.aiPrecisionSyncEnabled = enabled;
   }
@@ -328,6 +331,8 @@ export class RollingCaptureController {
     this.pendingPlainLyrics = plainText && plainText.trim() ? plainText.trim() : null;
     if (this.pendingPlainLyrics) {
       this.manualLyricsOverride = null;
+      this.lyricsFound = true;
+      this.lyricsReady = true;
     }
   }
 
@@ -337,6 +342,8 @@ export class RollingCaptureController {
     if (track?.isSynced) {
       this.pendingPlainLyrics = null;
       this.activeLyrics = track;
+      this.lyricsFound = true;
+      this.lyricsReady = true;
     }
   }
 
@@ -612,6 +619,7 @@ export class RollingCaptureController {
       this.stitcher = null;
 
       // 1. Resolve lyrics in parallel (no SponsorBlock for local files)
+      this.lyricsFound = null;
       const lyricsPromise = resolveLocalAudioMetadataAndLyrics({
         songId: decoded.songId,
         fileName: decoded.fileName,
@@ -626,6 +634,8 @@ export class RollingCaptureController {
             this.activeLyrics = effectiveLyrics;
           }
           this.lyricsReady = true;
+          this.lyricsFound =
+            Boolean(this.pendingPlainLyrics) || hasTrackLyricsContent(effectiveLyrics);
           this.callbacks.onMetadataAndLyrics(
             resolved.metadata,
             effectiveLyrics,
@@ -640,10 +650,13 @@ export class RollingCaptureController {
         .catch(() => {
           if (mySession !== this.sessionSeq) return;
           this.lyricsReady = true;
+          this.lyricsFound =
+            Boolean(this.pendingPlainLyrics) || hasTrackLyricsContent(this.manualLyricsOverride);
           if (this.lastEmittedStatus !== 'idle') {
             this.reemitCurrentSnapshot();
           }
         });
+      this.activeLyricsLookupPromise = lyricsPromise;
 
       // 2. Ensure AI separation model is ready (0 ms if already preloaded)
       try {
@@ -861,10 +874,15 @@ export class RollingCaptureController {
       await this.separationQueue.catch(() => undefined);
 
       // Reclaim ~376 MB WASM/GPU model memory on iOS right after separation finishes,
-      // before running Step 5 Melody extraction, Step 6 lyric sync, or AudioBuffer allocation!
+      // before running Whisper lyric generation, Melody extraction, CTC sync, or AudioBuffer allocation!
       if (isIosDevice()) {
         unloadedIosModel = true;
         await this.unloadSeparatorOnIos();
+      }
+
+      // Ensure background Lyrics Lookup has settled before deciding whether to generate lyrics
+      if (this.activeLyricsLookupPromise) {
+        await this.activeLyricsLookupPromise.catch(() => undefined);
       }
 
       if (myFinalizeSession !== this.sessionSeq) {
@@ -891,7 +909,100 @@ export class RollingCaptureController {
         slice.sampleRate,
       );
 
-      // Step 5: Generate full-stem melody guide using the selected pitch backend (SwiftF0 default, MPM alternative)
+      // Sync priority: explicit user LRC > pending user plain lyrics > API lyrics > Whisper fallback
+      let syncedLyrics = this.manualLyricsOverride ?? this.activeLyrics;
+      let driftOffsetMs = 0;
+      let autoSyncedPlainLyrics = false;
+      let skipTailTrimForPoorAlignment = false;
+      let generatedLyricsLrc: string | undefined = undefined;
+      let offerSmartFallbackGenerate = false;
+      let lyricsGeneratedByWhisper = false;
+
+      const hasLookupOrManualLyrics =
+        Boolean(this.pendingPlainLyrics) || hasTrackLyricsContent(syncedLyrics);
+      if (!hasLookupOrManualLyrics) {
+        this.lyricsFound = false;
+        this.lyricsReady = true;
+      }
+
+      // Conditional Whisper fallback runs right after red `✕ Lyrics Lookup` and BEFORE `Melody` & `Lyrics Alignment`
+      if (!hasLookupOrManualLyrics && vocalMono16k.length > 0) {
+        const modelCached = await isWhisperModelCached().catch(() => false);
+        if (modelCached) {
+          const mySession = this.sessionSeq;
+          const abort = new AbortController();
+          this.stepGenAbort = abort;
+          const emitGen = (progress: LyricGenerationProgress): void => {
+            if (mySession !== this.sessionSeq || abort.signal.aborted) return;
+            this.callbacks.onSnapshot({
+              active: true,
+              status: 'streaming',
+              stageStep: 4,
+              modelReady: true,
+              lyricsReady: true,
+              lyricsFailed: true,
+              isRecording: false,
+              message: progress.message,
+              capturedSec: this.lastCapturedSec,
+              separatedSec: this.separatedDurationSec,
+              bufferAheadSec: this.separatedDurationSec,
+              targetInitialBufferSec: INITIAL_BUFFER_SEC,
+              totalDurationSec: durationSec,
+              pendingChunks: 0,
+              modelId: this.activeModelId,
+              isPreviewDsp: this.isPreviewDsp,
+              advancedSeparation: this.advancedSeparationEnabled,
+              ...(this.isLocalFileSession ? { isLocalFile: true } : {}),
+              lyricGenProgress: progress,
+            });
+          };
+          emitGen({
+            phase: 'transcribing',
+            percent: 4,
+            indeterminate: true,
+            message: 'Generating lyrics from isolated vocals…',
+          });
+          try {
+            const generated = await generateLyricsFromVocals({
+              vocalMono16k,
+              sampleRate: 16000,
+              durationSec,
+              signal: abort.signal,
+              onProgress: emitGen,
+            });
+            if (mySession !== this.sessionSeq || abort.signal.aborted) {
+              return;
+            }
+            if (generated.track.lines.length > 0) {
+              syncedLyrics = generated.track;
+              generatedLyricsLrc = generated.lrcText;
+              this.activeLyrics = syncedLyrics;
+              lyricsGeneratedByWhisper = true;
+            } else {
+              offerSmartFallbackGenerate = true;
+            }
+          } catch (err) {
+            const isAbort =
+              abort.signal.aborted ||
+              mySession !== this.sessionSeq ||
+              (err instanceof DOMException && err.name === 'AbortError') ||
+              (err instanceof Error && err.name === 'AbortError');
+            if (isAbort) {
+              return;
+            }
+            // Non-fatal: still let user sing immediately and offer manual retry
+            offerSmartFallbackGenerate = true;
+          } finally {
+            if (this.stepGenAbort === abort) {
+              this.stepGenAbort = null;
+            }
+          }
+        } else {
+          offerSmartFallbackGenerate = true;
+        }
+      }
+
+      // Melody: Generate full-stem melody guide using the selected pitch backend (SwiftF0 default, MPM alternative)
       this.emitStatus('buffering-initial', 'Generating melody guide…', this.lastCapturedSec, {
         stageStep: 5,
       });
@@ -913,17 +1024,11 @@ export class RollingCaptureController {
       }
       let finalBars: readonly NoteBar[] = refreshed.bars;
 
-      // Step 6: Sync lyrics (drift check / AI Precision Sync / Whisper fallback) & prepare stage
+      // Lyrics Alignment: skip automatic CTC/drift when lyrics were just generated by Whisper (already timed!)
       this.emitStatus('buffering-initial', 'Syncing lyrics & preparing stage…', this.lastCapturedSec, {
         stageStep: 6,
       });
 
-      // Sync priority: explicit user LRC > pending user plain lyrics (0 MB VAD auto-sync)
-      // > unsynced LRCLIB plain fallback (0 MB VAD auto-sync) > synced LRCLIB + VAD drift check
-      let syncedLyrics = this.manualLyricsOverride ?? this.activeLyrics;
-      let driftOffsetMs = 0;
-      let autoSyncedPlainLyrics = false;
-      let skipTailTrimForPoorAlignment = false;
       const isPartialEarlyClip =
         wasStoppedEarly &&
         this.targetSongDurationSec > 0 &&
@@ -944,6 +1049,7 @@ export class RollingCaptureController {
             stageStep: 6,
             modelReady: true,
             lyricsReady: true,
+            ...(this.lyricsFound === false ? { lyricsFailed: true } : {}),
             isRecording: false,
             message,
             capturedSec: this.lastCapturedSec,
@@ -991,152 +1097,76 @@ export class RollingCaptureController {
         }
       };
 
-      const plainSource =
-        this.pendingPlainLyrics ??
-        (syncedLyrics && !syncedLyrics.isSynced && syncedLyrics.plainLyrics.trim().length > 0
-          ? syncedLyrics.plainLyrics.trim()
-          : null);
+      if (!lyricsGeneratedByWhisper) {
+        const plainSource =
+          this.pendingPlainLyrics ??
+          (syncedLyrics && !syncedLyrics.isSynced && syncedLyrics.plainLyrics.trim().length > 0
+            ? syncedLyrics.plainLyrics.trim()
+            : null);
 
-      if (plainSource) {
-        this.pendingPlainLyrics = null;
-        if (!isPartialEarlyClip) {
-          if (this.aiPrecisionSyncEnabled) {
-            const ctcResult = await runStep6CtcAlign(plainSource);
-            if (ctcResult.status === 'aborted') {
-              return;
-            }
-            if (ctcResult.status === 'ok') {
-              syncedLyrics = ctcResult.track;
-            } else {
-              syncedLyrics = autoSyncPlainLyricsToVocals(plainSource, vocalMono16k, 16000, durationSec);
-            }
-            this.activeLyrics = syncedLyrics;
-            autoSyncedPlainLyrics = true;
-          } else {
-            syncedLyrics = autoSyncPlainLyricsToVocals(plainSource, vocalMono16k, 16000, durationSec);
-            this.activeLyrics = syncedLyrics;
-            autoSyncedPlainLyrics = true;
-          }
-        }
-      } else if (
-        !this.isPreviewDsp &&
-        syncedLyrics &&
-        syncedLyrics.isSynced &&
-        syncedLyrics.lines.length > 0 &&
-        syncedLyrics.source !== 'user-pasted'
-      ) {
-        const drift = detectLyricsDrift(vocalMono16k, syncedLyrics.lines);
-        const firstVocalOnsetSec = findFirstVocalOnsetSec(vocalMono16k);
-        if (
-          shouldApplyAutoDriftShift({
-            drift,
-            lines: syncedLyrics.lines,
-            audioDurationSec: durationSec,
-            firstVocalOnsetSec,
-          })
-        ) {
-          driftOffsetMs = Math.round(drift.estimatedOffsetMs);
-          syncedLyrics = applyOffsetToTrack(syncedLyrics, driftOffsetMs);
-          this.activeLyrics = syncedLyrics;
-        } else if (drift.correlationAtZero < 0.35) {
-          const trackText =
-            syncedLyrics.lines
-              .map((line) => line.text)
-              .join('\n')
-              .trim() || syncedLyrics.plainLyrics.trim();
-          if (this.aiPrecisionSyncEnabled && !isPartialEarlyClip && trackText.length > 0) {
-            const ctcResult = await runStep6CtcAlign(trackText);
-            if (ctcResult.status === 'aborted') {
-              return;
-            }
-            if (ctcResult.status === 'ok' && ctcResult.track.lines.length > 0) {
-              syncedLyrics = ctcResult.track;
+        if (plainSource) {
+          this.pendingPlainLyrics = null;
+          if (!isPartialEarlyClip) {
+            if (this.aiPrecisionSyncEnabled) {
+              const ctcResult = await runStep6CtcAlign(plainSource);
+              if (ctcResult.status === 'aborted') {
+                return;
+              }
+              if (ctcResult.status === 'ok') {
+                syncedLyrics = ctcResult.track;
+              } else {
+                syncedLyrics = autoSyncPlainLyricsToVocals(plainSource, vocalMono16k, 16000, durationSec);
+              }
               this.activeLyrics = syncedLyrics;
               autoSyncedPlainLyrics = true;
             } else {
+              syncedLyrics = autoSyncPlainLyricsToVocals(plainSource, vocalMono16k, 16000, durationSec);
+              this.activeLyrics = syncedLyrics;
+              autoSyncedPlainLyrics = true;
+            }
+          }
+        } else if (
+          !this.isPreviewDsp &&
+          syncedLyrics &&
+          syncedLyrics.isSynced &&
+          syncedLyrics.lines.length > 0 &&
+          syncedLyrics.source !== 'user-pasted'
+        ) {
+          const drift = detectLyricsDrift(vocalMono16k, syncedLyrics.lines);
+          const firstVocalOnsetSec = findFirstVocalOnsetSec(vocalMono16k);
+          if (
+            shouldApplyAutoDriftShift({
+              drift,
+              lines: syncedLyrics.lines,
+              audioDurationSec: durationSec,
+              firstVocalOnsetSec,
+            })
+          ) {
+            driftOffsetMs = Math.round(drift.estimatedOffsetMs);
+            syncedLyrics = applyOffsetToTrack(syncedLyrics, driftOffsetMs);
+            this.activeLyrics = syncedLyrics;
+          } else if (drift.correlationAtZero < 0.35) {
+            const trackText =
+              syncedLyrics.lines
+                .map((line) => line.text)
+                .join('\n')
+                .trim() || syncedLyrics.plainLyrics.trim();
+            if (this.aiPrecisionSyncEnabled && !isPartialEarlyClip && trackText.length > 0) {
+              const ctcResult = await runStep6CtcAlign(trackText);
+              if (ctcResult.status === 'aborted') {
+                return;
+              }
+              if (ctcResult.status === 'ok' && ctcResult.track.lines.length > 0) {
+                syncedLyrics = ctcResult.track;
+                this.activeLyrics = syncedLyrics;
+                autoSyncedPlainLyrics = true;
+              } else {
+                skipTailTrimForPoorAlignment = true;
+              }
+            } else {
               skipTailTrimForPoorAlignment = true;
             }
-          } else {
-            skipTailTrimForPoorAlignment = true;
           }
-        }
-      }
-
-      let generatedLyricsLrc: string | undefined = undefined;
-      let offerSmartFallbackGenerate = false;
-      const hasLyricsLines = Boolean(syncedLyrics && syncedLyrics.lines.length > 0);
-
-      if (!hasLyricsLines && vocalMono16k.length > 0) {
-        const modelCached = await isWhisperModelCached().catch(() => false);
-        if (modelCached) {
-          const mySession = this.sessionSeq;
-          const abort = new AbortController();
-          this.stepGenAbort = abort;
-          const emitGen = (progress: LyricGenerationProgress): void => {
-            if (mySession !== this.sessionSeq || abort.signal.aborted) return;
-            this.callbacks.onSnapshot({
-              active: true,
-              status: 'streaming',
-              stageStep: 5,
-              modelReady: true,
-              lyricsReady: true,
-              isRecording: false,
-              message: progress.message,
-              capturedSec: this.lastCapturedSec,
-              separatedSec: this.separatedDurationSec,
-              bufferAheadSec: this.separatedDurationSec,
-              targetInitialBufferSec: INITIAL_BUFFER_SEC,
-              totalDurationSec: durationSec,
-              pendingChunks: 0,
-              modelId: this.activeModelId,
-              isPreviewDsp: this.isPreviewDsp,
-              advancedSeparation: this.advancedSeparationEnabled,
-              ...(this.isLocalFileSession ? { isLocalFile: true } : {}),
-              lyricGenProgress: progress,
-            });
-          };
-          emitGen({
-            phase: 'transcribing',
-            percent: 4,
-            indeterminate: true,
-            message: 'Generating lyrics from isolated vocals…',
-          });
-          try {
-            const generated = await generateLyricsFromVocals({
-              vocalMono16k,
-              sampleRate: 16000,
-              durationSec,
-              signal: abort.signal,
-              onProgress: emitGen,
-            });
-            if (mySession !== this.sessionSeq || abort.signal.aborted) {
-              return;
-            }
-            if (generated.track.lines.length > 0) {
-              syncedLyrics = generated.track;
-              generatedLyricsLrc = generated.lrcText;
-              this.activeLyrics = syncedLyrics;
-            } else {
-              offerSmartFallbackGenerate = true;
-            }
-          } catch (err) {
-            const isAbort =
-              abort.signal.aborted ||
-              mySession !== this.sessionSeq ||
-              (err instanceof DOMException && err.name === 'AbortError') ||
-              (err instanceof Error && err.name === 'AbortError');
-            if (isAbort) {
-              return;
-            }
-            // Non-fatal: still let user sing immediately and offer manual retry
-            offerSmartFallbackGenerate = true;
-          } finally {
-            if (this.stepGenAbort === abort) {
-              this.stepGenAbort = null;
-            }
-          }
-        } else {
-          offerSmartFallbackGenerate = true;
         }
       }
 
@@ -1289,6 +1319,8 @@ export class RollingCaptureController {
     this.targetSongDurationSec = 0;
     this.ytRecordingStatus = 'idle';
     this.lyricsReady = false;
+    this.lyricsFound = null;
+    this.activeLyricsLookupPromise = null;
     this.emitIdle();
   }
 
@@ -1328,6 +1360,8 @@ export class RollingCaptureController {
       this.stepGenAbort.abort();
       this.stepGenAbort = null;
     }
+    this.lyricsFound = null;
+    this.activeLyricsLookupPromise = null;
     this.isRecordingSingleTab = false;
     this.isLocalFileSession = false;
     this.localStopRequested = false;
@@ -1560,6 +1594,7 @@ export class RollingCaptureController {
     this.targetSongDurationSec = 0;
     this.ytRecordingStatus = 'loading';
     this.lyricsReady = false;
+    this.lyricsFound = null;
 
     const { requestedModelId, modelKey } = this.resolveModelSelection(
       optionalOnnxModelUrl,
@@ -1567,8 +1602,8 @@ export class RollingCaptureController {
     );
     this.modelReady = this.initializedModelKey === modelKey && this.separator.getStatus().initialized;
 
-    // 1. Step 2 (Metadata + Synced Lyrics) runs in parallel — never blocks Chrome user-activation!
-    void resolveYouTubeMetadataAndLyrics(ref)
+    // 1. Lyrics Lookup runs in parallel — never blocks Chrome user-activation!
+    this.activeLyricsLookupPromise = resolveYouTubeMetadataAndLyrics(ref)
       .then((resolved) => {
         if (mySession !== this.sessionSeq) return;
         this.activeMetadata = resolved.metadata;
@@ -1577,6 +1612,8 @@ export class RollingCaptureController {
           this.activeLyrics = effectiveLyrics;
         }
         this.lyricsReady = true;
+        this.lyricsFound =
+          Boolean(this.pendingPlainLyrics) || hasTrackLyricsContent(effectiveLyrics);
         this.callbacks.onMetadataAndLyrics(
           resolved.metadata,
           effectiveLyrics,
@@ -1591,6 +1628,8 @@ export class RollingCaptureController {
       .catch(() => {
         if (mySession !== this.sessionSeq) return;
         this.lyricsReady = true;
+        this.lyricsFound =
+          Boolean(this.pendingPlainLyrics) || hasTrackLyricsContent(this.manualLyricsOverride);
         if (this.lastEmittedStatus !== 'idle') {
           this.reemitCurrentSnapshot();
         }
@@ -1824,7 +1863,13 @@ export class RollingCaptureController {
       pendingChunks: this.pendingChunks,
       modelId: this.activeModelId,
       isPreviewDsp: this.isPreviewDsp,
-      ...(isActive ? { modelReady: this.modelReady, lyricsReady: this.lyricsReady } : {}),
+      ...(isActive
+        ? {
+            modelReady: this.modelReady,
+            lyricsReady: this.lyricsReady,
+            ...(this.lyricsFound === false ? { lyricsFailed: true } : {}),
+          }
+        : {}),
       ...(isActive ? { isRecording: this.isRecordingSingleTab } : {}),
       ...(isActive && this.targetSongDurationSec > 0 ? { totalDurationSec: this.targetSongDurationSec } : {}),
       ...(isActive && this.isRecordingSingleTab ? { ytRecordingStatus: this.ytRecordingStatus } : {}),
@@ -1839,6 +1884,10 @@ export class RollingCaptureController {
   private emitIdle(): void {
     this.emitStatus('idle', '', 0, { stageStep: 1 });
   }
+}
+
+function hasTrackLyricsContent(track: LyricsTrack | null): boolean {
+  return Boolean(track && (track.lines.length > 0 || track.plainLyrics.trim().length > 0));
 }
 
 function formatCaptureStep5Progress(p: CtcAlignProgress): {

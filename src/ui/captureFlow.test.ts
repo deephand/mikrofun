@@ -506,8 +506,10 @@ describe('RollingCaptureController regressions & local audio upload', () => {
       expect(finalizedA[0]?.offerSmartFallbackGenerate).toBe(true);
       await ctrlA.dispose();
 
-      // Case B: Cached lyric model -> auto-runs generateLyricsFromVocals and emits 2-step lyricGenProgress
+      // Case B: Cached lyric model -> auto-runs generateLyricsFromVocals BEFORE Melody & Lyrics Alignment,
+      // marks lyricsFailed: true, hides Capture (isLocalFile: true), and SKIPS redundant post-Whisper CTC!
       isCachedSpy.mockResolvedValueOnce(true);
+      const ctcSpyB = vi.spyOn(lyricsMod, 'alignLyricsTrackWithCtcModel');
       genSpy.mockImplementationOnce(async ({ onProgress }) => {
         onProgress?.({
           phase: 'transcribing',
@@ -537,11 +539,21 @@ describe('RollingCaptureController regressions & local audio upload', () => {
           onToast: vi.fn(),
         },
       );
+      ctrlB.setAiPrecisionSyncEnabled(true);
       await ctrlB.startFromLocalAudioFile(dummyFile);
       expect(genSpy).toHaveBeenCalledTimes(1);
-      expect(snapsB.some((s) => s.lyricGenProgress?.phase === 'transcribing')).toBe(true);
+      expect(ctcSpyB).not.toHaveBeenCalled();
+      const whisperIdx = snapsB.findIndex((s) => s.lyricGenProgress?.phase === 'transcribing');
+      const melodyIdx = snapsB.findIndex((s) => s.active && s.stageStep === 5);
+      const alignIdx = snapsB.findIndex((s) => s.active && s.stageStep === 6);
+      expect(whisperIdx).toBeGreaterThan(-1);
+      expect(snapsB[whisperIdx]?.lyricsFailed).toBe(true);
+      expect(snapsB[whisperIdx]?.isLocalFile).toBe(true);
+      expect(melodyIdx).toBeGreaterThan(whisperIdx);
+      expect(alignIdx).toBeGreaterThan(melodyIdx);
       expect(finalizedB[0]?.generatedLyricsLrc).toBe('[00:00.20] Generated singing line');
       expect(finalizedB[0]?.offerSmartFallbackGenerate).toBeUndefined();
+      ctcSpyB.mockRestore();
       await ctrlB.dispose();
 
       // Case C: Song already HAS lyrics -> never calls isWhisperModelCached or generateLyricsFromVocals!

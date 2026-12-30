@@ -23,8 +23,8 @@ import { formatTime } from './formatters';
 /** Ordered 6-step pipeline stages displayed inside the Capture/Loading HUD. */
 export type CaptureStageStep = 1 | 2 | 3 | 4 | 5 | 6;
 
-/** Visual state for each step badge inside the 6-step Capture/Loading HUD pipeline. */
-export type PipelineStepState = 'pending' | 'active' | 'done';
+/** Visual state for each step badge inside the Capture/Loading HUD pipeline. */
+export type PipelineStepState = 'pending' | 'active' | 'done' | 'failed';
 
 /** Semantic visual tone shared by status pills, dots, spinners, pitch cues, and HUD badges. */
 export type LiveStatusTone = 'amber' | 'emerald' | 'violet' | 'sky' | 'rose' | 'zinc';
@@ -45,20 +45,22 @@ export interface CaptureStatusViewInput {
   readonly stageStep?: CaptureStageStep;
   readonly modelReady?: boolean;
   readonly lyricsReady?: boolean;
-  /** True while single-tab YouTube recording is still actively capturing audio (prevents premature ✓ on 3. Capture). */
+  /** True when Lyrics Lookup returned 0 lines from API (renders crimson `✕ Lyrics Lookup`). */
+  readonly lyricsFailed?: boolean;
+  /** True while single-tab YouTube recording is still actively capturing audio (prevents premature ✓ on Capture). */
   readonly isRecording?: boolean;
   readonly totalDurationSec?: number;
   readonly ytRecordingStatus?: YouTubePlaybackStatus;
   readonly advancedSeparation?: boolean;
   readonly isLocalFile?: boolean;
   readonly errorMessage?: string;
-  /** Optional Step-5 word-by-word lyric alignment progress rendered inside the unified 5-step HUD. */
+  /** Optional word-by-word lyric alignment progress rendered inside the unified Capture HUD. */
   readonly aiSyncProgress?: {
     readonly message: string;
     readonly percent: number;
     readonly indeterminate: boolean;
   } | null;
-  /** Optional 2-step lyric generation progress (`Download Model` → `Generate Lyrics`) rendered after `4. Separate`. */
+  /** Optional 2-step lyric generation progress (`Download Model` → `Generate Lyrics`) rendered after `Lyrics Lookup`. */
   readonly lyricGenProgress?: {
     readonly phase: 'downloading' | 'compiling' | 'transcribing' | 'ready';
     readonly message: string;
@@ -71,20 +73,22 @@ export interface CaptureStatusViewInput {
   } | null;
 }
 
-/** Optional parallel completion flags for the 6-step Capture/Loading HUD pipeline. */
+/** Optional parallel completion flags for the Capture/Loading HUD pipeline. */
 export interface PipelineStepFlags {
   readonly modelReady?: boolean;
   readonly lyricsReady?: boolean;
+  readonly lyricsFailed?: boolean;
   readonly isModelLoading?: boolean;
   readonly isRecording?: boolean;
   readonly isLocalFile?: boolean;
 }
 
-/** Single step item rendered inside the 5-step Capture/Loading HUD indicator. */
+/** Single step item rendered inside the Capture/Loading HUD indicator. */
 export interface PipelineStepItem {
   readonly step: CaptureStageStep;
   readonly label: string;
   readonly state: PipelineStepState;
+  readonly hidden?: boolean;
 }
 
 /** State of the 2 conditional lyric-generation steps shown after `4. Separate`. */
@@ -153,12 +157,12 @@ export interface PitchCueState {
 }
 
 const PIPELINE_STEP_LABELS: readonly { readonly step: CaptureStageStep; readonly label: string }[] = [
-  { step: 1, label: '1. AI Model' },
-  { step: 2, label: '2. Lyrics' },
-  { step: 3, label: '3. Capture' },
-  { step: 4, label: '4. Separate' },
-  { step: 5, label: '5. Melody' },
-  { step: 6, label: '6. Sync / Live' },
+  { step: 1, label: 'AI Model' },
+  { step: 3, label: 'Capture' },
+  { step: 4, label: 'Separate' },
+  { step: 2, label: 'Lyrics Lookup' },
+  { step: 5, label: 'Melody' },
+  { step: 6, label: 'Lyrics Alignment' },
 ];
 
 /** Format a byte count into megabytes with one decimal digit (`14.2`). */
@@ -181,7 +185,7 @@ export function formatExecutionProvider(provider: 'webgpu' | 'wasm' | 'dsp'): st
   }
 }
 
-/** Resolve which of the 6 pipeline stages is currently active for a capture snapshot. */
+/** Resolve which pipeline stage is currently active for a capture snapshot. */
 export function resolveCaptureStageStep(
   status: CaptureStatus,
   explicitStep?: CaptureStageStep,
@@ -208,34 +212,71 @@ export function resolveCaptureStageStep(
 }
 
 /**
- * Compute `done` / `active` / `pending` states for all 6 pipeline steps:
- *   1. AI Model -> 2. Lyrics -> 3. Capture/Audio -> 4. Separate -> 5. Melody -> 6. Sync / Live
+ * Compute `done` / `active` / `pending` / `failed` states for the unnumbered cause-and-effect pipeline:
+ *   AI Model -> [Capture] -> Separate -> Lyrics Lookup -> [Download Model -> Generate Lyrics] -> Melody -> Lyrics Alignment
  *
- * Supports background-preloaded Step 1 (`modelReady: true`), parallel Step 2 + Step 3,
- * and keeps Step 3 (`3. Capture`) active (never prematurely ✓ done) while `isRecording` is true.
+ * Hides `Capture` completely on local audio uploads (`isLocalFile: true`), marks `Lyrics Lookup`
+ * crimson `failed` when API lookup returns 0 lines (`lyricsFailed: true`), and keeps `Capture`
+ * active while `isRecording` is true.
  */
 export function buildPipelineSteps(
   activeStep: CaptureStageStep,
   flags?: PipelineStepFlags,
 ): readonly PipelineStepItem[] {
-  return PIPELINE_STEP_LABELS.map(({ step, label }) => {
-    const resolvedLabel = step === 3 && flags?.isLocalFile === true ? '3. Audio' : label;
-    let state: PipelineStepState =
-      step < activeStep ? 'done' : step === activeStep ? 'active' : 'pending';
+  const isLocalFile = flags?.isLocalFile === true;
 
+  return PIPELINE_STEP_LABELS.map(({ step, label }) => {
     if (step === 1) {
+      let state: PipelineStepState = activeStep > 1 ? 'done' : 'active';
       if (flags?.modelReady === true) {
         state = 'done';
       } else if (flags?.isModelLoading === true || flags?.modelReady === false) {
         state = 'active';
       }
-    } else if (step === 2 && flags?.lyricsReady !== undefined) {
-      state = flags.lyricsReady ? 'done' : 'active';
-    } else if (step === 3 && flags?.isRecording === true) {
-      state = 'active';
+      return { step, label, state };
     }
 
-    return { step, label: resolvedLabel, state };
+    if (step === 3) {
+      if (isLocalFile) {
+        return { step, label, state: 'done', hidden: true };
+      }
+      let state: PipelineStepState =
+        activeStep >= 4 ? 'done' : activeStep === 3 ? 'active' : 'pending';
+      if (flags?.isRecording === true) {
+        state = 'active';
+      }
+      return { step, label, state, hidden: false };
+    }
+
+    if (step === 4) {
+      const state: PipelineStepState =
+        activeStep >= 5 ? 'done' : activeStep === 4 ? 'active' : 'pending';
+      return { step, label, state };
+    }
+
+    if (step === 2) {
+      let state: PipelineStepState;
+      if (flags?.lyricsFailed === true) {
+        state = 'failed';
+      } else if (flags?.lyricsReady === true) {
+        state = 'done';
+      } else if (flags?.lyricsReady === false) {
+        state = 'active';
+      } else {
+        state = activeStep >= 5 ? 'done' : activeStep === 2 ? 'active' : 'pending';
+      }
+      return { step, label, state };
+    }
+
+    if (step === 5) {
+      const state: PipelineStepState =
+        activeStep > 5 ? 'done' : activeStep === 5 ? 'active' : 'pending';
+      return { step, label, state };
+    }
+
+    // step === 6 (Lyrics Alignment)
+    const state: PipelineStepState = activeStep === 6 ? 'active' : 'pending';
+    return { step, label, state };
   });
 }
 
@@ -339,6 +380,7 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
   const steps = buildPipelineSteps(stageStep, {
     ...(snap.modelReady !== undefined ? { modelReady: snap.modelReady } : {}),
     ...(snap.lyricsReady !== undefined ? { lyricsReady: snap.lyricsReady } : {}),
+    ...(snap.lyricsFailed !== undefined ? { lyricsFailed: snap.lyricsFailed } : {}),
     ...(snap.status === 'loading-model' ? { isModelLoading: true } : {}),
     ...(snap.isRecording !== undefined ? { isRecording: snap.isRecording } : {}),
     ...(snap.isLocalFile !== undefined ? { isLocalFile: snap.isLocalFile } : {}),
@@ -398,18 +440,19 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
       genStats = 'Timed lyrics ready!';
     }
 
+    const melodyAlreadyDone = snap.stageStep !== undefined && snap.stageStep >= 5;
     const genSteps: readonly PipelineStepItem[] = [
-      { step: 1, label: '1. AI Model', state: 'done' },
-      { step: 2, label: '2. Lyrics', state: 'done' },
-      { step: 3, label: snap.isLocalFile ? '3. Audio' : '3. Capture', state: 'done' },
-      { step: 4, label: '4. Separate', state: 'done' },
-      { step: 5, label: '5. Melody', state: 'done' },
-      { step: 6, label: '6. Sync / Live', state: gen.phase === 'ready' ? 'done' : 'pending' },
+      { step: 1, label: 'AI Model', state: 'done' },
+      { step: 3, label: 'Capture', state: 'done', hidden: snap.isLocalFile === true },
+      { step: 4, label: 'Separate', state: 'done' },
+      { step: 2, label: 'Lyrics Lookup', state: snap.lyricsFailed ? 'failed' : 'done' },
+      { step: 5, label: 'Melody', state: melodyAlreadyDone ? 'done' : 'pending' },
+      { step: 6, label: 'Lyrics Alignment', state: gen.phase === 'ready' && melodyAlreadyDone ? 'done' : 'pending' },
     ];
 
     return {
       visible: true,
-      stageStep: 5,
+      stageStep: melodyAlreadyDone ? 5 : 4,
       steps: genSteps,
       lyricGenSteps: {
         downloadState,
@@ -437,12 +480,13 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
       steps: buildPipelineSteps(6, {
         modelReady: true,
         lyricsReady: true,
+        ...(snap.lyricsFailed !== undefined ? { lyricsFailed: snap.lyricsFailed } : {}),
         isRecording: false,
         ...(snap.isLocalFile !== undefined ? { isLocalFile: snap.isLocalFile } : {}),
       }),
       lyricGenSteps: null,
       message: snap.aiSyncProgress.message,
-      statsText: 'Step 6 of 6 · Word-by-word lyric alignment',
+      statsText: 'Word-by-word lyric alignment',
       progressPercent: snap.aiSyncProgress.indeterminate ? 100 : pct,
       indeterminate: snap.aiSyncProgress.indeterminate,
       indicatorTone: 'emerald',
@@ -457,6 +501,7 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
     const melodySteps = buildPipelineSteps(5, {
       modelReady: true,
       lyricsReady: snap.lyricsReady ?? true,
+      ...(snap.lyricsFailed !== undefined ? { lyricsFailed: snap.lyricsFailed } : {}),
       isRecording: false,
       ...(snap.isLocalFile !== undefined ? { isLocalFile: snap.isLocalFile } : {}),
     });
@@ -466,7 +511,7 @@ export function deriveCaptureHudViewModel(snap: CaptureStatusViewInput): Capture
       steps: melodySteps,
       lyricGenSteps: null,
       message: snap.message || 'Generating melody guide…',
-      statsText: 'Step 5 of 6 · Analyzing vocal pitch contour',
+      statsText: 'Analyzing vocal pitch contour',
       progressPercent: 100,
       indeterminate: true,
       indicatorTone: 'violet',

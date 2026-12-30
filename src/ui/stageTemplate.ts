@@ -547,7 +547,11 @@ function buildStageMarkup(): string {
           </div>
 
           <div data-testid="capture-steps" class="flex flex-wrap items-center gap-1.5 text-xs">
-            <span data-testid="capture-step-1" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">1. AI Model</span>
+            <span data-testid="capture-step-1" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">AI Model</span>
+            <span class="text-zinc-500" aria-hidden="true">›</span>
+            <span data-testid="capture-step-3" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">Capture</span>
+            <span data-testid="capture-step-3-sep" class="text-zinc-500" aria-hidden="true">›</span>
+            <span data-testid="capture-step-4" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">Separate</span>
             <span class="text-zinc-500" aria-hidden="true">›</span>
             <button
               type="button"
@@ -557,21 +561,17 @@ function buildStageMarkup(): string {
               aria-label="Provide Lyrics"
               class="group px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 hover:border-violet-300/80 hover:bg-violet-500/35 hover:text-white text-zinc-400 font-medium transition cursor-pointer"
             >
-              <span data-testid="capture-step-2-label" class="group-hover:hidden">2. Lyrics</span>
+              <span data-testid="capture-step-2-label" class="group-hover:hidden">Lyrics Lookup</span>
               <span class="hidden group-hover:inline">Provide Lyrics</span>
             </button>
-            <span class="text-zinc-500" aria-hidden="true">›</span>
-            <span data-testid="capture-step-3" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">3. Capture</span>
-            <span class="text-zinc-500" aria-hidden="true">›</span>
-            <span data-testid="capture-step-4" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">4. Separate</span>
-            <span class="text-zinc-500" aria-hidden="true">›</span>
-            <span data-testid="capture-step-5" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">5. Melody</span>
             <span data-testid="capture-step-gen-sep-1" class="hidden text-zinc-500" aria-hidden="true">›</span>
             <span data-testid="capture-step-gen-download" data-step-state="pending" class="hidden px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">Download Model</span>
             <span data-testid="capture-step-gen-sep-2" class="hidden text-zinc-500" aria-hidden="true">›</span>
             <span data-testid="capture-step-gen-lyrics" data-step-state="pending" class="hidden px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">Generate Lyrics</span>
             <span class="text-zinc-500" aria-hidden="true">›</span>
-            <span data-testid="capture-step-6" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">6. Sync / Live</span>
+            <span data-testid="capture-step-5" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">Melody</span>
+            <span class="text-zinc-500" aria-hidden="true">›</span>
+            <span data-testid="capture-step-6" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">Lyrics Alignment</span>
           </div>
 
           <div class="h-1.5 rounded-full bg-white/10 overflow-hidden">
