@@ -119,6 +119,8 @@ export interface StageDomRefs {
   readonly aiPrecisionSyncBtn: HTMLButtonElement;
   readonly aiPrecisionSyncWarning: HTMLElement;
   readonly aiSyncCurrentBtn: HTMLButtonElement;
+  readonly pitchBackendSwiftF0Btn: HTMLButtonElement;
+  readonly pitchBackendMpmBtn: HTMLButtonElement;
   readonly octaveBtn: HTMLButtonElement;
   readonly romanizationBtn: HTMLButtonElement;
 
@@ -250,6 +252,8 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     aiPrecisionSyncBtn: requireElement<HTMLButtonElement>(root, '[data-testid="ai-precision-sync-btn"]'),
     aiPrecisionSyncWarning: requireElement<HTMLElement>(root, '[data-testid="ai-precision-sync-warning"]'),
     aiSyncCurrentBtn: requireElement<HTMLButtonElement>(root, '[data-testid="ai-sync-current-btn"]'),
+    pitchBackendSwiftF0Btn: requireElement<HTMLButtonElement>(root, '[data-testid="pitch-backend-swiftf0-btn"]'),
+    pitchBackendMpmBtn: requireElement<HTMLButtonElement>(root, '[data-testid="pitch-backend-mpm-btn"]'),
     octaveBtn: requireElement<HTMLButtonElement>(root, '[data-testid="octave-invariant-btn"]'),
     romanizationBtn: requireElement<HTMLButtonElement>(root, '[data-testid="romanization-btn"]'),
 

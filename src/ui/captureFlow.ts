@@ -53,7 +53,12 @@ import {
   type CtcAlignProgress,
   type LyricGenerationProgress,
 } from '../lyrics';
-import { DEFAULT_OFFLINE_CLARITY_MIN, extractMelodyFromVocalStem } from '../pitch';
+import {
+  DEFAULT_OFFLINE_CLARITY_MIN,
+  disposeSwiftF0Worker,
+  extractMelodyFromVocalStem,
+  extractMelodyFromVocalStemAsync,
+} from '../pitch';
 import type {
   AudioChunk,
   CachedSongEntry,
@@ -63,6 +68,7 @@ import type {
   LyricsTrack,
   ModelLoadProgress,
   NoteBar,
+  PitchBackendId,
   SeparationModelId,
   SongMetadata,
   YouTubePlaybackStatus,
@@ -282,6 +288,7 @@ export class RollingCaptureController {
   private stepGenAbort: AbortController | null = null;
   private releaseWakeLock: (() => void) | null = null;
   private melodyClarityMin = DEFAULT_OFFLINE_CLARITY_MIN;
+  private pitchBackend: PitchBackendId = 'swiftf0';
   private pendingPlainLyrics: string | null = null;
   private manualLyricsOverride: LyricsTrack | null = null;
   private lastEmittedStatus: CaptureStatus = 'idle';
@@ -308,6 +315,11 @@ export class RollingCaptureController {
   public setMelodyClarityMin(value: number): void {
     if (!Number.isFinite(value)) return;
     this.melodyClarityMin = Math.max(0.4, Math.min(0.85, Math.round(value * 100) / 100));
+  }
+
+  /** Update the offline melody pitch detection backend (`'swiftf0'` default or `'mpm'`). */
+  public setPitchBackend(backend: PitchBackendId): void {
+    this.pitchBackend = backend;
   }
 
   /** Store user-pasted plain lyrics to auto-sync against the vocal stem when capture finishes. */
@@ -1107,14 +1119,19 @@ export class RollingCaptureController {
       }
 
       // Re-extract full-stem melody bars for ALL modes (MDX, RoFormer, and Fast Mode)
-      // so chunk-boundary overlaps never leave dropped-note holes in saved songs.
-      const refreshed = extractMelodyFromVocalStem(vocalMono16k, 16000, 0, {
+      // using the selected pitch backend (SwiftF0 by default, MPM alternative) so
+      // chunk-boundary overlaps never leave dropped-note holes in saved songs.
+      const refreshed = await extractMelodyFromVocalStemAsync(vocalMono16k, 16000, 0, {
+        backend: this.pitchBackend,
         includeRapBars: !this.isPreviewDsp,
         clarityMin: this.melodyClarityMin,
         ...(this.isPreviewDsp && syncedLyrics?.isSynced && syncedLyrics.lines.length > 0
           ? { activeIntervals: syncedLyrics.lines }
           : {}),
       });
+      if (isIosDevice()) {
+        disposeSwiftF0Worker();
+      }
       const finalBars: readonly NoteBar[] = refreshed.bars;
       this.accumulatedBars = [...finalBars];
 
@@ -1302,6 +1319,7 @@ export class RollingCaptureController {
     this.inFlightModelKey = null;
     this.inFlightModelPromise = null;
     this.modelReady = false;
+    disposeSwiftF0Worker();
     await this.separator.dispose();
   }
 

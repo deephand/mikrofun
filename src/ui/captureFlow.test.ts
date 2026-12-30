@@ -621,9 +621,10 @@ describe('RollingCaptureController regressions & local audio upload', () => {
       });
 
     const pitchMod = await import('../pitch');
-    const melodySpy = vi.spyOn(pitchMod, 'extractMelodyFromVocalStem').mockReturnValue({
+    const melodySpy = vi.spyOn(pitchMod, 'extractMelodyFromVocalStemAsync').mockResolvedValue({
       bars: [],
       frames: [],
+      backendUsed: 'swiftf0',
     });
 
     const lookupLocalSpy = vi
@@ -903,10 +904,12 @@ describe('RollingCaptureController regressions & local audio upload', () => {
         lyricCandidates: [],
       });
     const pitchMod = await import('../pitch');
-    const melodySpy = vi.spyOn(pitchMod, 'extractMelodyFromVocalStem').mockReturnValue({
+    const melodySpy = vi.spyOn(pitchMod, 'extractMelodyFromVocalStemAsync').mockResolvedValue({
       bars: [],
       frames: [],
+      backendUsed: 'swiftf0',
     });
+    const disposeSwiftF0Spy = vi.spyOn(pitchMod, 'disposeSwiftF0Worker');
 
     try {
       const dummyFile = new File([new Uint8Array([0x49, 0x44, 0x33, 0x03])], 'iPhone Unload Song.mp3', {
@@ -947,6 +950,11 @@ describe('RollingCaptureController regressions & local audio upload', () => {
       expect(sepInitSpy).toHaveBeenCalledTimes(1);
       expect(sepInitSpy.mock.calls[0]?.[0]?.preferWebGpu).toBeUndefined();
 
+      // Default offline pitch backend is SwiftF0, and iOS disposes SwiftF0 worker right after extraction
+      expect(melodySpy).toHaveBeenCalledTimes(1);
+      expect(melodySpy.mock.calls[0]?.[3]?.backend).toBe('swiftf0');
+      expect(disposeSwiftF0Spy).toHaveBeenCalledTimes(1);
+
       // Threads builtin-wgsl gpuEngine + gpuPrecision into BackgroundModelStatus for Settings -> Advanced
       const readyStatus = bgStatuses.find((s) => s.ready);
       expect(readyStatus?.provider).toBe('webgpu');
@@ -961,11 +969,13 @@ describe('RollingCaptureController regressions & local audio upload', () => {
       expect(sepDisposeSpy).toHaveBeenCalledTimes(1);
       expect(finalized).toHaveLength(1);
 
-      // Second upload must re-initialize the separator because modelReady/initializedModelKey were cleared
+      // Second upload with MPM selected re-initializes separator and passes backend: 'mpm'
+      controller.setPitchBackend('mpm');
       await controller.startFromLocalAudioFile(dummyFile);
       expect(sepInitSpy).toHaveBeenCalledTimes(2);
       expect(sepDisposeSpy).toHaveBeenCalledTimes(2);
       expect(releaseMock).toHaveBeenCalledTimes(2);
+      expect(melodySpy.mock.calls[1]?.[3]?.backend).toBe('mpm');
 
       // Explicit abort on iOS also disposes separator cleanly
       await controller.abortActiveCapture();
@@ -979,6 +989,7 @@ describe('RollingCaptureController regressions & local audio upload', () => {
       sepRunSpy.mockRestore();
       lookupLocalSpy.mockRestore();
       melodySpy.mockRestore();
+      disposeSwiftF0Spy.mockRestore();
       if (origUaDescriptor) {
         Object.defineProperty(globalThis.navigator, 'userAgent', origUaDescriptor);
       }
@@ -1112,9 +1123,10 @@ describe('RollingCaptureController regressions & local audio upload', () => {
       lyricCandidates: [],
     });
     const pitchMod = await import('../pitch');
-    const melodySpy = vi.spyOn(pitchMod, 'extractMelodyFromVocalStem').mockReturnValue({
+    const melodySpy = vi.spyOn(pitchMod, 'extractMelodyFromVocalStemAsync').mockResolvedValue({
       bars: [],
       frames: [],
+      backendUsed: 'swiftf0',
     });
 
     try {

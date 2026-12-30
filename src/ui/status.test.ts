@@ -21,7 +21,9 @@ import {
   getAiPrecisionSyncChunkSec,
   getHighMemoryModeBlockReason,
   isMobileDevice,
+  loadSavedPitchBackend,
   repairOvershiftedLyricsTrack,
+  savePitchBackend,
 } from './appController';
 import {
   classifyLineVisualState,
@@ -988,5 +990,33 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     expect(resolvePopupLabel({ ...baseFrame, grade: 'good', hasVibrato: true })).toBe('GOOD');
     expect(resolvePopupLabel({ ...baseFrame, grade: 'ok', hasVibrato: true })).toBeNull();
     expect(resolvePopupLabel({ ...baseFrame, grade: 'miss', hasVibrato: true })).toBeNull();
+  });
+
+  it('defaults offline pitch detection backend to swiftf0 and persists mpm/swiftf0 cleanly', () => {
+    const store = new Map<string, string>();
+    const origWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      },
+    };
+    try {
+      expect(loadSavedPitchBackend()).toBe('swiftf0');
+      savePitchBackend('mpm');
+      expect(store.get('mikrofun:pitchBackend:v1')).toBe('mpm');
+      expect(loadSavedPitchBackend()).toBe('mpm');
+      savePitchBackend('swiftf0');
+      expect(loadSavedPitchBackend()).toBe('swiftf0');
+      store.set('mikrofun:pitchBackend:v1', 'unknown-value');
+      expect(loadSavedPitchBackend()).toBe('swiftf0');
+    } finally {
+      (globalThis as { window?: unknown }).window = origWindow;
+    }
   });
 });

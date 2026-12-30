@@ -6,6 +6,7 @@
  */
 
 import type { PlaybackMonitorMode } from '../audio';
+import type { PitchBackendId } from '../types/karaoke';
 import { formatTime } from './formatters';
 import type { StageDomRefs } from './stageView';
 
@@ -28,6 +29,7 @@ export interface StageControlActions {
   readonly onAdvancedModelUrlChange: (url: string) => void;
   readonly onToggleAiPrecisionSync: () => void;
   readonly onResyncCurrentSongNow: () => void;
+  readonly onPitchBackendChange: (backend: PitchBackendId) => void;
   readonly onToggleOctaveInvariant: () => void;
   readonly onToggleRomanization: () => void;
   readonly onScrimOpacityChange: (opacity: number) => void;
@@ -132,6 +134,8 @@ export function bindStageControls(refs: StageDomRefs, actions: StageControlActio
   );
   refs.aiPrecisionSyncBtn.addEventListener('click', () => actions.onToggleAiPrecisionSync());
   refs.aiSyncCurrentBtn.addEventListener('click', () => actions.onResyncCurrentSongNow());
+  refs.pitchBackendSwiftF0Btn.addEventListener('click', () => actions.onPitchBackendChange('swiftf0'));
+  refs.pitchBackendMpmBtn.addEventListener('click', () => actions.onPitchBackendChange('mpm'));
   refs.octaveBtn.addEventListener('click', () => actions.onToggleOctaveInvariant());
   refs.romanizationBtn.addEventListener('click', () => actions.onToggleRomanization());
 

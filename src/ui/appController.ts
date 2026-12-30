@@ -46,7 +46,9 @@ import {
 import {
   DEFAULT_OFFLINE_CLARITY_MIN,
   KaraokeScoringEngine,
+  disposeSwiftF0Worker,
   extractMelodyFromVocalStem,
+  extractMelodyFromVocalStemAsync,
   filterBarsToLyricWindows,
 } from '../pitch';
 import type {
@@ -55,6 +57,7 @@ import type {
   LyricsTrack,
   MicPitchSample,
   NoteBar,
+  PitchBackendId,
   SeparationModelId,
   SongMetadata,
   YouTubePlaybackStatus,
@@ -103,6 +106,7 @@ export const IOS_HIGH_MEMORY_GUARDRAIL_MESSAGE = 'This high-memory mode requires
 const YT_SYNC_INTERVAL_MS = 250;
 const YT_AMBIENT_FALLBACK_TIMEOUT_MS = 5000;
 const MELODY_CLARITY_STORAGE_KEY = 'mikrofun:melody-clarity-min';
+const PITCH_BACKEND_STORAGE_KEY = 'mikrofun:pitchBackend:v1';
 const AI_PRECISION_SYNC_STORAGE_KEY = 'mikrofun:aiPrecisionSync:v1';
 const LYRIC_OFFSET_STORAGE_PREFIX = 'mikrofun:lyricOffset:v1:';
 const LYRIC_OFFSET_LIMIT_MS = 15000;
@@ -148,6 +152,8 @@ export class KaraokeAppController {
   private aiPrecisionSyncEnabled = loadSavedAiPrecisionSync();
   private aiSyncModelCached = false;
   private melodyClarityMin = loadSavedMelodyClarity();
+  private pitchBackend: PitchBackendId = loadSavedPitchBackend();
+  private melodyReextractSeq = 0;
   private settingsOpen = false;
   private lyricUserOffsetMs = 0;
   private isScrubbing = false;
@@ -363,6 +369,7 @@ export class KaraokeAppController {
 
   public async destroy(): Promise<void> {
     cancelAnimationFrame(this.rafId);
+    this.melodyReextractSeq += 1;
     document.removeEventListener('click', this.handleDocumentClick);
     document.removeEventListener('keydown', this.handleDocumentKeyDown);
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
@@ -373,6 +380,7 @@ export class KaraokeAppController {
     this.micSession.stop();
     this.ytPlayer.destroy();
     this.pitchCanvas.destroy();
+    disposeSwiftF0Worker();
     await this.captureFlow.dispose();
     await this.playback.destroy();
   }
@@ -382,7 +390,9 @@ export class KaraokeAppController {
     this.refs.melodyClaritySlider.value = this.melodyClarityMin.toFixed(2);
     this.refs.melodyClarityValueEl.textContent = this.melodyClarityMin.toFixed(2);
     this.captureFlow.setMelodyClarityMin(this.melodyClarityMin);
+    this.captureFlow.setPitchBackend(this.pitchBackend);
     this.captureFlow.setAiPrecisionSyncEnabled(this.aiPrecisionSyncEnabled);
+    this.syncPitchBackendUi();
     this.syncAiPrecisionSettingsUi();
     this.syncGenerateLyricsModalState();
     void isCtcModelCached()
@@ -1448,13 +1458,18 @@ export class KaraokeAppController {
     this.refs.lyricOffsetResetBtn.classList.toggle('hidden', this.lyricUserOffsetMs === 0);
   }
 
-  /** Persist newly provided or Romaji-enriched lyrics back into browser Saved Songs storage. */
+  /** Persist newly provided or Romaji-enriched lyrics (and updated melody bars) back into Saved Songs storage. */
   private async persistActiveTrackLyrics(lyrics: LyricsTrack): Promise<void> {
+    await this.persistActiveTrackState(lyrics);
+  }
+
+  private async persistActiveTrackState(lyricsOverride?: LyricsTrack): Promise<void> {
     const metadata = this.activeSongMetadata;
     const buffers = this.activeTrackBuffers;
     if (!metadata || !buffers) {
       return;
     }
+    const effectiveLyrics = lyricsOverride ?? this.activeLyricsTrack ?? undefined;
     try {
       const instL = buffers.instrumental.getChannelData(0);
       const instR =
@@ -1469,13 +1484,25 @@ export class KaraokeAppController {
         instrumentalRight: instR,
         vocalLeft: vocL,
         vocalRight: vocR,
-        lyrics,
+        ...(effectiveLyrics ? { lyrics: effectiveLyrics } : {}),
         pitchBars: this.rawNoteBars.length > 0 ? this.rawNoteBars : this.activeNoteBars,
       });
       await this.refreshCacheUi(false);
     } catch {
       // Non-fatal: browser storage may be unavailable in private browsing.
     }
+  }
+
+  private syncPitchBackendUi(): void {
+    const isSwiftF0 = this.pitchBackend === 'swiftf0';
+    this.refs.pitchBackendSwiftF0Btn.setAttribute('aria-pressed', isSwiftF0 ? 'true' : 'false');
+    this.refs.pitchBackendMpmBtn.setAttribute('aria-pressed', isSwiftF0 ? 'false' : 'true');
+    this.refs.pitchBackendSwiftF0Btn.className = isSwiftF0
+      ? 'px-2.5 py-1 rounded-md bg-violet-600 text-white transition cursor-pointer'
+      : 'px-2.5 py-1 rounded-md text-zinc-400 hover:text-white transition cursor-pointer';
+    this.refs.pitchBackendMpmBtn.className = isSwiftF0
+      ? 'px-2.5 py-1 rounded-md text-zinc-400 hover:text-white transition cursor-pointer'
+      : 'px-2.5 py-1 rounded-md bg-violet-600 text-white transition cursor-pointer';
   }
 
   private refreshFastModeBarsForLyrics(track: LyricsTrack): void {
@@ -1494,22 +1521,44 @@ export class KaraokeAppController {
     this.setNoteBars(refreshed.bars, true);
   }
 
-  /** Re-extract raw Melody Ribbon bars live (~30 ms) when the user adjusts the Melody Clarity slider. */
-  private reextractActiveMelodyLive(): void {
-    if (!this.activeVocalMono16k || this.activeVocalMono16k.samples.length === 0) {
+  /** Re-extract raw Melody Ribbon bars using the selected pitch backend (SwiftF0 or MPM) & Melody Clarity. */
+  private async reextractActiveMelodyLive(persistToCache = false): Promise<void> {
+    const vocal = this.activeVocalMono16k;
+    if (!vocal || vocal.samples.length === 0) {
       return;
     }
-    const refreshed = extractMelodyFromVocalStem(
-      this.activeVocalMono16k.samples,
-      this.activeVocalMono16k.sampleRate,
+    const seq = ++this.melodyReextractSeq;
+    const targetSongId = this.activeSongMetadata?.id ?? null;
+    const backend = this.pitchBackend;
+    const refreshed = await extractMelodyFromVocalStemAsync(
+      vocal.samples,
+      vocal.sampleRate,
       0,
       {
+        backend,
         includeRapBars: !this.activeTrackIsFastMode,
         clarityMin: this.melodyClarityMin,
+        ...(this.activeTrackIsFastMode &&
+        this.activeLyricsTrack?.isSynced &&
+        this.activeLyricsTrack.lines.length > 0
+          ? { activeIntervals: this.activeLyricsTrack.lines }
+          : {}),
       },
     );
+    if (isIosDevice()) {
+      disposeSwiftF0Worker();
+    }
+    if (seq !== this.melodyReextractSeq) {
+      return;
+    }
+    if (targetSongId !== null && this.activeSongMetadata?.id !== targetSongId) {
+      return;
+    }
     this.rawNoteBars = refreshed.bars;
     this.applyEffectiveNoteBars(false);
+    if (persistToCache) {
+      void this.persistActiveTrackState();
+    }
   }
 
   private updateLyricsPresenceUi(hasLyrics: boolean): void {
@@ -1757,6 +1806,7 @@ export class KaraokeAppController {
   }
 
   private resetStageForNewSource(destroyYouTube = false): void {
+    this.melodyReextractSeq += 1;
     this.cancelAiPrecisionSync(false);
     this.cancelGenerateLyrics(false);
     this.offerSmartFallbackGenerate = false;
@@ -1966,6 +2016,16 @@ export class KaraokeAppController {
         this.setSettingsOpen(false);
         void this.startAiPrecisionSync(rawText);
       },
+      onPitchBackendChange: (backend) => {
+        if (this.pitchBackend === backend) return;
+        this.pitchBackend = backend;
+        savePitchBackend(backend);
+        this.captureFlow.setPitchBackend(backend);
+        this.syncPitchBackendUi();
+        if (this.activeVocalMono16k && this.activeVocalMono16k.samples.length > 0) {
+          void this.reextractActiveMelodyLive(true);
+        }
+      },
       onToggleOctaveInvariant: () => {
         this.octaveInvariant = !this.octaveInvariant;
         this.scoring.updateConfig({ octaveInvariant: this.octaveInvariant });
@@ -1991,7 +2051,7 @@ export class KaraokeAppController {
         this.melodyClarityMin = clamped;
         saveMelodyClarity(clamped);
         this.captureFlow.setMelodyClarityMin(clamped);
-        this.reextractActiveMelodyLive();
+        void this.reextractActiveMelodyLive(false);
       },
       onOpenLyricsModal: () => this.openLyricsPickerModal(),
       onOpenCacheModal: () => {
@@ -2162,6 +2222,25 @@ function loadSavedAiPrecisionSync(): boolean {
 function saveAiPrecisionSync(enabled: boolean): void {
   try {
     window.localStorage.setItem(AI_PRECISION_SYNC_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage quota / private browsing errors.
+  }
+}
+
+/** Load persisted offline pitch detection backend (`'swiftf0'` default, or `'mpm'`). */
+export function loadSavedPitchBackend(): PitchBackendId {
+  try {
+    const raw = window.localStorage.getItem(PITCH_BACKEND_STORAGE_KEY);
+    return raw === 'mpm' ? 'mpm' : 'swiftf0';
+  } catch {
+    return 'swiftf0';
+  }
+}
+
+/** Persist the user's offline pitch detection backend choice (`'swiftf0'` or `'mpm'`). */
+export function savePitchBackend(backend: PitchBackendId): void {
+  try {
+    window.localStorage.setItem(PITCH_BACKEND_STORAGE_KEY, backend);
   } catch {
     // Ignore storage quota / private browsing errors.
   }

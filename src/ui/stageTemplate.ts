@@ -330,6 +330,29 @@ function buildHeaderMarkup(): string {
                           class="hidden w-full px-2.5 py-1.5 rounded-lg border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-xs font-semibold text-emerald-100 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-emerald-500/15"
                         >Re-sync Current Song Now</button>
                       </div>
+
+                      <div class="pt-2.5 border-t border-white/10 space-y-1.5">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="text-zinc-200 font-medium">Pitch Detection</span>
+                          <div class="inline-flex rounded-lg bg-zinc-900/90 border border-white/10 p-0.5 text-xs font-semibold">
+                            <button
+                              type="button"
+                              data-testid="pitch-backend-swiftf0-btn"
+                              aria-pressed="true"
+                              class="px-2.5 py-1 rounded-md bg-violet-600 text-white transition cursor-pointer"
+                            >SwiftF0</button>
+                            <button
+                              type="button"
+                              data-testid="pitch-backend-mpm-btn"
+                              aria-pressed="false"
+                              class="px-2.5 py-1 rounded-md text-zinc-400 hover:text-white transition cursor-pointer"
+                            >MPM</button>
+                          </div>
+                        </div>
+                        <p class="px-1 text-[11px] text-zinc-400 leading-snug">
+                          SwiftF0 (default) tracks vocals accurately through reverb &amp; bleed; switch to MPM for classic lightweight waveform tracking.
+                        </p>
+                      </div>
                     </div>
                   </details>
                   <div class="pt-1.5 border-t border-white/10">
