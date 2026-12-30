@@ -8,6 +8,7 @@ import {
   MMS_FA_VOCAB,
   WHISPER_CACHE_NAME,
   WHISPER_MODEL_ID,
+  alignLyricsTrackWithCtcModel,
   alignPreparedLinesWithCtc,
   alignWordsWithCtc,
   applyOffsetToTrack,
@@ -1097,13 +1098,25 @@ describe('ctcAligner', () => {
       }),
     ).toBe(false);
 
-    // Rejects weak correlation or weak improvement (ballad with already-good sync)
+    // Rejects weak correlation without onset confirmation, or weak improvement (ballad with already-good sync)
     expect(
       shouldApplyAutoDriftShift({
         drift: {
           ...strongPositiveMvDrift,
           correlationAtBest: 0.44,
           correlationImprovement: 0.2,
+        },
+        lines: fullSongLines,
+        audioDurationSec: 200,
+        firstVocalOnsetSec: null,
+      }),
+    ).toBe(false);
+    expect(
+      shouldApplyAutoDriftShift({
+        drift: {
+          ...strongPositiveMvDrift,
+          correlationAtBest: 0.39,
+          correlationImprovement: 0.22,
         },
         lines: fullSongLines,
         audioDurationSec: 200,
@@ -1144,6 +1157,266 @@ describe('ctcAligner', () => {
         firstVocalOnsetSec: 15.0,
       }),
     ).toBe(false);
+  });
+
+  it('keeps p5 silence floor accurate on 86% voiced dense-rap vocals and recovers +2720 ms drift cleanly', () => {
+    // 50 consecutive 2.0 s bars (120 BPM rap) where voiced phrases span 1.72 s per bar (~86% active),
+    // shifted by +2.72 s (MV intro offset) with realistic dynamic variation inside voiced bars.
+    const sr = 16000;
+    const durSec = 112.0;
+    const rapLines: LyricLine[] = [];
+    for (let bar = 0; bar < 50; bar++) {
+      const start = 0.2 + bar * 2.0;
+      const end = start + 1.72;
+      rapLines.push({ start, end, text: `Bar ${bar + 1} rap line`, words: [] });
+    }
+    const shiftSec = 2.72;
+    const stem = new Float32Array(Math.round(durSec * sr));
+    for (const ln of rapLines) {
+      const s0 = Math.max(0, Math.round((ln.start + shiftSec) * sr));
+      const s1 = Math.min(stem.length, Math.round((ln.end + shiftSec) * sr));
+      for (let i = s0; i < s1; i++) {
+        // Modulated rap vocal dynamics so p15 would sit inside vocals while p5 sits in silence
+        const dyn = 0.14 + 0.28 * Math.abs(Math.sin(i / (sr * 0.08)));
+        stem[i] = dyn * Math.sin(i * 0.27);
+      }
+    }
+
+    const vad = computeVocalActivityMask(stem);
+    expect(vad.activeRatio).toBeGreaterThan(0.75);
+    expect(vad.activeRatio).toBeLessThan(0.95);
+
+    const drift = detectLyricsDrift(stem, rapLines);
+    expect(Math.abs(drift.estimatedOffsetMs - 2720)).toBeLessThanOrEqual(40);
+    expect(drift.correlationAtBest).toBeGreaterThan(0.8);
+    expect(drift.recommendedMode).toBe('shifted_windowed_ctc');
+
+    const onset = findFirstVocalOnsetSec(stem);
+    expect(onset).not.toBeNull();
+    expect(
+      shouldApplyAutoDriftShift({
+        drift,
+        lines: rapLines,
+        audioDurationSec: durSec,
+        firstVocalOnsetSec: onset,
+      }),
+    ).toBe(true);
+  });
+
+  it('bypasses onset veto on overwhelming correlation, accepts onset-confirmed dense-rap shifts, and allows >= 20 s partial clips', () => {
+    const rapLines: LyricLine[] = Array.from({ length: 40 }, (_, i) => ({
+      start: 0.22 + i * 2.0,
+      end: 1.85 + i * 2.0,
+      text: `Rap line ${i + 1}`,
+      words: [],
+    }));
+
+    // 1. Overwhelming correlation (>= 0.65, imp >= 0.25) bypasses onset veto when MV intro sound hits at 0.0 s
+    expect(
+      shouldApplyAutoDriftShift({
+        drift: {
+          estimatedOffsetMs: 3000,
+          correlationAtZero: 0.1,
+          correlationAtBest: 0.72,
+          correlationImprovement: 0.62,
+          recommendedMode: 'shifted_windowed_ctc',
+          reason: 'MV intro offset with intro sound effect',
+        },
+        lines: rapLines,
+        audioDurationSec: 126.3,
+        firstVocalOnsetSec: 0.0,
+      }),
+    ).toBe(true);
+
+    // 2. Dense-rap onset-confirmed shift (corr 0.44 >= 0.42, imp 0.24 >= 0.20, origErr=2.72 >= 1.5, shiftedErr=0 <= 0.6)
+    expect(
+      shouldApplyAutoDriftShift({
+        drift: {
+          estimatedOffsetMs: 2720,
+          correlationAtZero: 0.2,
+          correlationAtBest: 0.44,
+          correlationImprovement: 0.24,
+          recommendedMode: 'shifted_windowed_ctc',
+          reason: 'Dense-rap shift confirmed by vocal onset',
+        },
+        lines: rapLines,
+        audioDurationSec: 126.3,
+        firstVocalOnsetSec: 2.94,
+      }),
+    ).toBe(true);
+
+    // 3. Early-stopped partial clip (25 s >= 20 s) with >= 3 in-window lines & strong correlation is accepted
+    expect(
+      shouldApplyAutoDriftShift({
+        drift: {
+          estimatedOffsetMs: 2720,
+          correlationAtZero: 0.12,
+          correlationAtBest: 0.68,
+          correlationImprovement: 0.56,
+          recommendedMode: 'shifted_windowed_ctc',
+          reason: 'Partial 25 s clip strong drift match',
+        },
+        lines: rapLines,
+        audioDurationSec: 25.0,
+        firstVocalOnsetSec: 2.94,
+      }),
+    ).toBe(true);
+
+    // 4. Ultra-short clip (< 20 s) is still rejected
+    expect(
+      shouldApplyAutoDriftShift({
+        drift: {
+          estimatedOffsetMs: 2720,
+          correlationAtZero: 0.12,
+          correlationAtBest: 0.78,
+          correlationImprovement: 0.66,
+          recommendedMode: 'shifted_windowed_ctc',
+          reason: 'Too short clip',
+        },
+        lines: rapLines,
+        audioDurationSec: 15.0,
+        firstVocalOnsetSec: 2.94,
+      }),
+    ).toBe(false);
+  });
+
+  it('plans 12 s mobile CTC chunks with 2 s overlap to reduce attention RAM ~5x vs 28 s desktop chunks', () => {
+    const mobileSlices = planAudioChunks(36 * 16000, 16000, 12.0, 2.0);
+    expect(mobileSlices).toHaveLength(4);
+    expect(mobileSlices[0]).toEqual({
+      index: 0,
+      startSample: 0,
+      endSample: 12 * 16000,
+      trimLeftSec: 0,
+      trimRightSec: 1,
+    });
+    expect(mobileSlices[1]).toEqual({
+      index: 1,
+      startSample: 10 * 16000,
+      endSample: 22 * 16000,
+      trimLeftSec: 1,
+      trimRightSec: 1,
+    });
+    expect(mobileSlices[2]).toEqual({
+      index: 2,
+      startSample: 20 * 16000,
+      endSample: 32 * 16000,
+      trimLeftSec: 1,
+      trimRightSec: 1,
+    });
+    expect(mobileSlices[3]).toEqual({
+      index: 3,
+      startSample: 30 * 16000,
+      endSample: 36 * 16000,
+      trimLeftSec: 1,
+      trimRightSec: 0,
+    });
+  });
+
+  it('forwards mobile chunkSec=12 to the CTC worker and always terminates the worker on success and error', async () => {
+    const capturedRequests: Array<{ readonly type: string; readonly chunkSec?: number }> = [];
+    let terminateCount = 0;
+    let shouldFail = false;
+
+    class MockCtcWorker {
+      private listeners = new Map<string, Set<(ev: Event) => void>>();
+
+      public addEventListener(type: string, cb: (ev: Event) => void): void {
+        const set = this.listeners.get(type) ?? new Set<(ev: Event) => void>();
+        set.add(cb);
+        this.listeners.set(type, set);
+      }
+
+      public removeEventListener(type: string, cb: (ev: Event) => void): void {
+        this.listeners.get(type)?.delete(cb);
+      }
+
+      public postMessage(msg: { readonly type: string; readonly requestId: number; readonly chunkSec?: number }): void {
+        capturedRequests.push({
+          type: msg.type,
+          ...(msg.chunkSec !== undefined ? { chunkSec: msg.chunkSec } : {}),
+        });
+        queueMicrotask(() => {
+          const handlers = this.listeners.get('message');
+          if (!handlers) return;
+          if (msg.type === 'dispose') {
+            for (const h of handlers) {
+              h({ data: { type: 'disposed', requestId: msg.requestId } } as unknown as Event);
+            }
+            return;
+          }
+          if (msg.type === 'align') {
+            if (shouldFail) {
+              for (const h of handlers) {
+                h({
+                  data: { type: 'error', requestId: msg.requestId, message: 'Simulated OOM' },
+                } as unknown as Event);
+              }
+              return;
+            }
+            // Minimal valid 12-frame emission matrix matching "hi"
+            const seq = ['-', '-', 'h', 'h', 'h', '-', 'i', 'i', 'i', '-', '-', '-'];
+            const flatLogProbs = new Float32Array(seq.length * 28);
+            for (let f = 0; f < seq.length; f++) {
+              const tok = seq[f] ?? '-';
+              const active = MMS_FA_VOCAB[tok] ?? 0;
+              for (let v = 0; v < 28; v++) {
+                flatLogProbs[f * 28 + v] = Math.log(v === active ? 0.9 : 0.1 / 27);
+              }
+            }
+            for (const h of handlers) {
+              h({
+                data: {
+                  type: 'emissions',
+                  requestId: msg.requestId,
+                  flatLogProbs,
+                  numFrames: seq.length,
+                  vocabSize: 28,
+                  frameDurationSec: 0.02,
+                },
+              } as unknown as Event);
+            }
+          }
+        });
+      }
+
+      public terminate(): void {
+        terminateCount++;
+      }
+    }
+
+    const g = globalThis as unknown as { Worker?: unknown };
+    const prevWorker = g.Worker;
+    g.Worker = MockCtcWorker;
+    try {
+      const vocal = new Float32Array(16000);
+      const track = await alignLyricsTrackWithCtcModel({
+        plainOrRawText: 'hi',
+        vocalMono16k: vocal,
+        sampleRate: 16000,
+        durationSec: 1.0,
+        chunkSec: 12.0,
+      });
+      expect(track.isSynced).toBe(true);
+      expect(track.hasWordSync).toBe(true);
+      expect(track.lines).toHaveLength(1);
+      expect(capturedRequests.some((r) => r.type === 'align' && r.chunkSec === 12.0)).toBe(true);
+      expect(terminateCount).toBe(1);
+
+      shouldFail = true;
+      await expect(
+        alignLyricsTrackWithCtcModel({
+          plainOrRawText: 'hi',
+          vocalMono16k: vocal,
+          sampleRate: 16000,
+          durationSec: 1.0,
+          chunkSec: 12.0,
+        }),
+      ).rejects.toThrow('Simulated OOM');
+      expect(terminateCount).toBe(2);
+    } finally {
+      g.Worker = prevWorker;
+    }
   });
 
   it('performs exact expanded-state CTC Viterbi alignment enforcing repeat-token blanks & Hangul romanization', () => {

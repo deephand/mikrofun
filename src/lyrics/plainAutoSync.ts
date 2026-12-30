@@ -2,7 +2,7 @@
  * 0 MB Vocal-Activity (VAD) Auto-Sync for user-pasted plain-text lyrics.
  *
  * Computes a bleed-adaptive short-window RMS vocal activity mask (`20 ms` frames,
- * `p15` bleed floor, `250 ms` hangover bridging) to extract contiguous singing spans,
+ * `p5` bleed floor, `420 ms` hangover bridging) to extract contiguous singing spans,
  * then maps plain-text lyric lines proportionally by syllable/character weight across
  * those active spans—skipping silent intros and instrumental interludes cleanly—and
  * interpolates per-word timings via `interpolateLineWords()` for smooth 60 fps sweeps.
@@ -94,7 +94,7 @@ function estimateLineWeight(text: string): number {
 /**
  * Detect contiguous active singing spans `[{ start, end }]` from a mono vocal stem.
  *
- * Uses `20 ms` RMS windows (`10 ms` hop), `p15` bleed-floor adaptation, `420 ms`
+ * Uses `20 ms` RMS windows (`10 ms` hop), `p5` bleed-floor adaptation, `420 ms`
  * hangover bridging (keeping emotional/comma breaths inside a ballad line glued),
  * and isolated short/faint bleed-blip filtering so piano intros and guitar solos
  * never steal lyric lines.
@@ -142,13 +142,14 @@ export function detectVocalSpans(
     return [];
   }
 
-  const p15 = percentile(rms, 15);
+  const p5 = percentile(rms, 5);
   const relThresh = p95 * Math.pow(10, -REL_DB_BELOW_P95 / 20);
   let threshold = Math.max(MIN_ABS_RMS, relThresh);
 
-  // Bleed-adaptive noise floor: prevents continuous backing bleed from collapsing VAD.
-  if (p15 > relThresh && p95 > p15 * 1.35) {
-    const bleedThresh = Math.min(0.65 * p95, p15 + 0.3 * (p95 - p15));
+  // Bleed-adaptive noise floor: prevents continuous backing bleed from collapsing VAD
+  // while keeping dense rap stems (75–88% voiced) from falsely raising the floor.
+  if (p5 > relThresh && p95 > p5 * 1.35) {
+    const bleedThresh = Math.min(0.65 * p95, p5 + 0.3 * (p95 - p5));
     threshold = Math.max(threshold, bleedThresh);
   }
 
@@ -380,7 +381,7 @@ function distributeLinesAcrossSpans(
  * Auto-sync pasted plain-text lyrics to a separated mono vocal stem using 0 MB RMS VAD.
  *
  * - Strips blank lines and section headers (`[Verse 1]`, `[Chorus]`, `[Nakarat]`, etc.).
- * - Detects active vocal spans with `p15` bleed-floor adaptation and `250 ms` hangover.
+ * - Detects active vocal spans with `p5` bleed-floor adaptation and `250 ms` hangover.
  * - Maps lines proportionally by character/word weight across active spans, skipping
  *   silent intros and instrumental interludes cleanly.
  * - Falls back to weighted uniform pacing across `[0.05 * dur, 0.95 * dur]` if the

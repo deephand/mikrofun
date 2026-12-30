@@ -1,5 +1,5 @@
 /**
- * Vocal-activity masking (with p15 bleed-floor adaptation), cross-correlation drift detection,
+ * Vocal-activity masking (with p5 bleed-floor adaptation), cross-correlation drift detection,
  * and exact expanded-state CTC Viterbi forced alignment in pure TypeScript.
  */
 
@@ -44,10 +44,11 @@ function percentile(values: Float32Array, q: number): number {
 /**
  * Compute an O(N) sliding-window RMS envelope and binary vocal-activity mask on 16 kHz mono PCM.
  *
- * Includes **p15 bleed-floor adaptation**: on clean separated stems, `p15` sits near zero so the
- * standard `-26 dB below p95` threshold captures soft breaths and singing. On moderate-bleed stems
- * (e.g. `~-9 dB` backing bleed or Mid/Side DSP), `p15` rises above `relThresh`, so the threshold
- * adapts to `min(0.65 * p95, p15 + 0.30 * (p95 - p15))` to prevent VAD collapse (`activeRatio = 1.0`).
+ * Includes **p5 bleed-floor adaptation**: on clean separated stems (including dense 75–88% voiced
+ * rap tracks), `p5` sits near zero so the standard `-26 dB below p95` threshold captures soft
+ * breaths and singing. On continuous-bleed stems (e.g. `~-9 dB` backing bleed or Mid/Side DSP),
+ * `p5` rises above `relThresh`, so the threshold adapts to `min(0.65 * p95, p5 + 0.30 * (p95 - p5))`
+ * to prevent VAD collapse (`activeRatio = 1.0`).
  */
 export function computeVocalActivityMask(
   mono16k: Float32Array,
@@ -87,12 +88,12 @@ export function computeVocalActivityMask(
   }
 
   const p95 = percentile(rms, 95);
-  const p15 = percentile(rms, 15);
+  const p5 = percentile(rms, 5);
   const relThresh = p95 * Math.pow(10, -26 / 20);
   let threshold = Math.max(0.005, relThresh);
 
-  if (p15 > relThresh && p95 > p15 * 1.35) {
-    const bleedThresh = Math.min(0.65 * p95, p15 + 0.3 * (p95 - p15));
+  if (p5 > relThresh && p95 > p5 * 1.35) {
+    const bleedThresh = Math.min(0.65 * p95, p5 + 0.3 * (p95 - p5));
     threshold = Math.max(threshold, bleedThresh);
   }
 
@@ -340,9 +341,10 @@ export function findFirstVocalOnsetSec(
  * Safety guard deciding whether an automatic global drift shift from `detectLyricsDrift`
  * should actually be applied to LRCLIB timestamps.
  *
- * Prevents partial `Stop & Sing Now` captures, noisy ballads, or weak cross-correlation
- * artifacts from corrupting already-accurate LRCLIB timings while preserving legitimate
- * MV intro shifts.
+ * Prevents ultra-short clips (`< 20 s`), noisy ballads, or weak cross-correlation artifacts
+ * from corrupting already-accurate LRCLIB timings while preserving legitimate MV intro
+ * shifts, dense-rap shifts confirmed by vocal onset, and early-stopped partial clips (`>= 20 s`)
+ * whose in-window lines match strongly.
  */
 export function shouldApplyAutoDriftShift(params: AutoDriftShiftGuardParams): boolean {
   const { drift, lines, audioDurationSec, firstVocalOnsetSec } = params;
@@ -356,30 +358,65 @@ export function shouldApplyAutoDriftShift(params: AutoDriftShiftGuardParams): bo
   if (lines.length === 0) {
     return false;
   }
-
-  // Audio coverage check: reject partial clips that cover < 45 s or < 60% of the lyric timeline.
-  const lastLine = lines[lines.length - 1];
-  const lastLineEnd = lastLine ? Math.max(lastLine.end, lastLine.start) : 0;
-  if (
-    !Number.isFinite(audioDurationSec) ||
-    audioDurationSec < 45 ||
-    audioDurationSec < lastLineEnd * 0.6
-  ) {
+  if (!Number.isFinite(audioDurationSec) || audioDurationSec < 20) {
     return false;
   }
 
-  // Strong correlation proof: never over-shift already-good LRCLIB sync on a noisy stem.
-  if (drift.correlationAtBest < 0.48 || drift.correlationImprovement < 0.14) {
+  const firstLine = lines[0];
+  const lastLine = lines[lines.length - 1];
+  const lastLineEnd = lastLine ? Math.max(lastLine.end, lastLine.start) : 0;
+
+  const hasOnset =
+    firstVocalOnsetSec !== null && Number.isFinite(firstVocalOnsetSec) && firstLine !== undefined;
+  const origErr = hasOnset ? Math.abs(firstLine.start - firstVocalOnsetSec) : Number.NaN;
+  const shiftedStart = hasOnset
+    ? firstLine.start + drift.estimatedOffsetMs / 1000
+    : Number.NaN;
+  const shiftedErr = hasOnset ? Math.abs(shiftedStart - firstVocalOnsetSec) : Number.NaN;
+
+  const onsetStronglyConfirms =
+    hasOnset && origErr >= 1.5 && shiftedErr <= 0.6 && shiftedErr < origErr * 0.4;
+
+  const hasOverwhelmingCorrelation =
+    drift.correlationAtBest >= 0.65 && drift.correlationImprovement >= 0.25;
+
+  // Strong correlation proof: standard gate (>= 0.48, imp >= 0.14) OR dense-rap gate
+  // (>= 0.42, imp >= 0.20) when vocal onset alignment strongly confirms the shift.
+  const passesStandardCorrelation =
+    drift.correlationAtBest >= 0.48 && drift.correlationImprovement >= 0.14;
+  const passesDenseRapOnsetCorrelation =
+    onsetStronglyConfirms &&
+    drift.correlationAtBest >= 0.42 &&
+    drift.correlationImprovement >= 0.2;
+
+  if (!passesStandardCorrelation && !passesDenseRapOnsetCorrelation) {
     return false;
+  }
+
+  // Audio coverage check: full tracks (>= 45 s and >= 60% of lyric timeline) pass directly.
+  // Early-stopped partial clips (>= 20 s) pass when at least 3 lyric lines sit inside
+  // [0, audioDurationSec] (both unshifted and shifted) with strong correlation proof.
+  const isPartialClip = audioDurationSec < 45 || audioDurationSec < lastLineEnd * 0.6;
+  if (isPartialClip) {
+    const shiftSec = drift.estimatedOffsetMs / 1000;
+    let linesInClip = 0;
+    for (const ln of lines) {
+      if (ln.start < audioDurationSec && ln.start + shiftSec < audioDurationSec) {
+        linesInClip++;
+      }
+    }
+    const strongPartialProof =
+      (drift.correlationAtBest >= 0.55 && drift.correlationImprovement >= 0.2) ||
+      passesDenseRapOnsetCorrelation;
+    if (linesInClip < 3 || !strongPartialProof) {
+      return false;
+    }
   }
 
   // First-vocal-onset sanity check: shift must not push Line 1 > 2.5 s before the singer
-  // starts, nor worsen Line 1's alignment against the first detected vocal onset.
-  const firstLine = lines[0];
-  if (firstVocalOnsetSec !== null && Number.isFinite(firstVocalOnsetSec) && firstLine) {
-    const origErr = Math.abs(firstLine.start - firstVocalOnsetSec);
-    const shiftedStart = firstLine.start + drift.estimatedOffsetMs / 1000;
-    const shiftedErr = Math.abs(shiftedStart - firstVocalOnsetSec);
+  // starts, nor worsen Line 1's alignment against the first detected vocal onset — unless
+  // full-track cross-correlation proof is overwhelming (e.g. MV intro skit/ad-lib at 0..3 s).
+  if (hasOnset && !hasOverwhelmingCorrelation) {
     if (shiftedStart < firstVocalOnsetSec - 2.5) {
       return false;
     }

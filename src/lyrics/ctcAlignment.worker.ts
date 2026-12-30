@@ -1,13 +1,14 @@
 /**
- * Dedicated Web Worker for memory-safe chunked `mms_fa_uint8.onnx` CTC forced alignment.
+ * Dedicated Web Worker for iOS-safe, memory-safe chunked `mms_fa_uint8.onnx` CTC forced alignment.
  *
- * - Downloads `mms_fa_uint8.onnx` (~303 MB, Apache/CC-BY-NC-4.0) with streaming byte
- *   progress and persists it in Cache API (`mikrofun-models-v1`).
- * - Runs single-threaded ONNX Runtime Web WASM (`ort.env.wasm.numThreads = 1`, zero
- *   COOP/COEP headers required so YouTube IFrame & GitHub Pages work cleanly).
- * - Slices 16 kHz mono vocals into ~28 s chunks with 2.0 s overlap, trims 1.0 s from
- *   interior seams, and transfers packed `[numFrames, 28]` log-probabilities zero-copy
- *   back to the main thread for exact Viterbi CTC alignment.
+ * - Downloads `mms_fa_uint8.onnx` (~303 MB, Apache/CC-BY-NC-4.0) directly into a single
+ *   pre-allocated `Uint8Array` (when `Content-Length` is known) to avoid a 2x concat RAM spike,
+ *   and persists it in Cache API (`mikrofun-models-v1`).
+ * - Runs lean single-threaded `onnxruntime-web/wasm` (`numThreads = 1`, `simd = true`,
+ *   `enableCpuMemArena = false`, `enableMemPattern = false`, zero COOP/COEP headers).
+ * - Slices 16 kHz mono vocals into ~28 s desktop / ~12 s mobile chunks with 2.0 s overlap,
+ *   trims 1.0 s from interior seams, and transfers packed `[numFrames, 28]` log-probabilities
+ *   zero-copy back to the main thread for exact Viterbi CTC alignment.
  */
 
 import {
@@ -23,6 +24,7 @@ export const DEFAULT_CTC_MODEL_URL =
 
 const DOWNLOAD_PROGRESS_THROTTLE_MS = 100;
 const CHUNK_SEC = 28.0;
+const MIN_CHUNK_SEC = 6.0;
 const OVERLAP_SEC = 2.0;
 const TARGET_SAMPLE_RATE = 16000;
 
@@ -44,6 +46,7 @@ export type CtcWorkerRequest =
       readonly vocalMono16k: Float32Array;
       readonly sampleRate: number;
       readonly durationSec: number;
+      readonly chunkSec?: number;
     }
   | {
       readonly type: 'abort';
@@ -201,6 +204,8 @@ async function loadCtcModelBytes(requestId: number, modelUrl: string): Promise<U
       });
     } else {
       const reader = response.body.getReader();
+      let preallocated: Uint8Array | null =
+        totalBytes !== undefined && totalBytes > 0 ? new Uint8Array(totalBytes) : null;
       const chunks: Uint8Array[] = [];
       let loadedBytes = 0;
       let lastEmitMs = performance.now();
@@ -215,7 +220,20 @@ async function loadCtcModelBytes(requestId: number, modelUrl: string): Promise<U
         if (!value || value.byteLength === 0) {
           continue;
         }
-        chunks.push(value);
+        if (preallocated !== null) {
+          if (loadedBytes + value.byteLength <= preallocated.byteLength) {
+            preallocated.set(value, loadedBytes);
+          } else {
+            // Content-Length underestimated decompressed size; spill safely to chunk list once.
+            if (loadedBytes > 0) {
+              chunks.push(preallocated.slice(0, loadedBytes));
+            }
+            preallocated = null;
+            chunks.push(value);
+          }
+        } else {
+          chunks.push(value);
+        }
         loadedBytes += value.byteLength;
 
         const now = performance.now();
@@ -252,11 +270,20 @@ async function loadCtcModelBytes(requestId: number, modelUrl: string): Promise<U
         });
       }
 
-      modelBytes = new Uint8Array(loadedBytes);
-      let offset = 0;
-      for (const part of chunks) {
-        modelBytes.set(part, offset);
-        offset += part.byteLength;
+      if (preallocated !== null) {
+        modelBytes =
+          loadedBytes === preallocated.byteLength
+            ? preallocated
+            : preallocated.slice(0, loadedBytes);
+        preallocated = null;
+      } else {
+        modelBytes = new Uint8Array(loadedBytes);
+        let offset = 0;
+        for (const part of chunks) {
+          modelBytes.set(part, offset);
+          offset += part.byteLength;
+        }
+        chunks.length = 0;
       }
     }
 
@@ -302,24 +329,35 @@ async function ensureSession(requestId: number, modelUrl: string): Promise<OrtSe
   }
   await releaseSession();
 
-  const modelBytes = await loadCtcModelBytes(requestId, modelUrl);
+  let modelBytes: Uint8Array | null = await loadCtcModelBytes(requestId, modelUrl);
+  const modelByteLength = modelBytes.byteLength;
   throwIfAborted(requestId);
 
   postProgress(requestId, {
     phase: 'compiling',
-    loadedBytes: modelBytes.byteLength,
-    totalBytes: modelBytes.byteLength,
+    loadedBytes: modelByteLength,
+    totalBytes: modelByteLength,
     percent: 100,
-    message: 'Initializing AI Precision Sync WASM runtime…',
+    message: 'Preparing AI Precision Sync…',
   });
 
-  const ort = await import('onnxruntime-web');
-  // Single-threaded WASM avoids SharedArrayBuffer / COOP-COEP requirements on GitHub Pages & YouTube embeds.
+  // Load lean 15 MB `onnxruntime-web/wasm` runtime (no 29.5 MB WebGPU JSEP binary, no COOP/COEP).
+  const ort = await import('onnxruntime-web/wasm');
   ort.env.wasm.numThreads = 1;
+  ort.env.wasm.simd = true;
 
-  const session = await ort.InferenceSession.create(modelBytes, {
-    executionProviders: ['wasm'],
-  });
+  let session: Awaited<ReturnType<typeof ort.InferenceSession.create>>;
+  try {
+    session = await ort.InferenceSession.create(modelBytes, {
+      executionProviders: ['wasm'],
+      enableCpuMemArena: false,
+      enableMemPattern: false,
+      graphOptimizationLevel: 'extended',
+    });
+  } finally {
+    // Drop reference to the ~303 MB raw ONNX buffer immediately so iOS/mobile GC can reclaim it.
+    modelBytes = null;
+  }
   throwIfAborted(requestId);
 
   ortSession = session as unknown as OrtSessionLike;
@@ -363,6 +401,7 @@ async function handleAlign(
   vocalMono: Float32Array,
   sampleRate: number,
   durationSec: number,
+  chunkSec?: number,
 ): Promise<void> {
   const mono16k =
     sampleRate === TARGET_SAMPLE_RATE
@@ -377,12 +416,21 @@ async function handleAlign(
   const session = await ensureSession(requestId, modelUrl);
   const TensorCtor = ortTensorCtor;
   if (!TensorCtor) {
-    throw new Error('ONNX Runtime Tensor constructor unavailable.');
+    throw new Error('AI Precision Sync runtime unavailable.');
   }
 
   const inputName = session.inputNames[0] ?? 'waveform';
   const outputName = session.outputNames[0] ?? 'log_probs';
-  const slices = planAudioChunks(mono16k.length, TARGET_SAMPLE_RATE, CHUNK_SEC, OVERLAP_SEC);
+  const effectiveChunkSec =
+    chunkSec !== undefined && Number.isFinite(chunkSec) && chunkSec >= MIN_CHUNK_SEC
+      ? chunkSec
+      : CHUNK_SEC;
+  const slices = planAudioChunks(
+    mono16k.length,
+    TARGET_SAMPLE_RATE,
+    effectiveChunkSec,
+    OVERLAP_SEC,
+  );
   const chunkEmissions: CtcChunkEmission[] = [];
 
   for (let i = 0; i < slices.length; i++) {
@@ -404,7 +452,7 @@ async function handleAlign(
       const outputs = await session.run({ [inputName]: inputTensor });
       outputTensor = outputs[outputName] ?? Object.values(outputs)[0];
       if (!outputTensor) {
-        throw new Error('MMS-FA ONNX model returned no output tensor.');
+        throw new Error('AI Precision Sync produced no alignment output.');
       }
       const dims = outputTensor.dims;
       const numFrames = dims.length >= 3 ? (dims[1] ?? 0) : (dims[0] ?? 0);
@@ -500,6 +548,7 @@ workerScope.onmessage = (event: MessageEvent<CtcWorkerRequest>): void => {
       msg.vocalMono16k,
       msg.sampleRate,
       msg.durationSec,
+      msg.chunkSec,
     ).catch((err: unknown) => {
       const isAbort =
         abortedRequests.has(msg.requestId) ||

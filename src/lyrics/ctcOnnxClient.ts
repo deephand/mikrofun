@@ -35,6 +35,7 @@ export interface AlignLyricsWithCtcParams {
   readonly vocalMono16k: Float32Array;
   readonly sampleRate: number;
   readonly durationSec: number;
+  readonly chunkSec?: number;
   readonly modelUrl?: string;
   readonly onProgress?: (progress: CtcAlignProgress) => void;
   readonly signal?: AbortSignal;
@@ -153,6 +154,7 @@ async function runWorkerEmissions(
     readonly vocalMono16k: Float32Array;
     readonly sampleRate: number;
     readonly durationSec: number;
+    readonly chunkSec?: number;
     readonly onProgress?: (progress: CtcAlignProgress) => void;
     readonly signal?: AbortSignal;
   },
@@ -256,6 +258,7 @@ async function runWorkerEmissions(
           vocalMono16k: transferableAudio,
           sampleRate: params.sampleRate,
           durationSec: params.durationSec,
+          ...(params.chunkSec !== undefined ? { chunkSec: params.chunkSec } : {}),
         };
         worker.postMessage(alignReq, [transferableAudio.buffer]);
       },
@@ -302,6 +305,7 @@ export async function alignLyricsTrackWithCtcModel(
     vocalMono16k: params.vocalMono16k,
     sampleRate: params.sampleRate,
     durationSec: effectiveDurationSec,
+    ...(params.chunkSec !== undefined ? { chunkSec: params.chunkSec } : {}),
     ...(params.onProgress ? { onProgress: params.onProgress } : {}),
     ...(params.signal ? { signal: params.signal } : {}),
   });
