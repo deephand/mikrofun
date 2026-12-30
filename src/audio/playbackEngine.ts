@@ -518,13 +518,23 @@ export class KaraokePlaybackEngine {
     }
   }
 
-  /** Stop playback, release all audio nodes, and close the AudioContext. */
-  async destroy(): Promise<void> {
+  /**
+   * Stop active playback and release all loaded full-track and streaming `AudioBuffer`s
+   * while keeping the unlocked `AudioContext` and gain graph alive for the next song
+   * (saves ~180 MB RAM when switching songs on iPhone without losing iOS Safari audio unlock).
+   */
+  clearTrack(): void {
     this.stopAllSources();
     this.clearStreamingState();
     this.fullBuffers = null;
     this.isPlaying = false;
+    this.playStartCtxTime = 0;
     this.pausedOffsetSec = 0;
+  }
+
+  /** Stop playback, release all audio nodes, and close the AudioContext. */
+  async destroy(): Promise<void> {
+    this.clearTrack();
 
     if (this.ctx && this.ctx.state !== 'closed') {
       await this.ctx.close().catch(() => undefined);

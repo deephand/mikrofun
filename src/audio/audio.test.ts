@@ -2464,5 +2464,118 @@ describe('iPhone Crash Cure (#1) — 64-frame MDX patching, STFT/segmenter, iOS 
       }
     }
   });
+
+  it('clearTrack() stops playback, zeroes time/duration, drops old buffers, and keeps AudioContext reusable', async () => {
+    const globalAudio = globalThis as unknown as { AudioContext?: unknown };
+    const origAudioContext = globalAudio.AudioContext;
+
+    let ctxConstructCount = 0;
+    let closeCount = 0;
+    let createdSources = 0;
+    let stoppedSources = 0;
+    let disconnectedSources = 0;
+    let mockCurrentTime = 1.0;
+
+    globalAudio.AudioContext = class MockClearTrackAudioContext {
+      state = 'running';
+      destination = {};
+      constructor() {
+        ctxConstructCount += 1;
+      }
+      get currentTime(): number {
+        return mockCurrentTime;
+      }
+      createGain(): GainNode {
+        return {
+          gain: {
+            value: 1,
+            cancelScheduledValues: () => undefined,
+            setValueAtTime: () => undefined,
+            linearRampToValueAtTime: () => undefined,
+          },
+          connect: () => undefined,
+        } as unknown as GainNode;
+      }
+      createBufferSource(): AudioBufferSourceNode {
+        createdSources += 1;
+        return {
+          buffer: null,
+          connect: () => undefined,
+          start: () => undefined,
+          stop: () => {
+            stoppedSources += 1;
+          },
+          disconnect: () => {
+            disconnectedSources += 1;
+          },
+          onended: null,
+        } as unknown as AudioBufferSourceNode;
+      }
+      async resume(): Promise<void> {
+        this.state = 'running';
+      }
+      async close(): Promise<void> {
+        closeCount += 1;
+        this.state = 'closed';
+      }
+    };
+
+    const makeMockBuffer = (durationSec: number): AudioBuffer =>
+      ({
+        numberOfChannels: 2,
+        length: Math.round(durationSec * 44100),
+        sampleRate: 44100,
+        duration: durationSec,
+        getChannelData: () => new Float32Array(1),
+      }) as unknown as AudioBuffer;
+
+    try {
+      const engine = new KaraokePlaybackEngine();
+      const songABuf = makeMockBuffer(120);
+      engine.loadFromBuffers({ instrumental: songABuf, vocals: songABuf, original: songABuf });
+      await engine.play();
+
+      // Advance clock so song A is actively playing past 0:00
+      mockCurrentTime = 6.02;
+      expect(engine.getIsPlaying()).toBe(true);
+      expect(engine.getDuration()).toBe(120);
+      expect(engine.getCurrentTime()).toBeCloseTo(5.0, 2);
+      expect(createdSources).toBe(3);
+
+      // clearTrack() stops all 3 active sources, resets playhead/duration/isPlaying, and keeps AudioContext open
+      engine.clearTrack();
+      expect(stoppedSources).toBe(3);
+      expect(disconnectedSources).toBe(3);
+      expect(engine.getIsPlaying()).toBe(false);
+      expect(engine.getCurrentTime()).toBe(0);
+      expect(engine.getDuration()).toBe(0);
+      expect(engine.getBufferAheadSec()).toBe(0);
+      expect(closeCount).toBe(0);
+
+      // Calling play() after clearTrack() must NOT replay Song A
+      await engine.play();
+      expect(engine.getIsPlaying()).toBe(false);
+      expect(createdSources).toBe(3);
+
+      // Loading Song B reuses the exact same unlocked AudioContext (ctxConstructCount remains 1)
+      const songBBuf = makeMockBuffer(45);
+      engine.loadFromBuffers({ instrumental: songBBuf, vocals: songBBuf });
+      expect(ctxConstructCount).toBe(1);
+      expect(engine.getDuration()).toBe(45);
+      await engine.play();
+      expect(engine.getIsPlaying()).toBe(true);
+      expect(createdSources).toBe(5);
+
+      await engine.destroy();
+      expect(closeCount).toBe(1);
+    } finally {
+      if (origAudioContext === undefined) {
+        delete globalAudio.AudioContext;
+      } else {
+        globalAudio.AudioContext = origAudioContext;
+      }
+    }
+  });
 });
+
 
